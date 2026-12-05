@@ -1,4 +1,5 @@
 import type { CrackWidthSettings, StressSettings } from '../../shared/types';
+import { AUTO_MAX_ELEMENTS } from '../../core/mechanical';
 import { JCI_BELOW_COLOR, JCI_LEVELS, estimateElements, estimateStressSeconds } from '../stressUi';
 import { fmtDuration } from '../optimizerUi';
 import { coarsenWarning } from '../../core/calcSections';
@@ -33,7 +34,7 @@ export function StressPanel() {
         value={String(s.coarsen)}
         disabled={off}
         options={[
-          { value: '0', label: 'Automática (≤ 15 000 elem.)' },
+          { value: '0', label: `Automática (≤ ${AUTO_MAX_ELEMENTS.toLocaleString('es')} elem.)` },
           { value: '1', label: '1 celda por elemento' },
           { value: '2', label: '2×2×2 celdas' },
         ]}

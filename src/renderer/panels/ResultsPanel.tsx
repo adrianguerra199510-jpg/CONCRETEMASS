@@ -1,14 +1,14 @@
 import { SectionIcon } from '../icons/SectionIcon';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import type { CriteriaCheck, ScenarioId, ScenarioResult } from '../../shared/types';
 import { ResultCharts } from '../charts/ResultCharts';
 import { exportChartImages } from '../charts/UPlotChart';
 import { drawLineChart } from '../report/chartCanvas';
 import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { buildMinIcrSeries, buildStrainSeries, buildSensorIcrSeries, buildSigmaFtSeries, maxSigma } from '../report/stressSeries';
-import { buildReportHtml, exportReportPdf } from '../report/report';
 import { placementNote, stageColor, stageMarks } from '../stageUi';
 import { useStore } from '../store';
+import { formatTimeLabel, playbackSignal, timeAtPos } from '../viewer/animation';
 import { OptimizerResults } from './OptimizerResults';
 import { RepresentativityNotice } from './RepresentativityNotice';
 import { FieldValidationResults } from './FieldValidationResults';
@@ -26,7 +26,7 @@ const cls = (c?: CriteriaCheck) => (c ? (c.pass ? 'ok' : 'bad') : '');
 
 /** Tarjetas de esfuerzos FEM (solo si el resultado trae `stress`). */
 /** Ancho de fisura estimado (CIRIA C660): w_k máx vs w_lim, A_s,min vs A_s,prov y tabla por zona. */
-function CrackWidthCard({ r }: { r: ScenarioResult }) {
+function CrackWidthCard({ r, minIcr }: { r: ScenarioResult; minIcr: number }) {
   const cw = r.stress?.crackWidth;
   if (!cw) return null;
   const ws = cw.zones.map((z) => z.wk);
@@ -57,14 +57,14 @@ function CrackWidthCard({ r }: { r: ScenarioResult }) {
             <th>Zona</th>
             <th title="Índice de fisuración mínimo">I_cr</th>
             <th title="Ancho de fisura (mm)">w_k</th>
-            <th></th>
+            <th title="Ancho de fisura frente al límite">w_k ≤ lím.</th>
           </tr>
         </thead>
         <tbody>
           {cw.zones.map((z) => (
             <tr key={z.zone} className={z.pass ? 'ok' : 'bad'}>
               <td>{z.label}</td>
-              <td>{z.minCrackIndex >= 99 ? '>10' : z.minCrackIndex.toFixed(2)}</td>
+              <td className={z.minCrackIndex < minIcr ? 'bad-cell' : ''}>{z.minCrackIndex >= 99 ? '>10' : z.minCrackIndex.toFixed(2)}</td>
               <td>{Number.isNaN(z.wk) ? '—' : z.wk.toFixed(2)}</td>
               <td>{z.pass ? '✔' : '✘'}</td>
             </tr>
@@ -78,7 +78,7 @@ function CrackWidthCard({ r }: { r: ScenarioResult }) {
   );
 }
 
-function StressCard({ r }: { r: ScenarioResult }) {
+function StressCard({ r, minIcr }: { r: ScenarioResult; minIcr: number }) {
   const st = r.stress;
   if (!st) return null;
   const f = chk(r, 'crackIndexFEM');
@@ -100,7 +100,7 @@ function StressCard({ r }: { r: ScenarioResult }) {
           <small>secado máx. en superficie {st.shrinkageSummary.dryingSurfaceMax.toFixed(0)} µm/m</small>
         </div>
       )}
-      <CrackWidthCard r={r} />
+      <CrackWidthCard r={r} minIcr={minIcr} />
       <div className={`kv ${cls(f)}`}>
         <span>I_cr FEM</span>
         <b>
@@ -124,7 +124,7 @@ function StressCard({ r }: { r: ScenarioResult }) {
   );
 }
 
-function Card({ r }: { r: ScenarioResult }) {
+function Card({ r, minIcr }: { r: ScenarioResult; minIcr: number }) {
   const t = chk(r, 'maxTemperature');
   const d = chk(r, 'maxDifferential');
   const c = chk(r, 'crackIndex');
@@ -152,7 +152,7 @@ function Card({ r }: { r: ScenarioResult }) {
         </b>
         <small>{c ? `a las ${c.atTimeH.toFixed(1)} h (mín. ${c.limit})` : ''}</small>
       </div>
-      <StressCard r={r} />
+      <StressCard r={r} minIcr={minIcr} />
     </div>
   );
 }
@@ -194,6 +194,38 @@ function StagePeaks({ sin, con }: { sin?: ScenarioResult; con?: ScenarioResult }
   );
 }
 
+/**
+ * Reproductor del panel: mismo estado que la barra del visor (store: playing, snapshotIndex). Al reproducir sigue la posición en vivo
+ * por `playbackSignal` (el store solo recibe el índice al pausar; ver viewer/animation.ts).
+ */
+function PlayerRow({ nSnap, times }: { nSnap: number; times: number[] }) {
+  const { state, dispatch } = useStore();
+  useSyncExternalStore(playbackSignal.subscribe, playbackSignal.getVersion);
+  const { playing, snapshotIndex } = state;
+  const live = playing && playbackSignal.times.length === nSnap;
+  const pos = live ? playbackSignal.pos : Math.min(snapshotIndex, nSnap - 1);
+  return (
+    <div className="slider-row">
+      <button className="btn" data-testid="panel-play" onClick={() => dispatch({ type: 'anim/play', playing: !playing })}>
+        {playing ? '❚❚ Pausa' : '▶ Reproducir'}
+      </button>
+      <input
+        type="range"
+        data-testid="panel-slider"
+        min={0}
+        max={nSnap - 1}
+        step={live ? 'any' : 1}
+        value={pos}
+        onChange={(e) => {
+          dispatch({ type: 'anim/play', playing: false });
+          dispatch({ type: 'view/snapshot', index: Number(e.target.value) });
+        }}
+      />
+      <span data-testid="panel-time">t = {live ? formatTimeLabel(timeAtPos(times, pos)) : `${times[Math.min(snapshotIndex, nSnap - 1)].toFixed(1)} h`}</span>
+    </div>
+  );
+}
+
 export function ResultsPanel() {
   const { state, dispatch } = useStore();
   const { results, project, visibleScenario, snapshotIndex } = state;
@@ -201,25 +233,24 @@ export function ResultsPanel() {
   const con = results.conEnfriamiento;
   const vis = results[visibleScenario] ?? null;
   const nSnap = vis?.snapshots.length ?? 0;
-  const [playing, setPlaying] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reportMsg, setReportMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [fullTemplate, setFullTemplate] = useState(false);
   const stages = state.previewStages;
   const marks = useMemo(() => stageMarks(stages), [stages]);
 
-  useEffect(() => {
-    if (!playing || nSnap === 0) return;
-    const id = window.setInterval(() => {
-      dispatch({ type: 'view/snapshot', index: (snapshotIndex + 1) % nSnap });
-    }, 250);
-    return () => window.clearInterval(id);
-  }, [playing, nSnap, snapshotIndex, dispatch]);
-
+  // La reproducción la gobierna el reloj del visor 3D (ViewerPanel + AnimationController, §4.4): aquí solo se conmuta el estado compartido.
   if (!sin && !con) {
+    const fr = Object.values(state.progress);
+    const pct = fr.length ? Math.round((100 * fr.reduce((a, b) => a + (b ?? 0), 0)) / fr.length) : 0;
+    const cancelled = !state.running && !state.error && fr.some((v) => (v ?? 0) < 1);
     return (
       <div>
         <OptimizerResults />
         <h2>Resultados</h2>
-        <p className="hint">Ejecute un análisis para ver resultados.</p>
+        <p className="hint" data-testid="results-empty">
+          {state.running ? `Calculando… ${pct} %` : cancelled ? 'Análisis cancelado.' : 'Ejecute un análisis para ver resultados.'}
+        </p>
       </div>
     );
   }
@@ -235,6 +266,7 @@ export function ResultsPanel() {
 
   const report = async () => {
     setBusy(true);
+    setReportMsg(null);
     try {
       const images = exportChartImages();
       // Termocuplas: una gráfica por escenario disponible, dibujada directamente en canvas 2D (no depende de la visible).
@@ -272,20 +304,26 @@ export function ResultsPanel() {
         const fv = project.fieldValidation;
         Object.assign(images, buildValidationImages(project, results[fv.scenario], computeValidation(project, results[fv.scenario], fv).sensors, fv));
       }
-      await exportReportPdf(buildReportHtml(project, results, images, state.opt.result), project.name);
+      const { buildReportHtml, exportReportPdf } = await import('../report/report'); // carga diferida (KaTeX + generador)
+      const isElectron = !!window.concretemass?.exportPdf;
+      const html = buildReportHtml(project, results, images, state.opt.result, { fullFieldTemplate: fullTemplate, pageFooter: !isElectron });
+      const saved = await exportReportPdf(html, project.name);
+      if (saved) setReportMsg({ kind: 'ok', text: `Guardado en ${saved}` });
+    } catch (err) {
+      setReportMsg({ kind: 'error', text: `No se pudo generar el reporte: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div>
+    <div className={state.stale ? 'results-root stale' : 'results-root'}>
       <OptimizerResults />
       <h2>Resultados</h2>
-      {state.stale && <p className="msg-warn">Los datos de entrada cambiaron: los resultados están desactualizados.</p>}
+      {state.stale && <p className="msg-warn stale-banner">Los datos de entrada cambiaron: los resultados están desactualizados.</p>}
       <RepresentativityNotice />
-      {sin && <Card r={sin} />}
-      {con && <Card r={con} />}
+      {sin && <Card r={sin} minIcr={project.criteria.minCrackIndex} />}
+      {con && <Card r={con} minIcr={project.criteria.minCrackIndex} />}
       {sin && con && (
         <>
           <h3>Comparación</h3>
@@ -295,7 +333,7 @@ export function ResultsPanel() {
                 <th />
                 <th>Sin</th>
                 <th>Con</th>
-                <th>Reducción</th>
+                <th>Cambio</th>
               </tr>
             </thead>
             <tbody>
@@ -309,7 +347,7 @@ export function ResultsPanel() {
                     <td>{r.label}</td>
                     <td>{dec(a)}</td>
                     <td>{dec(b)}</td>
-                    <td>{isCr ? `${(b - a >= 0 ? '+' : '')}${(b - a).toFixed(2)}` : `${(a - b).toFixed(1)} °C`}</td>
+                    <td>{isCr ? `${(b - a >= 0 ? '+' : '')}${(b - a).toFixed(2)}` : `${(b - a >= 0 ? '+' : '')}${(b - a).toFixed(1)} °C`}</td>
                   </tr>
                 );
               })}
@@ -330,24 +368,7 @@ export function ResultsPanel() {
             ))}
           </select>
         </label>
-        {vis && nSnap > 0 && (
-          <div className="slider-row">
-            <button className="btn" onClick={() => setPlaying((p) => !p)}>
-              {playing ? '❚❚ Pausa' : '▶ Reproducir'}
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={nSnap - 1}
-              value={Math.min(snapshotIndex, nSnap - 1)}
-              onChange={(e) => {
-                setPlaying(false);
-                dispatch({ type: 'view/snapshot', index: Number(e.target.value) });
-              }}
-            />
-            <span>t = {vis.snapshots[Math.min(snapshotIndex, nSnap - 1)].timeH.toFixed(1)} h</span>
-          </div>
-        )}
+        {vis && nSnap > 0 && <PlayerRow nSnap={nSnap} times={vis.snapshots.map((x) => x.timeH)} />}
         {vis && nSnap > 0 && (() => {
           const i = Math.min(snapshotIndex, nSnap - 1);
           const note = placementNote(stages, i > 0 ? vis.snapshots[i - 1].timeH : null, vis.snapshots[i].timeH);
@@ -357,10 +378,18 @@ export function ResultsPanel() {
       <h3>Gráficas</h3>
       <ResultCharts project={project} results={results} visibleScenario={visibleScenario} marks={marks} />
       <FieldValidationResults />
-      <button className="btn big primary" disabled={busy} onClick={() => void report()}>
+      <label className="hint" style={{ display: 'block' }}>
+        <input type="checkbox" checked={fullTemplate} onChange={(e) => setFullTemplate(e.target.checked)} /> Incluir plantilla de campo completa en el reporte
+      </label>
+      <button className="btn big primary" disabled={busy || state.stale} title={state.stale ? 'Reejecute el análisis' : undefined} onClick={() => void report()}>
         <SectionIcon name="reporte" />
         {busy ? 'Generando…' : 'Generar reporte PDF'}
       </button>
+      {reportMsg && (
+        <p className={reportMsg.kind === 'error' ? 'msg-error' : 'hint'} role={reportMsg.kind === 'error' ? 'alert' : 'status'} data-testid="report-msg">
+          {reportMsg.text}
+        </p>
+      )}
     </div>
   );
 }

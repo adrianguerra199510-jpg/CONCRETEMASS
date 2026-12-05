@@ -7,7 +7,7 @@ import { syntheticResult, syntheticResultWithStress, syntheticStress } from './f
 const hex = (c: [number, number, number]) => c.map((v) => Math.round(v * 255));
 
 describe('escalas de color de esfuerzos', () => {
-  it('I_cr: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.75, verde ≥ 1.75', () => {
+  it('I_cr: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.85, verde ≥ 1.85', () => {
     expect(hex(crackIndexColor(0.5))[0]).toBeGreaterThan(200); // rojo
     const o = hex(crackIndexColor(1.2));
     const y = hex(crackIndexColor(1.6));
@@ -15,7 +15,8 @@ describe('escalas de color de esfuerzos', () => {
     expect(o).not.toEqual(y);
     expect(y).not.toEqual(g);
     expect(hex(crackIndexColor(99))).toEqual(g);
-    expect(hex(crackIndexColor(1.75))).toEqual(g);
+    expect(hex(crackIndexColor(1.85))).toEqual(g);
+    expect(hex(crackIndexColor(1.8))).toEqual(y);
     expect(hex(crackIndexColor(1.45))).toEqual(y);
     expect(hex(crackIndexColor(1.0))).toEqual(o);
   });
@@ -30,7 +31,8 @@ describe('escalas de color de esfuerzos', () => {
   it('rango de σ₁ y niveles JCI', () => {
     expect(sigmaRange(syntheticStress())).toBeCloseTo(2.1, 5);
     expect(sigmaRange(undefined)).toBe(1);
-    expect(jciLevelReached(1.8)?.value).toBe(1.75);
+    expect(jciLevelReached(1.9)?.value).toBe(1.85);
+    expect(jciLevelReached(1.8)?.value).toBe(1.45);
     expect(jciLevelReached(1.5)?.value).toBe(1.45);
     expect(jciLevelReached(1.0)?.value).toBe(1.0);
     expect(jciLevelReached(0.9)).toBeNull();
@@ -39,10 +41,10 @@ describe('escalas de color de esfuerzos', () => {
 });
 
 describe('estimación de tiempo de esfuerzos', () => {
-  it('proyecto por defecto: elementos ≤ 15 000 y tiempo > 0 si está activo; 0 si no', () => {
+  it('proyecto por defecto: elementos ≤ 60 000 y tiempo > 0 si está activo; 0 si no', () => {
     const p = createDefaultProject();
     expect(estimateElements(p)).toBeGreaterThan(0);
-    expect(estimateElements(p)).toBeLessThanOrEqual(15000);
+    expect(estimateElements(p)).toBeLessThanOrEqual(60000);
     expect(estimateStressSeconds(p)).toBeGreaterThan(0);
     expect(estimateStressSeconds({ ...p, stress: { ...p.stress!, enabled: false } })).toBe(0);
   });

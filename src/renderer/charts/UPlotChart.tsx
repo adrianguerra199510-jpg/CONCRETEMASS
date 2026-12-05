@@ -105,7 +105,7 @@ export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, 
         ...(y2Label ? [{ label: y2Label, scale: 'y2', side: 1, stroke: '#333', grid: { show: false } } as uPlot.Axis] : []),
       ],
       series: [
-        {},
+        { label: 't (h)' },
         ...series.map((s) => ({
           label: s.label,
           stroke: s.color,

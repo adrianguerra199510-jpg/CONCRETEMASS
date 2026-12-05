@@ -1,4 +1,3 @@
-import * as WebIFC from 'web-ifc';
 import type { BBox, ConcreteBody, ImportIfcFn } from '../shared/types';
 
 /** Tipos IFC seleccionados por defecto como parte del vaciado. */
@@ -21,6 +20,7 @@ const DEFAULT_SELECTED = new Set([
  * se usa SetWasmPath(..., absolute=true) para que web-ifc no anteponga la ruta del script.
  */
 export const importIfc: ImportIfcFn = async (data: Uint8Array, wasmPath: string): Promise<ConcreteBody[]> => {
+  const WebIFC = await import('web-ifc'); // carga diferida: solo al importar un IFC
   const api = new WebIFC.IfcAPI();
   api.SetWasmPath(wasmPath, true);
   await api.Init();

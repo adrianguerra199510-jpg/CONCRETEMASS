@@ -4,14 +4,31 @@
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, Sensor, Vec3, VoxelGrid } from '../../shared/types';
-import { CELL_AIR, CELL_SOIL, NO_STAGE } from '../../shared/types';
+import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, ScenarioResult, Sensor, Vec3, VoxelGrid } from '../../shared/types';
+import { CELL_AIR, CELL_CONCRETE, CELL_SOIL, NO_STAGE } from '../../shared/types';
 import { sliceLoops, triangulateLoops } from './capSlice';
-import { temperatureColor } from './colormap';
+import { temperatureColor, turbo } from './colormap';
 import { conditionColor } from '../faceUi';
 import { ROLE_COLORS } from '../sensorUi';
-import { crackIndexColor, sigmaColor } from '../stressUi';
+import { crackIndexColor, crackIndexRgbInto, sigmaColor, sigmaRgbInto } from '../stressUi';
 import type { FieldKind } from '../stressUi';
+import {
+  CumulativeMin,
+  ICR_CAP,
+  ICR_CRACKED,
+  activeElementCount,
+  arrayRange,
+  crackedVolume,
+  framePos,
+  instantSigmaScale,
+  instantTemperatureRange,
+  lerpField,
+  shouldInterpolate,
+  timeAtPos,
+} from './animation';
+import type { AnimField, CrackVolume } from './animation';
+import { buildShell, newRegionBuf, regionBoundary, shellFaceElements } from './animationGeometry';
+import type { RegionBuf, Shell } from './animationGeometry';
 
 type Axis = 'x' | 'y' | 'z';
 export type FaceContextCb = (face: FaceId, clientX: number, clientY: number) => void;
@@ -24,6 +41,57 @@ export interface ProbeInfo {
   value: number | null;
 }
 type ProbeCb = (p: ProbeInfo | null) => void;
+/** Campo de las tapas y de la corteza: los de FieldKind más 'cracking' (volúmenes fisurados, §4.4). */
+type CapField = FieldKind | 'cracking';
+
+/** Datos de la animación: escalas fijas (global de todos los snapshots) y criterio de I_cr. */
+export interface AnimData {
+  result: ScenarioResult;
+  /** Rango fijo de temperatura, °C. */
+  tRange: [number, number];
+  /** Escala simétrica fija de σ₁ (±MPa). */
+  sigmaMax: number;
+  /** Criterio de I_cr mínimo (umbral «riesgo»). */
+  crackCrit: number;
+}
+export interface AnimOptions {
+  field: AnimField;
+  /** 'global': escala fija (mín/máx de todos los snapshots); 'instant': escala del instante. */
+  scale: 'global' | 'instant';
+  /** Fisuración acumulada: mín I_cr hasta t (la fisura no se cierra). */
+  accumulate: boolean;
+  /** Interpolar entre snapshots. */
+  smooth: boolean;
+  /** Colorear la superficie exterior con el campo. */
+  surface: boolean;
+}
+/** Información del cuadro actual para la leyenda y la barra. */
+export interface AnimFrameInfo {
+  pos: number;
+  timeH: number;
+  field: AnimField;
+  scale: 'global' | 'instant';
+  /** Escala en uso: temperatura [lo, hi] °C; σ₁ ±sigmaMax MPa; I_cr: JCI fijo. */
+  tRange: [number, number];
+  sigmaMax: number;
+  /** Mín/máx del campo en el instante (NaN si no hay dato). */
+  instMin: number;
+  instMax: number;
+  /** Volumen fisurado en el instante (o acumulado) si hay esfuerzos. */
+  volume: CrackVolume | null;
+  crackCrit: number;
+}
+
+const GRAY_RGB: [number, number, number] = [0.62, 0.64, 0.67];
+const CRACK_GRAY = 0.82;
+let turboLut: Float32Array | null = null;
+const lut = (): Float32Array => {
+  if (!turboLut) {
+    turboLut = new Float32Array(256 * 3);
+    for (let i = 0; i < 256; i++) turboLut.set(turbo(i / 255), 3 * i);
+  }
+  return turboLut;
+};
 
 /** Campos mecánicos (malla de elementos) para las tapas de sección y las zonas de riesgo. */
 export interface StressFieldData {
@@ -40,6 +108,7 @@ export interface StressFieldData {
 const AXES: Axis[] = ['x', 'y', 'z'];
 const AX_IDX: Record<Axis, number> = { x: 0, y: 1, z: 2 };
 const CAP_RES = 256; // px del lado mayor de la textura de la tapa
+const CAP_RES_PLAY = 160; // idem durante la reproducción (menos muestreo por cuadro)
 const PIPE_BLUE = new THREE.Color(0x2f80ed);
 
 /** Etapa de vaciado para el visor (orden = índice de etapa de la malla). */
@@ -147,6 +216,33 @@ export class ThermalViewer {
   private bodyRecs: BodyRec[] = [];
   private stageRecs: StageRec[] = [];
   private placed: boolean[] = [];
+  private placedSig = '';
+
+  // Animación (§4.4)
+  private shellMat!: THREE.MeshStandardMaterial;
+  private crackMatRed!: THREE.MeshLambertMaterial;
+  private crackMatOrange!: THREE.MeshLambertMaterial;
+  private shell: { data: Shell; geo: THREE.BufferGeometry; mesh: THREE.Mesh; sig: string; grayed: boolean } | null = null;
+  private faceElem: Int32Array | null = null;
+  private animData: AnimData | null = null;
+  private animTimes: number[] = [];
+  private animPos = 0;
+  private animPlaying = false;
+  private animSpeed = 1;
+  private animOpts: AnimOptions = { field: 'temperature', scale: 'global', accumulate: false, smooth: true, surface: true };
+  private crackCrit = 1.45;
+  private bufT: Float32Array | null = null;
+  private bufS: Float32Array | null = null;
+  private bufI: Float32Array | null = null;
+  private bufC: Float32Array | null = null;
+  private crackArr: Float32Array | null = null;
+  private cumMin: CumulativeMin | null = null;
+  private totalElems = 0;
+  private crackRed: { mesh: THREE.Mesh; buf: RegionBuf } | null = null;
+  private crackOrange: { mesh: THREE.Mesh; buf: RegionBuf } | null = null;
+  private frameCb: ((info: AnimFrameInfo) => void) | null = null;
+  private lastInfoMs = 0;
+  private lastInfo: AnimFrameInfo | null = null;
   private activeSection: THREE.Plane[] = [];
 
   // Condiciones de cara, resaltado y termocuplas
@@ -165,7 +261,7 @@ export class ThermalViewer {
 
   // Campos mecánicos
   private stressData: StressFieldData | null = null;
-  private capField: FieldKind = 'temperature';
+  private capField: CapField = 'temperature';
   private riskMesh: THREE.InstancedMesh | null = null;
   private riskOn = false;
   private riskThreshold = 1.45;
@@ -267,6 +363,17 @@ export class ThermalViewer {
 
     this.concreteGroup.renderOrder = 1;
     this.sensorGroup.renderOrder = 11;
+    this.shellMat = new THREE.MeshStandardMaterial({
+      roughness: 0.9,
+      metalness: 0,
+      side: THREE.DoubleSide,
+      vertexColors: true,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    this.crackMatRed = new THREE.MeshLambertMaterial({ color: 0xd62828, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    this.crackMatOrange = new THREE.MeshLambertMaterial({ color: 0xf08a1c, side: THREE.DoubleSide, transparent: true, opacity: 0.5, depthWrite: false });
     this.stageGroup.renderOrder = 1;
     this.scene.add(this.concreteGroup, this.stageGroup, this.pipeGroup, this.arrowGroup, this.capGroup, this.sensorGroup);
 
@@ -364,6 +471,11 @@ export class ThermalViewer {
   /** Instante del snapshot (h): las etapas aún no colocadas solo muestran su contorno tenue. null = todo visible. */
   setStageTime(timeH: number | null): void {
     this.stageTime = timeH;
+    // Solo se recalcula si cambia el conjunto de etapas colocadas (la animación llama a esto en cada cuadro).
+    const cfg = this.stageCfg;
+    const sig = cfg ? cfg.stages.map((s) => (timeH === null || s.placementTimeH <= timeH + 1e-9 ? '1' : '0')).join('') : '';
+    if (sig === this.placedSig) return;
+    this.placedSig = sig;
     this.updateStageVisibility();
   }
 
@@ -442,6 +554,7 @@ export class ThermalViewer {
   }
 
   private rebuildStages() {
+    this.placedSig = '\0';
     this.clearStageObjs();
     const cfg = this.stageCfg;
     const staged = !!cfg && cfg.stages.length > 1 && this.bodyRecs.some((b) => b.selected);
@@ -550,11 +663,10 @@ export class ThermalViewer {
     this.placed = cfg ? cfg.stages.map((s) => t === null || s.placementTimeH <= t + 1e-9) : [];
     for (const r of this.stageRecs) {
       const pl = this.placed[r.stage];
-      for (const m of r.meshes) m.visible = pl;
       for (const l of r.outlines) l.material = pl ? this.edgeSel : this.edgeGhost;
-      // La tapa de una capa solo se ve si la capa vecina (al otro lado del plano) aún no está colocada
-      for (const c of r.caps) c.mesh.visible = pl && c.nbr >= 0 && !this.placed[c.nbr];
     }
+    this.rebuildShell(); // la corteza depende de las etapas colocadas
+    this.syncConcreteVisibility();
     // Tuberías de etapas aún no colocadas: ocultas
     for (const p of this.pipes) {
       const stage = this.circuits[(p.mesh.userData as { circuitIndex: number }).circuitIndex]?.stage;
@@ -568,8 +680,31 @@ export class ThermalViewer {
   /** Termocuplas de etapas aún no colocadas en el instante del snapshot: ocultas (esfera, aro y etiqueta). */
   private updateSensorStageVisibility() {
     for (const { obj, stage } of this.sensorObjs) {
-      obj.visible = stage === undefined || this.placed.length === 0 || this.placed[stage] !== false;
+      const placed = stage === undefined || this.placed.length === 0 || this.placed[stage] !== false;
+      // Termocuplas y etiquetas del lado recortado por un corte de sección: ocultas
+      obj.visible = placed && !this.clippedPoint(obj.position);
     }
+  }
+
+  /** ¿El punto (m, modelo) queda en el lado recortado de algún corte de sección activo? */
+  private clippedPoint(p: THREE.Vector3): boolean {
+    return this.activeSection.some((pl) => pl.distanceToPoint(p) < 0);
+  }
+
+  /** Aplica los planos de corte a tuberías y flechas (mallas) y oculta etiquetas/termocuplas del lado recortado. */
+  private applyAuxClips() {
+    for (const g of [this.pipeGroup, this.arrowGroup]) {
+      g.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if ((o as THREE.Sprite).isSprite) {
+          o.visible = !this.clippedPoint(o.position);
+          return;
+        }
+        const mats = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+        for (const mat of mats) this.setClip(mat, this.activeSection);
+      });
+    }
+    this.updateSensorStageVisibility();
   }
 
   private setClip(m: THREE.Material, planes: THREE.Plane[]) {
@@ -694,9 +829,12 @@ export class ThermalViewer {
   }
 
   setTemperatureField(grid: VoxelGrid | null, temperature: Float32Array | null, range: [number, number]): void {
+    const gridChanged = this.grid !== grid;
     this.grid = grid;
     this.field = grid && temperature && temperature.length === grid.nx * grid.ny * grid.nz ? temperature : null;
     this.range = range;
+    if (gridChanged) this.rebuildShell();
+    this.refreshSurface();
     for (const a of AXES) this.capDirty[a] = true;
     this.markDirty();
   }
@@ -707,15 +845,20 @@ export class ThermalViewer {
    */
   setStressField(data: StressFieldData | null): void {
     this.stressData = data;
+    this.faceElem = null;
+    this.refreshSurface();
     for (const a of AXES) this.capDirty[a] = true;
     this.rebuildRisk();
     this.markDirty();
   }
 
   /** Campo mostrado en las tapas de sección. */
-  setCapField(kind: FieldKind): void {
+  setCapField(kind: CapField): void {
     this.capField = kind;
     this.emitProbe(null); // la sonda mostraba el campo anterior
+    this.applyShellStyle();
+    this.refreshSurface();
+    this.updateCrackMeshes();
     for (const a of AXES) this.capDirty[a] = true;
     this.markDirty();
   }
@@ -831,6 +974,11 @@ export class ThermalViewer {
     disposeTree(this.gizmoScene);
     for (const a of AXES) this.caps[a]?.tex?.dispose();
     this.clearStageObjs();
+    this.frameCb = null;
+    this.animData = null;
+    this.shellMat.dispose();
+    this.crackMatRed.dispose();
+    this.crackMatOrange.dispose();
     this.riskOn = false;
     this.rebuildRisk();
     this.edgeGhost.dispose();
@@ -1021,6 +1169,7 @@ export class ThermalViewer {
       m.depthWrite = !m.transparent;
       m.needsUpdate = true;
     }
+    this.applyShellStyle();
     this.edgeSel.opacity = Math.max(0.35, o);
     this.edgeUnsel.opacity = Math.max(0.2, o * 0.5);
     for (const r of this.stageRecs) {
@@ -1076,6 +1225,7 @@ export class ThermalViewer {
     }
     this.recolorPipes();
     this.updateStageVisibility();
+    this.applyAuxClips();
   }
 
   private recolorPipes() {
@@ -1150,6 +1300,420 @@ export class ThermalViewer {
     };
     mk(inlet, true);
     mk(outlet, false);
+    this.applyAuxClips();
+  }
+
+
+  // ───────────────────────────── Animación de campos (§4.4) ─────────────────────────────
+
+  /** Resultado a animar (null = sin animación). Prepara buffers reutilizables, la corteza exterior y la escala fija. */
+  setAnimationData(data: AnimData | null): void {
+    this.animData = data;
+    this.cumMin = null;
+    this.bufT = this.bufS = this.bufI = this.bufC = this.crackArr = null;
+    this.faceElem = null;
+    this.lastInfo = null;
+    if (!data || !data.result.snapshots.length) {
+      this.animData = null;
+      this.animTimes = [];
+      this.grid = null;
+      this.field = null;
+      this.stressData = null;
+      this.rebuildShell();
+      this.updateCrackMeshes();
+      this.syncConcreteVisibility();
+      for (const a of AXES) this.capDirty[a] = true;
+      this.rebuildRisk();
+      this.markDirty();
+      return;
+    }
+    const r = data.result;
+    this.animTimes = r.snapshots.map((s) => s.timeH);
+    this.crackCrit = data.crackCrit;
+    const gridChanged = this.grid !== r.grid;
+    this.grid = r.grid;
+    this.range = data.tRange;
+    const st = r.stress;
+    this.totalElems = st ? activeElementCount(st.minCrackIndexField) : 0;
+    if (st && st.snapshots.length) this.cumMin = new CumulativeMin(st);
+    if (gridChanged || !this.shell) this.rebuildShell();
+    this.setAnimPosition(this.animPos);
+  }
+
+  /** Opciones de la animación (campo, escala, acumulado, interpolación, superficie). */
+  setAnimOptions(o: Partial<AnimOptions>): void {
+    const prevField = this.animOpts.field;
+    this.animOpts = { ...this.animOpts, ...o };
+    if (o.field !== undefined && o.field !== prevField) this.setCapFieldInternal(this.animOpts.field);
+    this.applyShellStyle();
+    this.syncConcreteVisibility();
+    this.setAnimPosition(this.animPos);
+  }
+
+  /** Reproduciendo (reduce la resolución de las tapas y desactiva la interpolación a 4×). */
+  setAnimPlaying(playing: boolean, speed = 1): void {
+    const was = this.animPlaying;
+    this.animPlaying = playing;
+    this.animSpeed = speed;
+    if (was && !playing) for (const a of AXES) this.capDirty[a] = true; // vuelve a resolución completa
+    this.markDirty();
+  }
+
+  /** Callback con la información de cada cuadro (leyenda, volumen fisurado). Se invoca como máximo cada ~150 ms al reproducir. */
+  onAnimFrame(cb: ((info: AnimFrameInfo) => void) | null): void {
+    this.frameCb = cb;
+  }
+
+  /** Última información de cuadro calculada. */
+  frameInfo(): AnimFrameInfo | null {
+    return this.lastInfo;
+  }
+
+  private setCapFieldInternal(f: AnimField) {
+    // Los cuatro campos animados se corresponden con los de las tapas.
+    this.setCapField(f);
+  }
+
+  /** Posición fraccionaria (índice de snapshot): interpola T, σ₁ e I_cr en los buffers y recolorea corteza, tapas y volúmenes. */
+  setAnimPosition(pos: number): void {
+    const d = this.animData;
+    this.animPos = pos;
+    if (!d) return;
+    const snaps = d.result.snapshots;
+    const n = snaps.length;
+    const p = shouldInterpolate(this.animOpts.smooth, this.animPlaying, this.animSpeed) ? pos : Math.round(pos);
+    const { i, j, a } = framePos(p, n);
+    const timeH = timeAtPos(this.animTimes, p);
+    this.setStageTime(timeH); // etapas colocadas (reconstruye la corteza solo si cambia el conjunto)
+
+    // Temperatura (por celda)
+    const Ti = snaps[i].temperature;
+    if (!this.bufT || this.bufT.length !== Ti.length) this.bufT = new Float32Array(Ti.length);
+    lerpField(Ti, snaps[j].temperature, a, this.bufT);
+    this.field = this.bufT;
+
+    // Esfuerzos (por elemento)
+    const st = d.result.stress;
+    let sMax = d.sigmaMax;
+    let sLo = NaN;
+    let sHi = NaN;
+    let iLo = NaN;
+    let iHi = NaN;
+    let volume: CrackVolume | null = null;
+    if (st && st.snapshots.length) {
+      const m = st.snapshots.length;
+      const si = Math.min(i, m - 1);
+      const sj = Math.min(j, m - 1);
+      const S0 = st.snapshots[si];
+      const S1 = st.snapshots[sj];
+      if (!this.bufS || this.bufS.length !== S0.sigma1.length) {
+        this.bufS = new Float32Array(S0.sigma1.length);
+        this.bufI = new Float32Array(S0.crackIndex.length);
+        this.bufC = new Float32Array(S0.crackIndex.length);
+      }
+      lerpField(S0.sigma1, S1.sigma1, a, this.bufS);
+      lerpField(S0.crackIndex, S1.crackIndex, a, this.bufI!, ICR_CAP);
+      this.crackArr = this.animOpts.accumulate && this.cumMin ? this.cumMin.atPos(p, this.bufI!, this.bufC!) : this.bufI;
+      [sLo, sHi] = arrayRange(this.bufS);
+      [iLo, iHi] = arrayRange(this.crackArr!);
+      if (this.animOpts.scale === 'instant') sMax = instantSigmaScale(sLo, sHi);
+      if (!this.stressData || this.stressData.sigma1 !== this.bufS) {
+        this.stressData = { elementGrid: st.elementGrid, sigma1: this.bufS, crackIndex: this.bufI, minCrackIndex: st.minCrackIndexField, sigmaMax: sMax };
+        this.faceElem = null;
+      }
+      this.stressData.sigmaMax = sMax;
+      volume = crackedVolume(this.crackArr!, st.elementGrid.size, this.totalElems, this.crackCrit);
+    } else {
+      this.stressData = null;
+      this.crackArr = null;
+    }
+
+    // Temperatura: rango fijo o del instante (solo concreto colocado)
+    let tr = d.tRange;
+    let tLo = NaN;
+    let tHi = NaN;
+    const needStats = this.animOpts.scale === 'instant' || this.animOpts.field === 'temperature';
+    if (needStats) {
+      [tLo, tHi] = this.concreteRange(this.bufT);
+      if (this.animOpts.scale === 'instant') tr = instantTemperatureRange(tLo, tHi);
+    }
+    this.range = tr;
+
+    if (this.shell && this.shell.mesh.visible !== this.shellOn()) this.syncConcreteVisibility();
+    this.refreshSurface();
+    this.updateCrackMeshes();
+    for (const ax of AXES) this.capDirty[ax] = true;
+    this.markDirty();
+
+    const f = this.animOpts.field;
+    const info: AnimFrameInfo = {
+      pos,
+      timeH,
+      field: f,
+      scale: this.animOpts.scale,
+      tRange: tr,
+      sigmaMax: sMax,
+      instMin: f === 'temperature' ? tLo : f === 'sigma1' ? sLo : iLo,
+      instMax: f === 'temperature' ? tHi : f === 'sigma1' ? sHi : iHi,
+      volume,
+      crackCrit: this.crackCrit,
+    };
+    this.lastInfo = info;
+    const now = performance.now();
+    if (this.frameCb && (!this.animPlaying || now - this.lastInfoMs > 150)) {
+      this.lastInfoMs = now;
+      this.frameCb(info);
+    }
+  }
+
+  /** Mín/máx de la temperatura en celdas de concreto colocado (°C). */
+  private concreteRange(T: Float32Array): [number, number] {
+    const g = this.grid;
+    if (!g) return arrayRange(T);
+    const useStages = !!g.stageOf && this.placed.length > 1;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let c = 0; c < T.length; c++) {
+      if (g.mask[c] !== CELL_CONCRETE) continue;
+      if (useStages) {
+        const st = g.stageOf![c];
+        if (st !== NO_STAGE && st < this.placed.length && !this.placed[st]) continue;
+      }
+      const v = T[c];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    return Number.isFinite(lo) ? [lo, hi] : [NaN, NaN];
+  }
+
+  /** (Re)construye la corteza exterior (caras expuestas de las celdas de concreto colocado). No se llama por cuadro. */
+  private rebuildShell() {
+    const g = this.grid;
+    const sig = g ? `${g.nx}x${g.ny}x${g.nz}|${this.placed.map((x) => (x ? 1 : 0)).join('')}|${this.shellGridId(g)}` : '';
+    if (this.shell && this.shell.sig === sig && g) return;
+    if (this.shell) {
+      this.scene.remove(this.shell.mesh);
+      this.shell.geo.dispose();
+      this.shell = null;
+    }
+    this.faceElem = null;
+    if (!g) return;
+    const data = buildShell(g, this.placed.length > 1 ? this.placed : null);
+    if (!data.nFaces) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+    const col = new THREE.BufferAttribute(new Float32Array(data.nVerts * 3).fill(0.7), 3);
+    col.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('color', col);
+    geo.setIndex(new THREE.BufferAttribute(data.indices, 1));
+    geo.computeBoundingSphere();
+    const mesh = new THREE.Mesh(geo, this.shellMat);
+    mesh.renderOrder = 1;
+    mesh.userData.isShell = true;
+    this.scene.add(mesh);
+    this.shell = { data, geo, mesh, sig, grayed: false };
+    this.applyShellStyle();
+    this.refreshSurface();
+    this.syncConcreteVisibility();
+    this.markDirty();
+  }
+
+  private gridIds = new WeakMap<VoxelGrid, number>();
+  private gridSeq = 0;
+  private shellGridId(g: VoxelGrid): number {
+    let id = this.gridIds.get(g);
+    if (id === undefined) this.gridIds.set(g, (id = ++this.gridSeq));
+    return id;
+  }
+
+  private shellOn(): boolean {
+    return this.animOpts.surface && !!this.shell && !!this.field;
+  }
+
+  /** Visibilidad del concreto: con la corteza activa se ocultan las mallas de los cuerpos y de las capas (quedan aristas y contornos). */
+  private syncConcreteVisibility() {
+    const on = this.shellOn();
+    const staged = this.stageRecs.length > 0;
+    for (const b of this.bodyRecs) {
+      if (!b.selected) continue;
+      b.mesh.visible = !staged && !on;
+      b.lines.visible = !staged;
+    }
+    for (const r of this.stageRecs) {
+      const pl = this.placed[r.stage];
+      for (const m of r.meshes) m.visible = pl && !on;
+      // La tapa de una capa solo se ve si la capa vecina (al otro lado del plano) aún no está colocada
+      for (const c of r.caps) c.mesh.visible = pl && c.nbr >= 0 && !this.placed[c.nbr] && !on;
+    }
+    if (this.shell) this.shell.mesh.visible = on;
+    this.markDirty();
+  }
+
+  /** Opacidad de la corteza: la del concreto; en modo Fisuración, translúcida para ver los volúmenes fisurados. */
+  private applyShellStyle() {
+    const m = this.shellMat;
+    if (!m) return;
+    const o = this.capField === 'cracking' ? Math.min(this.opacity, 0.18) : this.opacity;
+    const transparent = o < 1;
+    if (m.transparent !== transparent) m.needsUpdate = true;
+    m.opacity = o;
+    m.transparent = transparent;
+    m.depthWrite = !transparent;
+    if (this.shell) this.shell.grayed = false;
+  }
+
+  /** Recolorea la corteza con el campo actual (solo el atributo de color; sin recrear geometría). */
+  private refreshSurface() {
+    const sh = this.shell;
+    if (!sh || !this.shellOn()) return;
+    const col = sh.geo.getAttribute('color') as THREE.BufferAttribute;
+    const out = col.array as Float32Array;
+    const D = sh.data;
+    const field = this.capField;
+    if (field === 'cracking') {
+      if (!sh.grayed) {
+        out.fill(CRACK_GRAY);
+        sh.grayed = true;
+        col.needsUpdate = true;
+      }
+      return;
+    }
+    sh.grayed = false;
+    const mech = field !== 'temperature' && !!this.stressData ? this.mechArray() : null;
+    if (mech) {
+      if (!this.faceElem && this.stressData) this.faceElem = shellFaceElements(D, this.stressData.elementGrid);
+      const fe = this.faceElem!;
+      const sMax = this.stressData?.sigmaMax ?? 1;
+      for (let f = 0; f < D.nFaces; f++) {
+        const e = fe[f];
+        const v = e >= 0 ? mech[e] : NaN;
+        const o = 12 * f;
+        if (v === v) {
+          if (field === 'sigma1') sigmaRgbInto(v, sMax, out, o);
+          else crackIndexRgbInto(v, out, o);
+        } else {
+          out[o] = GRAY_RGB[0];
+          out[o + 1] = GRAY_RGB[1];
+          out[o + 2] = GRAY_RGB[2];
+        }
+        for (let q = 1; q < 4; q++) {
+          out[o + 3 * q] = out[o];
+          out[o + 3 * q + 1] = out[o + 1];
+          out[o + 3 * q + 2] = out[o + 2];
+        }
+      }
+    } else {
+      const T = this.field;
+      const L = lut();
+      const lo = this.range[0];
+      const inv = this.range[1] > lo ? 1 / (this.range[1] - lo) : 0;
+      const put = (o: number, v: number) => {
+        if (v !== v) {
+          out[o] = GRAY_RGB[0];
+          out[o + 1] = GRAY_RGB[1];
+          out[o + 2] = GRAY_RGB[2];
+          return;
+        }
+        const t = (v - lo) * inv;
+        const k = 3 * (t <= 0 ? 0 : t >= 1 ? 255 : Math.round(t * 255));
+        out[o] = L[k];
+        out[o + 1] = L[k + 1];
+        out[o + 2] = L[k + 2];
+      };
+      if (!T) out.fill(0.7);
+      else if (D.vertCells) {
+        const vc = D.vertCells;
+        for (let v = 0; v < D.nVerts; v++) {
+          let sum = 0;
+          let cnt = 0;
+          for (let m = 0; m < 8; m++) {
+            const c = vc[8 * v + m];
+            if (c < 0) continue;
+            const x = T[c];
+            if (x === x) {
+              sum += x;
+              cnt++;
+            }
+          }
+          put(3 * v, cnt ? sum / cnt : NaN);
+        }
+      } else {
+        for (let f = 0; f < D.nFaces; f++) {
+          put(12 * f, T[D.faceCell[f]]);
+          for (let q = 1; q < 4; q++) {
+            out[12 * f + 3 * q] = out[12 * f];
+            out[12 * f + 3 * q + 1] = out[12 * f + 1];
+            out[12 * f + 3 * q + 2] = out[12 * f + 2];
+          }
+        }
+      }
+    }
+    col.needsUpdate = true;
+  }
+
+  /** Volúmenes fisurados (modo Fisuración): caras exteriores de los elementos con I_cr < 1.0 (rojo) y 1.0 ≤ I_cr < criterio (naranja). */
+  private updateCrackMeshes() {
+    const on = this.capField === 'cracking' && !!this.stressData && !!this.crackArr;
+    const mk = (mat: THREE.Material, order: number) => {
+      const geo = new THREE.BufferGeometry();
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = order;
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      return { mesh, buf: newRegionBuf() };
+    };
+    if (!this.crackRed) this.crackRed = mk(this.crackMatRed, 4);
+    if (!this.crackOrange) this.crackOrange = mk(this.crackMatOrange, 5);
+    const upd = (rec: { mesh: THREE.Mesh; buf: RegionBuf }) => {
+      const geo = rec.mesh.geometry;
+      const b = rec.buf;
+      let pa = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+      if (!pa || pa.array !== b.positions) {
+        pa = new THREE.BufferAttribute(b.positions, 3);
+        pa.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('position', pa);
+        const na = new THREE.BufferAttribute(b.normals, 3);
+        na.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('normal', na);
+      }
+      pa.needsUpdate = true;
+      (geo.getAttribute('normal') as THREE.BufferAttribute).needsUpdate = true;
+      geo.setDrawRange(0, b.count * 6);
+      rec.mesh.visible = b.count > 0;
+    };
+    if (!on) {
+      this.crackRed.mesh.visible = false;
+      this.crackOrange.mesh.visible = false;
+      return;
+    }
+    const arr = this.crackArr!;
+    const eg = this.stressData!.elementGrid;
+    const crit = this.crackCrit;
+    regionBoundary((e) => arr[e] < ICR_CRACKED, eg, this.crackRed.buf);
+    regionBoundary((e) => arr[e] >= ICR_CRACKED && arr[e] < crit, eg, this.crackOrange.buf);
+    upd(this.crackRed);
+    upd(this.crackOrange);
+  }
+
+  /** Canvas de WebGL (preserveDrawingBuffer) para componer el video. */
+  get canvas(): HTMLCanvasElement {
+    return this.renderer.domElement;
+  }
+
+  /** Genera las tapas pendientes y dibuja un cuadro de inmediato (grabación de video, capturas). */
+  renderNow(): HTMLCanvasElement {
+    for (const a of AXES) {
+      if (this.capDirty[a] && this.sections[a].enabled) {
+        this.capDirty[a] = false;
+        this.buildCap(a);
+      }
+    }
+    this.controls.update();
+    this.dirty = false;
+    this.render();
+    return this.renderer.domElement;
   }
 
   // ───────────────────────────── Secciones ─────────────────────────────
@@ -1174,8 +1738,10 @@ export class ThermalViewer {
     const setClip = (m: THREE.Material, planes: THREE.Plane[]) => this.setClip(m, planes);
     this.activeSection = active;
     if (this.riskMesh) this.setClip(this.riskMesh.material as THREE.Material, active);
+    for (const m of [this.shellMat, this.crackMatRed, this.crackMatOrange]) this.setClip(m, active);
     for (const m of [this.matSel, this.matUnsel, this.edgeSel, this.edgeUnsel]) setClip(m, active);
     this.applyStageClips();
+    this.applyAuxClips();
     for (const a of AXES) {
       const s = this.sections[a];
       const cap = this.caps[a];
@@ -1216,7 +1782,7 @@ export class ThermalViewer {
     const r = this.capRect(a);
     const du = r.umax - r.umin;
     const dv = r.vmax - r.vmin;
-    const k = CAP_RES / Math.max(du, dv, 1e-9);
+    const k = (this.animPlaying ? CAP_RES_PLAY : CAP_RES) / Math.max(du, dv, 1e-9);
     const W = Math.max(2, Math.round(du * k));
     const H = Math.max(2, Math.round(dv * k));
 
@@ -1401,6 +1967,7 @@ export class ThermalViewer {
     if (this.capField === 'sigma1') return d.sigma1;
     if (this.capField === 'crackIndex') return d.crackIndex;
     if (this.capField === 'riskIndex') return d.minCrackIndex;
+    if (this.capField === 'cracking') return this.crackArr;
     return null;
   }
 
@@ -1419,6 +1986,7 @@ export class ThermalViewer {
   }
 
   private mechColor(v: number): [number, number, number] {
+    if (this.capField === 'cracking') return v < ICR_CRACKED ? [0.84, 0.16, 0.16] : v < this.crackCrit ? [0.94, 0.54, 0.11] : [0.86, 0.87, 0.9];
     return this.capField === 'sigma1' ? sigmaColor(v, this.stressData?.sigmaMax ?? 1) : crackIndexColor(v);
   }
 
@@ -1472,7 +2040,7 @@ export class ThermalViewer {
         const v = this.elementValue(h.point.x, h.point.y, h.point.z);
         value = Number.isFinite(v) ? v : null;
       }
-      this.emitProbe({ point: [h.point.x, h.point.y, h.point.z], temperature, field: this.capField, value });
+      this.emitProbe({ point: [h.point.x, h.point.y, h.point.z], temperature, field: this.capField === 'cracking' ? 'crackIndex' : this.capField, value });
       return;
     }
     this.emitProbe(null);
@@ -1498,6 +2066,7 @@ export class ThermalViewer {
       if (m.isMesh && m.material === this.matSel && m.visible) meshes.push(m);
     });
     for (const r of this.stageRecs) for (const m of r.meshes) if (m.visible) meshes.push(m);
+    if (this.shell?.mesh.visible) meshes.push(this.shell.mesh); // corteza coloreada con el campo (reemplaza al cuerpo)
     // El raycast de three.js ignora los planos de recorte: se descartan los impactos en partes recortadas
     // (cortes de sección y planos de capa), de modo que solo cuenta lo que se ve.
     const hit = this.raycaster.intersectObjects(meshes, false).find((h) => {

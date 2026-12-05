@@ -42,6 +42,11 @@ export interface AppState {
   stale: boolean;
   visibleScenario: ScenarioId;
   snapshotIndex: number;
+  /** Animación del visor 3D (§4.4): el mismo estado para el reproductor del panel derecho y la barra del visor. */
+  playing: boolean;
+  /** Velocidad de reproducción (× la base de 1 snapshot / 250 ms). */
+  animSpeed: number;
+  animLoop: boolean;
   pickMode: PickMode;
   running: boolean;
   progress: Partial<Record<ScenarioId, number>>;
@@ -78,6 +83,9 @@ export type Action =
   | { type: 'field/patch'; patch: Partial<FieldValidationSettings> }
   | { type: 'view/scenario'; scenario: ScenarioId }
   | { type: 'view/snapshot'; index: number }
+  | { type: 'anim/play'; playing: boolean }
+  | { type: 'anim/speed'; speed: number }
+  | { type: 'anim/loop'; loop: boolean }
   | { type: 'pick/set'; mode: PickMode }
   | { type: 'run/start'; scenarios: ScenarioId[] }
   | { type: 'run/progress'; scenario: ScenarioId; fraction: number }
@@ -101,6 +109,9 @@ export function initialState(project: ProjectInput = createDefaultProject()): Ap
     stale: false,
     visibleScenario: 'sinEnfriamiento',
     snapshotIndex: 0,
+    playing: false,
+    animSpeed: 1,
+    animLoop: true,
     pickMode: 'none',
     running: false,
     progress: {},
@@ -138,9 +149,15 @@ export function reducer(s: AppState, a: Action): AppState {
       // La validación en campo no altera el cálculo: no marca los resultados como desactualizados.
       return { ...s, project: { ...s.project, fieldValidation: { ...(s.project.fieldValidation ?? defaultFieldValidation(s.project.cooling.enabled)), ...a.patch } } };
     case 'view/scenario':
-      return { ...s, visibleScenario: a.scenario, snapshotIndex: peakIndex(s.results[a.scenario]) };
+      return { ...s, visibleScenario: a.scenario, snapshotIndex: peakIndex(s.results[a.scenario]), playing: false };
     case 'view/snapshot':
       return { ...s, snapshotIndex: a.index };
+    case 'anim/play':
+      return s.playing === a.playing ? s : { ...s, playing: a.playing };
+    case 'anim/speed':
+      return { ...s, animSpeed: a.speed };
+    case 'anim/loop':
+      return { ...s, animLoop: a.loop };
     case 'pick/set':
       return { ...s, pickMode: a.mode };
     case 'run/start': {
@@ -150,7 +167,7 @@ export function reducer(s: AppState, a: Action): AppState {
         delete results[sc];
         progress[sc] = 0;
       }
-      return { ...s, results, progress, running: true, error: null };
+      return { ...s, results, progress, running: true, error: null, playing: false };
     }
     case 'run/progress':
       return { ...s, progress: { ...s.progress, [a.scenario]: a.fraction } };
@@ -161,6 +178,7 @@ export function reducer(s: AppState, a: Action): AppState {
         progress: { ...s.progress, [a.result.scenario]: 1 },
         visibleScenario: a.result.scenario,
         snapshotIndex: peakIndex(a.result),
+        playing: false,
         stale: false,
         // Termocuplas realmente usadas por el worker (misma malla y trazado); no marca el proyecto como modificado.
         project: a.sensors ? { ...s.project, sensors: a.sensors } : s.project,
@@ -206,6 +224,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, () => initialState());
   const value = useMemo(() => ({ state, dispatch }), [state]);
   return createElement(StoreContext.Provider, { value }, children);
+}
+
+/** Como `useStore` pero devuelve null fuera de StoreProvider (visor de demostración). */
+export function useOptionalStore(): Ctx | null {
+  return useContext(StoreContext);
 }
 
 export function useStore(): Ctx {

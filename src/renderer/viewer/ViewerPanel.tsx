@@ -1,15 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, PourStage, ScenarioResult, Sensor, StageMode, Vec3 } from '../../shared/types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, PourStage, ScenarioId, ScenarioResult, Sensor, StageMode, Vec3 } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
 import { CONDITION_COLORS, CONDITION_LEGEND } from '../faceUi';
 import { ROLE_COLORS, ROLE_LABELS, sensorTempAt } from '../sensorUi';
 import { FaceContextMenu } from './FaceContextMenu';
 import { stageColor } from '../stageUi';
 import { ThermalViewer } from './ThermalViewer';
-import type { ProbeInfo, StressFieldData, ViewerStages } from './ThermalViewer';
-import { FIELD_LABELS, JCI_BELOW_COLOR, JCI_LEVELS, sigmaCssGradient, sigmaRange } from '../stressUi';
+import type { AnimFrameInfo, ProbeInfo, ViewerStages } from './ThermalViewer';
+import { FIELD_LABELS, JCI_BELOW_COLOR, JCI_LEVELS, sigmaCssGradient } from '../stressUi';
 import type { FieldKind } from '../stressUi';
 import { colormapCssGradient } from './colormap';
+import { useOptionalStore } from '../store';
+import { AnimationBar } from './AnimationBar';
+import { ANIM_FIELD_LABELS, AnimationController, BASE_MS_PER_SNAPSHOT, playbackSignal, sigmaScale, temperatureRange, timelineMarks } from './animation';
+import type { AnimField } from './animation';
+import { downloadBlob, recordVideo, videoFileName } from './animationVideo';
 import './viewer.css';
 import { SectionIcon } from '../icons/SectionIcon';
 
@@ -58,26 +63,6 @@ function bodiesBBox(bodies: ConcreteBody[]): BBox {
   return { min: mn, max: mx };
 }
 
-/** Rango de colores (°C): min/max sobre todos los snapshots, ignorando NaN, redondeado a enteros. */
-function colorRange(result: ScenarioResult | null): [number, number] {
-  if (!result) return [20, 60];
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const s of result.snapshots) {
-    const t = s.temperature;
-    for (let i = 0; i < t.length; i++) {
-      const v = t[i];
-      if (v < lo) lo = v; // NaN no cumple la comparación
-      if (v > hi) hi = v;
-    }
-  }
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [20, 60];
-  lo = Math.floor(lo);
-  hi = Math.ceil(hi);
-  if (hi <= lo) hi = lo + 1;
-  return [lo, hi];
-}
-
 /** Rango de colores del agua (°C): min/max de las temperaturas del agua en todos los snapshots, ignorando NaN. */
 function waterRange(result: ScenarioResult | null): [number, number] | null {
   if (!result) return null;
@@ -105,9 +90,23 @@ const SIGMA_GRADIENT = sigmaCssGradient();
 const fmtMech = (kind: FieldKind, v: number) => (kind === 'sigma1' ? `σ₁ = ${v.toFixed(2)} MPa` : kind === 'temperature' ? `T = ${v.toFixed(1)} °C` : `${kind === 'riskIndex' ? 'mín I_cr' : 'I_cr'} = ${v >= 99 ? '> 10 (sin tracción)' : v.toFixed(2)}`);
 const SECTION_LABEL: Record<Axis, string> = { x: 'Corte X', y: 'Corte Y', z: 'Corte Z' };
 
+/** Comprueba que el navegador pueda crear un contexto WebGL (2 o 1). */
+function webglAvailable(): boolean {
+  try {
+    const c = document.createElement('canvas');
+    return !!(c.getContext('webgl2') || c.getContext('webgl'));
+  } catch {
+    return false;
+  }
+}
+
+const fmtV = (v: number, d: number) => (Number.isFinite(v) ? v.toFixed(d) : '—');
+const SCENARIO_NAMES: Record<ScenarioId, string> = { sinEnfriamiento: 'Sin enfriamiento', conEnfriamiento: 'Con enfriamiento' };
+
 export function ViewerPanel(props: ViewerPanelProps) {
   const { bodies, circuits, pipeOuterDiameter, inletFace, outletFace, showInletOutlet, result, snapshotIndex, pickMode } =
     props;
+  const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<ThermalViewer | null>(null);
   const cbRef = useRef(props.onFacePicked);
@@ -121,9 +120,37 @@ export function ViewerPanel(props: ViewerPanelProps) {
     z: { on: false, pos: 0.5, flip: false },
   });
   const [probe, setProbe] = useState<ProbeInfo | null>(null);
-  const [field, setField] = useState<FieldKind>('temperature');
+  const [field, setField] = useState<AnimField>('temperature');
   const [risk, setRisk] = useState(false);
+  const [scaleInstant, setScaleInstant] = useState(false);
+  const [accumulate, setAccumulate] = useState(false);
+  const [smooth, setSmooth] = useState(true);
+  const [surface, setSurface] = useState(true);
+  const [info, setInfo] = useState<AnimFrameInfo | null>(null);
+  const [recProg, setRecProg] = useState<number | null>(null);
+  const [recErr, setRecErr] = useState<string | null>(null);
+  const cancelRec = useRef(false);
+  // Estado de reproducción: el del store (compartido con el panel derecho) o, sin store (visor de demostración), local.
+  const store = useOptionalStore();
+  const dispatch = store?.dispatch;
+  const [lPlaying, setLPlaying] = useState(false);
+  const [lSpeed, setLSpeed] = useState(1);
+  const [lLoop, setLLoop] = useState(true);
+  const playing = store ? store.state.playing : lPlaying;
+  const speed = store ? store.state.animSpeed : lSpeed;
+  const loop = store ? store.state.animLoop : lLoop;
+  const setPlaying = useCallback((b: boolean) => (dispatch ? dispatch({ type: 'anim/play', playing: b }) : setLPlaying(b)), [dispatch]);
+  const setSpeed = useCallback((v: number) => (dispatch ? dispatch({ type: 'anim/speed', speed: v }) : setLSpeed(v)), [dispatch]);
+  const setLoop = useCallback((b: boolean) => (dispatch ? dispatch({ type: 'anim/loop', loop: b }) : setLLoop(b)), [dispatch]);
+  const ctrlRef = useRef<AnimationController | null>(null);
+  if (!ctrlRef.current) ctrlRef.current = new AnimationController();
+  const ctrl = ctrlRef.current;
+  const [curIdx, setCurIdx] = useState(snapshotIndex);
+  const curIdxRef = useRef(snapshotIndex);
+  const latestIdx = useRef(snapshotIndex);
+  latestIdx.current = snapshotIndex;
   const [ready, setReady] = useState(false);
+  const [noGL, setNoGL] = useState(false);
   const [wire, setWire] = useState(false);
   const [colorMode, setColorMode] = useState<boolean | null>(null); // null = automático (activo sin resultado)
   const [showTC, setShowTC] = useState(true);
@@ -154,25 +181,36 @@ export function ViewerPanel(props: ViewerPanelProps) {
   const stageOn = colorStage && !!viewerStages;
   const menuBC = menu ? faces.find((f) => f.face === menu.face) ?? null : null;
 
-  const range = useMemo(() => colorRange(result), [result]);
+  const range = useMemo(() => temperatureRange(result), [result]); // escala fija: mín/máx de todos los snapshots
   const wRange = useMemo(() => waterRange(result), [result]);
   const stress = result?.stress ?? null;
-  const sigmaMax = useMemo(() => sigmaRange(result?.stress), [result]);
-  const snap = result && result.snapshots.length ? result.snapshots[Math.min(Math.max(snapshotIndex, 0), result.snapshots.length - 1)] : null;
-
-  const stressIdx = stress && stress.snapshots.length ? Math.min(Math.max(snapshotIndex, 0), stress.snapshots.length - 1) : -1;
-  const stressData = useMemo<StressFieldData | null>(() => {
-    if (!stress) return null;
-    const sn = stressIdx >= 0 ? stress.snapshots[stressIdx] : null;
-    return { elementGrid: stress.elementGrid, sigma1: sn?.sigma1 ?? null, crackIndex: sn?.crackIndex ?? null, minCrackIndex: stress.minCrackIndexField, sigmaMax };
-  }, [stress, stressIdx, sigmaMax]);
-  const effField: FieldKind = stress ? field : 'temperature';
+  const sigmaMax = useMemo(() => sigmaScale(result?.stress), [result]);
+  const nSnap = result?.snapshots.length ?? 0;
+  const snap = result && nSnap ? result.snapshots[Math.min(Math.max(curIdx, 0), nSnap - 1)] : null;
+  const effField: AnimField = stress ? field : 'temperature';
   const riskThreshold = props.minCrackIndex ?? 1.45;
+  const times = useMemo(() => (result ? result.snapshots.map((s) => s.timeH) : []), [result]);
+  const marks = useMemo(() => timelineMarks(result, viewerStages?.stages ?? []), [result, viewerStages]);
+  const scenarios = useMemo(
+    () => (store ? (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => store.state.results[s]).map((s) => ({ id: s, label: SCENARIO_NAMES[s] })) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store?.state.results],
+  );
 
   // Montaje / desmontaje
   useEffect(() => {
-    const v = new ThermalViewer(hostRef.current!);
+    // Sin WebGL (controlador de video ausente o aceleración deshabilitada) el visor no se crea; el análisis y el reporte siguen disponibles.
+    let v: ThermalViewer;
+    try {
+      if (!webglAvailable()) throw new Error('WebGL no disponible');
+      v = new ThermalViewer(hostRef.current!);
+    } catch (err) {
+      console.warn('Visor 3D deshabilitado:', err);
+      setNoGL(true);
+      return;
+    }
     viewerRef.current = v;
+    if (import.meta.env.DEV) (window as unknown as { __cmViewer?: ThermalViewer }).__cmViewer = v; // gancho de pruebas e2e (solo desarrollo)
     v.onProbe((p) => setProbe(p));
     setReady(true);
     return () => {
@@ -189,9 +227,6 @@ export function ViewerPanel(props: ViewerPanelProps) {
     viewerRef.current?.setStages(viewerStages);
   }, [viewerStages, bodies, ready]);
   useEffect(() => {
-    viewerRef.current?.setStageTime(snap ? snap.timeH : null);
-  }, [snap, viewerStages, ready]);
-  useEffect(() => {
     viewerRef.current?.setColorByStage(stageOn);
   }, [stageOn, bodies, viewerStages, ready]);
   useEffect(() => {
@@ -206,19 +241,89 @@ export function ViewerPanel(props: ViewerPanelProps) {
     if (showInletOutlet) v.setInletOutlet(inletFace, outletFace, bodiesBBox(bodies));
     else v.clearInletOutlet();
   }, [inletFace, outletFace, showInletOutlet, bodies, ready]);
+  // Nuevo resultado: el reloj se reconfigura (detiene la reproducción y cancela su rAF) antes de entregar los datos al visor.
+  useEffect(() => {
+    const idx = Math.min(Math.max(latestIdx.current, 0), Math.max(0, nSnap - 1));
+    playbackSignal.publish(idx, times); // tiempos del resultado para el reproductor del panel
+    ctrl.configure(nSnap, idx);
+    curIdxRef.current = idx;
+    setCurIdx(idx);
+    setInfo(null);
+  }, [ctrl, result, nSnap, times]);
   useEffect(() => {
     const v = viewerRef.current;
     if (!v) return;
-    v.setTemperatureField(result?.grid ?? null, snap?.temperature ?? null, range);
+    if (!result) v.setStageTime(null);
+    v.setAnimationData(result ? { result, tRange: range, sigmaMax, crackCrit: riskThreshold } : null);
+  }, [result, range, sigmaMax, riskThreshold, ready]);
+  useEffect(() => {
+    viewerRef.current?.setAnimOptions({ field: effField, scale: scaleInstant ? 'instant' : 'global', accumulate, smooth, surface });
+  }, [effField, scaleInstant, accumulate, smooth, surface, ready, result]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
     const wt = snap && snap.waterTemperature && snap.waterTemperature.length ? snap.waterTemperature : null;
     v.setWaterTemperatures(wt, wRange ?? range);
-  }, [result, snap, range, wRange, ready]);
+  }, [snap, range, wRange, ready]);
+  // Reloj → visor (cada cuadro) y → store (solo al cambiar de snapshot entero)
   useEffect(() => {
-    viewerRef.current?.setStressField(stressData);
-  }, [stressData, ready]);
+    const v = viewerRef.current;
+    if (!v) return;
+    let lastSync = 0;
+    let lastPub = 0;
+    const off = ctrl.onPos((pos) => {
+      v.setAnimPosition(pos);
+      const idx = Math.round(pos);
+      const now = performance.now();
+      // Al reproducir NO se despacha al store (re-renderizaría toda la app en cada snapshot y bajaría los fps a la mitad): el visor
+      // se mueve por su cuenta, el reproductor del panel derecho sigue la señal `playbackSignal` y el store recibe el índice al pausar.
+      if (idx !== curIdxRef.current && (!ctrl.playing || now - lastSync >= 250)) {
+        lastSync = now;
+        curIdxRef.current = idx;
+        setCurIdx(idx);
+        if (!ctrl.playing) dispatch?.({ type: 'view/snapshot', index: idx });
+      }
+      if (!ctrl.playing || now - lastPub >= 100) {
+        lastPub = now;
+        playbackSignal.publish(pos);
+      }
+    });
+    const offEnd = ctrl.onEnd(() => setPlaying(false));
+    v.onAnimFrame(setInfo);
+    return () => {
+      off();
+      offEnd();
+      v.onAnimFrame(null);
+      ctrl.pause(); // sin rAF pendiente al desmontar
+    };
+  }, [ctrl, ready, dispatch, setPlaying]);
+  // Índice del store (slider del panel derecho, cambio de escenario) → reloj, solo si no se está reproduciendo
   useEffect(() => {
-    viewerRef.current?.setCapField(effField);
-  }, [effField, ready]);
+    if (ctrl.playing || nSnap === 0) return;
+    const idx = Math.min(Math.max(snapshotIndex, 0), nSnap - 1);
+    if (Math.round(ctrl.pos) !== idx) ctrl.seek(idx);
+  }, [ctrl, snapshotIndex, nSnap]);
+  useEffect(() => {
+    ctrl.setSpeed(speed);
+    ctrl.setLoop(loop);
+    if (playing && nSnap > 1) ctrl.play();
+    else {
+      ctrl.pause();
+      // al detenerse, el índice del store/estado se alinea con la posición final
+      const idx = Math.round(ctrl.pos);
+      if (nSnap > 0 && idx !== curIdxRef.current) {
+        curIdxRef.current = idx;
+        setCurIdx(idx);
+        dispatch?.({ type: 'view/snapshot', index: idx });
+      }
+    }
+    viewerRef.current?.setAnimPlaying(playing && nSnap > 1, speed);
+  }, [ctrl, playing, speed, loop, nSnap, ready, dispatch]);
+  useEffect(() => {
+    return () => {
+      cancelRec.current = true; // aborta una grabación en curso al desmontar
+    };
+  }, []);
   useEffect(() => {
     viewerRef.current?.setRiskZones(risk && !!stress, riskThreshold);
   }, [risk, stress, riskThreshold, ready]);
@@ -274,12 +379,80 @@ export function ViewerPanel(props: ViewerPanelProps) {
     return () => window.removeEventListener('keydown', h);
   }, [pickMode, props.onCancelPick, props]);
 
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!result || nSnap < 2 || recProg !== null) return;
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return; // solo con el foco en el visor
+    if (e.key === ' ') {
+      e.preventDefault();
+      setPlaying(!playing);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      setPlaying(false);
+      ctrl.step(e.key === 'ArrowRight' ? 1 : -1);
+    }
+  };
+
+  const record = async () => {
+    const v = viewerRef.current;
+    if (!v || !result || nSnap < 2) return;
+    setPlaying(false);
+    ctrl.pause();
+    setRecErr(null);
+    cancelRec.current = false;
+    setRecProg(0);
+    const saved = ctrl.pos;
+    try {
+      const blob = await recordVideo({
+        canvas: v.canvas,
+        nSnapshots: nSnap,
+        durationMs: Math.max(3000, (nSnap * BASE_MS_PER_SNAPSHOT) / speed),
+        fps: 30,
+        scenarioLabel: SCENARIO_NAMES[result.scenario],
+        renderAt: (pos) => {
+          v.setAnimPosition(pos);
+          v.renderNow();
+          return v.frameInfo();
+        },
+        onProgress: (f) => setRecProg(f),
+        isCancelled: () => cancelRec.current,
+      });
+      if (!cancelRec.current) downloadBlob(blob, videoFileName(effField, result.scenario));
+    } catch (err) {
+      setRecErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      ctrl.seek(saved);
+      setRecProg(null);
+    }
+  };
+
+  const tScale: [number, number] = info?.tRange ?? range;
+  const sScale = info?.sigmaMax ?? sigmaMax;
+
   const setS = (a: Axis, patch: Partial<Sec>) => setSec((s) => ({ ...s, [a]: { ...s[a], ...patch } }));
   const view = (p: 'iso' | 'top' | 'front' | 'side') => viewerRef.current?.setView(p);
 
   return (
-    <div className="cmv-root">
+    <div
+      className="cmv-root"
+      ref={rootRef}
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+      onPointerDownCapture={(e) => {
+        const tag = (e.target as HTMLElement).tagName;
+        if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'BUTTON') rootRef.current?.focus({ preventScroll: true });
+      }}
+    >
       <div className="cmv-host" ref={hostRef} />
+      {noGL && (
+        <div className="cmv-nogl" role="alert" data-testid="viewer-nogl">
+          <b>Visor 3D no disponible</b>
+          <p>
+            El visor 3D necesita aceleración gráfica (WebGL). Actualice el controlador de video o habilite la aceleración por hardware. El
+            análisis y el reporte siguen disponibles.
+          </p>
+        </div>
+      )}
 
       {pickMode !== 'none' && (
         <div className="cmv-banner">
@@ -356,16 +529,6 @@ export function ViewerPanel(props: ViewerPanelProps) {
           <div className="cmv-sep" />
           {stress && (
             <>
-              <label className="cmv-row cmv-col">
-                <span>Campo en las secciones</span>
-                <select value={field} onChange={(e) => setField(e.target.value as FieldKind)} data-testid="field-select">
-                  {(['temperature', 'sigma1', 'crackIndex', 'riskIndex'] as FieldKind[]).map((k) => (
-                    <option key={k} value={k}>
-                      {FIELD_LABELS[k]}
-                    </option>
-                  ))}
-                </select>
-              </label>
               <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
                 <input type="checkbox" checked={risk} onChange={(e) => setRisk(e.target.checked)} data-testid="risk-check" />
                 Zonas con riesgo de fisura
@@ -436,18 +599,21 @@ export function ViewerPanel(props: ViewerPanelProps) {
 
       {result && snap && (
         <div className="cmv-legend">
-          <div className="cmv-legend-col">
+          <div className="cmv-legend-col" data-testid="legend-main">
             <div className="cmv-legend-title">
-              t = {fmtT(snap.timeH)} h
-              <small>{effField === 'temperature' ? 'Temperatura (°C)' : FIELD_LABELS[effField]}</small>
+              t = {fmtT(info?.timeH ?? snap.timeH)} h
+              <small>
+                {ANIM_FIELD_LABELS[effField]}
+                {scaleInstant ? ' · escala por instante' : ' · escala fija'}
+              </small>
             </div>
             {effField === 'temperature' && (
               <div className="cmv-legend-body">
                 <div className="cmv-bar" style={{ background: GRADIENT }} />
                 <div className="cmv-ticks">
-                  <span>{range[1]}</span>
-                  <span>{Math.round((range[0] + range[1]) / 2)}</span>
-                  <span>{range[0]}</span>
+                  <span>{tScale[1]}</span>
+                  <span>{Math.round((tScale[0] + tScale[1]) / 2)}</span>
+                  <span>{tScale[0]}</span>
                 </div>
               </div>
             )}
@@ -455,17 +621,17 @@ export function ViewerPanel(props: ViewerPanelProps) {
               <div className="cmv-legend-body" data-testid="legend-sigma">
                 <div className="cmv-bar" style={{ background: SIGMA_GRADIENT }} />
                 <div className="cmv-ticks">
-                  <span>+{sigmaMax.toFixed(1)} tracción</span>
+                  <span>+{sScale.toFixed(1)} tracción</span>
                   <span>0</span>
-                  <span>−{sigmaMax.toFixed(1)} compresión</span>
+                  <span>−{sScale.toFixed(1)} compresión</span>
                 </div>
               </div>
             )}
-            {(effField === 'crackIndex' || effField === 'riskIndex') && (
+            {effField === 'crackIndex' && (
               <div className="cmv-levels" data-testid="legend-icr">
                 {[
-                  { c: JCI_LEVELS[0].color, t: '> 1.75' },
-                  { c: JCI_LEVELS[1].color, t: '1.45 – 1.75' },
+                  { c: JCI_LEVELS[0].color, t: '≥ 1.85' },
+                  { c: JCI_LEVELS[1].color, t: '1.45 – 1.85' },
                   { c: JCI_LEVELS[2].color, t: '1.0 – 1.45' },
                   { c: JCI_BELOW_COLOR, t: '< 1.0' },
                 ].map((l) => (
@@ -475,6 +641,22 @@ export function ViewerPanel(props: ViewerPanelProps) {
                   </div>
                 ))}
               </div>
+            )}
+            {effField === 'cracking' && (
+              <div className="cmv-levels" data-testid="legend-cracking">
+                <div>
+                  <i style={{ background: JCI_BELOW_COLOR }} />I_cr &lt; 1.0 · fisuración probable (P ≥ 50 %)
+                </div>
+                <div>
+                  <i style={{ background: JCI_LEVELS[2].color }} />I_cr &lt; {riskThreshold} · riesgo
+                </div>
+                <small>{accumulate ? 'Acumulado: mín I_cr hasta t' : 'Instantáneo'}</small>
+              </div>
+            )}
+            {info && effField !== 'cracking' && (
+              <small className="cmv-legend-inst" data-testid="legend-instant">
+                Instante: {effField === 'crackIndex' ? `mín I_cr ${fmtV(info.instMin, 2)}` : `máx ${fmtV(info.instMax, effField === 'sigma1' ? 2 : 1)} · mín ${fmtV(info.instMin, effField === 'sigma1' ? 2 : 1)} ${effField === 'sigma1' ? 'MPa' : '°C'}`}
+              </small>
             )}
           </div>
           {wRange && snap.waterTemperature && snap.waterTemperature.length > 0 && (
@@ -518,7 +700,60 @@ export function ViewerPanel(props: ViewerPanelProps) {
         </div>
       )}
 
+
+      <div className={result && nSnap > 1 ? 'cmv-bottom' : 'cmv-bottom cmv-bottom-bare'}>
+      {probe && (
+        <div className="cmv-probe">
+          {probe.field === 'temperature'
+            ? probe.temperature !== null
+              ? `T = ${probe.temperature.toFixed(1)} °C`
+              : 'T = —'
+            : probe.value !== null
+              ? fmtMech(probe.field, probe.value)
+              : `${FIELD_LABELS[probe.field].split(' (')[0]} = —`}{' '}
+          en (
+          {probe.point.map((c) => c.toFixed(2)).join(', ')}) m
+        </div>
+      )}
       <div className="cmv-help">Rueda: zoom · Izq: rotar · Medio/Shift: desplazar · Der: condición de cara</div>
+      {result && nSnap > 1 && (
+        <AnimationBar
+          ctrl={ctrl}
+          times={times}
+          marks={marks}
+          playing={playing}
+          onPlay={setPlaying}
+          speed={speed}
+          onSpeed={setSpeed}
+          loop={loop}
+          onLoop={setLoop}
+          field={effField}
+          onField={setField}
+          hasStress={!!stress}
+          scaleInstant={scaleInstant}
+          onScaleInstant={setScaleInstant}
+          accumulate={accumulate}
+          onAccumulate={setAccumulate}
+          smooth={smooth}
+          onSmooth={setSmooth}
+          surface={surface}
+          onSurface={setSurface}
+          info={info}
+          scenarios={scenarios}
+          scenario={result.scenario}
+          onScenario={(sc) => {
+            setPlaying(false);
+            dispatch?.({ type: 'view/scenario', scenario: sc });
+          }}
+          recording={recProg}
+          onRecord={() => void record()}
+          onCancelRecord={() => {
+            cancelRec.current = true;
+          }}
+          recordError={recErr}
+        />
+      )}
+      </div>
 
       {menu && menuBC && (
         <FaceContextMenu
@@ -567,19 +802,6 @@ export function ViewerPanel(props: ViewerPanelProps) {
         );
       })()}
 
-      {probe && (
-        <div className="cmv-probe">
-          {probe.field === 'temperature'
-            ? probe.temperature !== null
-              ? `T = ${probe.temperature.toFixed(1)} °C`
-              : 'T = —'
-            : probe.value !== null
-              ? fmtMech(probe.field, probe.value)
-              : `${FIELD_LABELS[probe.field].split(' (')[0]} = —`}{' '}
-          en (
-          {probe.point.map((c) => c.toFixed(2)).join(', ')}) m
-        </div>
-      )}
     </div>
   );
 }

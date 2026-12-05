@@ -215,7 +215,7 @@ describe('5. enfriamiento reduce el pico', () => {
     expect(con.calcLog.some((e) => e.section === 'Enfriamiento')).toBe(true);
     for (const e of con.calcLog) {
       expect(e.formulaTex.length).toBeGreaterThan(0);
-      expect(Number.isFinite(e.result)).toBe(true);
+      expect(Number.isFinite(e.result) || (Number.isNaN(e.result) && e.unit === '')).toBe(true); // NaN = nota sin valor
     }
   });
 });

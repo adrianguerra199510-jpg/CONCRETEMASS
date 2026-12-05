@@ -20,6 +20,11 @@ describe('buildReportHtml', () => {
     expect(html).toContain('Proyecto &lt;prueba&gt;');
     expect(html).toContain('data:image/png;base64,AAAA');
   });
+  it('el HTML lleva el CSS de KaTeX (oculta .katex-mathml) y fuentes', () => {
+    expect(html).toMatch(/\.katex-mathml\{[^}]*clip(-path)?:/);
+    expect(html).toContain('@font-face');
+    expect(html).not.toMatch(/Resultado: <b>[^<]*–<\/b>/);
+  });
   it('KaTeX renderiza sin lanzar', () => {
     expect(() => katex.renderToString('\\frac{a}{b}', { displayMode: true })).not.toThrow();
   });
@@ -126,7 +131,7 @@ describe('buildReportHtml', () => {
       expect(h).toContain('Esfuerzos FEM: acoplamiento');
     });
     it('conclusión con nivel JCI alcanzado y estado por escenario', () => {
-      expect(h).toContain('Nivel JCI alcanzado: ≥ 1.75');
+      expect(h).toContain('Nivel JCI alcanzado: ≥ 1.45');
       expect(h).not.toContain('No alcanza ningún nivel JCI');
       expect(h).toContain('CUMPLE');
       expect(h).toContain('armadura de control de fisuras');

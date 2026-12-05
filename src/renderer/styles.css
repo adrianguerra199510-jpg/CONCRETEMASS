@@ -171,3 +171,15 @@ body {
 .quick-row .btn { padding: 3px 8px; }
 .fv-sensors { max-height: 170px; overflow-y: auto; border: 1px solid #d5dbe1; border-radius: 4px; padding: 3px 6px; margin: 4px 0; }
 .fv-list { margin: 3px 0 6px 16px; padding: 0; font-size: 11.5px; }
+
+/* QA v0.1.1 */
+.stale-banner { position: sticky; top: 0; z-index: 20; }
+.results-root.stale .card, .results-root.stale .chart, .results-root.stale table.cmp { opacity: 0.55; }
+.cw-table td.bad-cell { color: var(--bad); font-weight: 700; }
+.card .kv b, .cw-table td, .cw-table th { white-space: nowrap; }
+.chart .u-legend { font-size: 11px; text-align: left; white-space: nowrap; overflow-x: auto; }
+.chart .u-legend .u-series { display: inline-block; margin-right: 8px; }
+.opt-table-wrap { overflow-x: auto; }
+.opt-table { font-size: 11px; table-layout: auto; width: max-content; min-width: 100%; }
+.opt-table th, .opt-table td { padding: 3px 6px; white-space: nowrap; overflow: visible; }
+.opt-table col { width: auto !important; }

@@ -329,6 +329,13 @@ class ThermalViewer {
   setInletOutlet(inlet: FaceId, outlet: FaceId, bbox: BBox): void // flechas: entrada azul, salida roja, con etiqueta
   setTemperatureField(grid: VoxelGrid | null, temperature: Float32Array | null, range: [number, number]): void
   setSection(axis: 'x'|'y'|'z', enabled: boolean, position01: number, flip: boolean): void
+  // Animación (§4.4)
+  setAnimationData(data: AnimData | null): void       // resultado + escalas fijas; prepara buffers y la corteza exterior
+  setAnimOptions(o: Partial<AnimOptions>): void       // campo, escala global/instante, acumulado, suavizado, superficie
+  setAnimPosition(pos: number): void                  // posición fraccionaria de snapshot; recolorea corteza, tapas y volúmenes
+  setAnimPlaying(playing: boolean, speed?: number): void
+  onAnimFrame(cb): void                               // AnimFrameInfo (leyenda, volumen fisurado)
+  renderNow(): HTMLCanvasElement                      // dibuja de inmediato (grabación de video)
   setPickMode(mode: 'none'|'inlet'|'outlet', onPick: (face: FaceId) => void): void // hover resalta la cara del bbox
   onProbe(cb: (p: { point: Vec3; temperature: number | null } | null) => void): void
   setView(preset: 'iso'|'top'|'front'|'side'): void
@@ -350,12 +357,28 @@ interface ViewerPanelProps {
   pipeOuterDiameter: number;
   inletFace: FaceId; outletFace: FaceId; showInletOutlet: boolean;
   result: ScenarioResult | null;       // escenario mostrado
-  snapshotIndex: number;               // índice en result.snapshots
+  snapshotIndex: number;               // índice en result.snapshots (semilla/salto; la animación la mueve el reloj interno, §4.4)
   pickMode: 'none' | 'inlet' | 'outlet';
   onFacePicked: (face: FaceId, mode: 'inlet' | 'outlet') => void;
 }
 ```
 La barra de herramientas superpuesta del visor contiene opacidad del concreto, las 3 secciones (casilla + deslizador + invertir), las vistas, alambre y la leyenda. El rango de colores es min/max sobre todos los snapshots del resultado.
+
+### 4.4 Animación de temperatura, esfuerzos y fisuración (`viewer/animation*.ts`, `AnimationBar.tsx`)
+
+**Antes (estado previo).** Solo se animaba el recoloreo de las *tapas de corte* (DataTexture) con el snapshot entero del slider del panel derecho. La superficie exterior del concreto **no** cambiaba de color (gris o color por condición/etapa), las zonas de riesgo («cubos rojos») usaban el **mínimo I_cr en todo el tiempo** (no variaban con t), σ₁/I_cr se tomaban del snapshot entero más cercano (sin interpolar) y el play era un `setInterval` en `ResultsPanel` que despachaba al store en cada paso.
+
+**Ahora.**
+- **Reloj único** (`AnimationController`): posición fraccionaria `pos` (índice de snapshot), velocidad (0.5×/1×/2×/4×; 1× = 1 snapshot cada 250 ms), bucle; avanza con `requestAnimationFrame` solo al reproducir y cancela el cuadro al pausar/reconfigurar/desmontar. El estado compartido está en el store (`playing`, `animSpeed`, `animLoop`, `snapshotIndex`): el play del panel y el de la barra del visor son el mismo. Al reproducir **no** se despacha al store en cada snapshot (re-renderizar toda la app a cada paso bajaba los fps a la mitad): el visor se mueve por su cuenta, el reproductor del panel sigue la señal `playbackSignal` y el store recibe el índice al pausar o saltar.
+- **Barra de animación** dentro del visor (inferior): ⏮ ◂ ▶/⏸ ▸ ⏭, velocidad, bucle, etiqueta `t = 36.0 h (1 d 12 h)`, deslizador continuo con marcas (T pico, máx σ₁, mín I_cr, nacimiento de etapas; clic = saltar), selector de escenario (si hay ambos), selector de campo, «Acumulado» (modo Fisuración), «Escala por instante», «Suavizar», «Superficie» y «Grabar video». Teclado con el foco en el visor: espacio = play/pausa, ←/→ = paso.
+- **Campos animados:** Temperatura (°C), Esfuerzo σ₁ (MPa), Índice de fisuración I_cr y Fisuración, **en la superficie exterior y en los cortes** en cada instante. Los campos por snapshot se interpolan linealmente en el tiempo celda a celda (T) o elemento a elemento (σ₁, I_cr; I_cr saturado a 6 antes de interpolar). Sin dato (NaN: etapa no colocada o elemento inactivo) la superficie se ve gris y la tapa transparente.
+- **Superficie exterior:** corteza de **caras expuestas** de la malla de vóxeles (`buildShell`: caras de celdas de concreto colocado cuyo vecino no es concreto; sin caras internas). Geometría construida una vez (y al cambiar el conjunto de etapas colocadas); por cuadro solo se reescribe el atributo de color. T: color por vértice = media de las ≤ 8 celdas que comparten la esquina (suave); σ₁/I_cr: color por cara = elemento mecánico que la contiene (se distingue cada elemento). Con > 60 000 caras la T también va por cara. Con la corteza activa se ocultan las mallas de los cuerpos (quedan aristas y contornos de etapas); el clic derecho de condición de cara sigue funcionando sobre la corteza.
+- **Modo Fisuración:** dentro del concreto translúcido (corteza al 18 %) se dibujan los volúmenes de elementos con **I_cr < 1.0** en rojo sólido («fisuración probable», P ≥ 50 %, JCI 2016) y **1.0 ≤ I_cr < minCrackIndex** en naranja semitransparente («riesgo»). Malla de **caras exteriores de la región** (`regionBoundary`, culling de caras internas, buffers reutilizados con `drawRange`; sin un cubo por elemento). «Acumulado» usa el mínimo I_cr hasta t (`CumulativeMin`: la fisura no se cierra). La barra muestra el volumen fisurado: V = Σ elementos·h³ [m³] y % del volumen total (elementos activos en algún instante; los elementos de borde cuentan como h³ completos).
+- **Escala fija:** T = mín/máx de **todos** los snapshots del escenario (enteros); σ₁ = ±máx|σ₁| global (redondeado a 0.1 MPa, centrada en 0); I_cr = niveles JCI fijos 1.85/1.45/1.0 (`stressUi.JCI_LEVELS`). La leyenda muestra la escala y el **máx/mín del instante**. «Escala por instante» usa el rango del cuadro actual.
+- **Interpolación:** lineal en el tiempo entre snapshots (opción «Suavizar»); se desactiva a 4× al reproducir (< 2 cuadros por snapshot). Durante la reproducción las tapas se muestrean a 160 px (256 px en reposo). Los buffers de interpolación se reutilizan (sin asignaciones por cuadro).
+- **Grabar video:** `canvas.captureStream(30)` + `MediaRecorder` (webm VP9 → VP8) sobre un canvas compuesto (fondo + 3D + tiempo + leyenda con valores del instante). Recorre todo el rango una vez a la velocidad elegida (mín. 3 s); la posición sale del reloj de pared (si el render es lento el video conserva la duración con menos cuadros). Descarga `concretemass-<campo>-<escenario>.webm`.
+- **Recursos:** las geometrías no se recrean por cuadro; el rAF se cancela al pausar, al cambiar de resultado y al desmontar; `dispose()` libera corteza, volúmenes y materiales. Gancho de pruebas e2e: `window.__cmViewer` (solo en desarrollo).
+- **Pruebas:** `src/renderer/__tests__/animation.test.ts` (interpolación, rangos globales, volumen fisurado, acumulado, marcas, controlador, corteza y regiones con áreas/conteos analíticos).
 
 ### 4.1 Clic derecho en una cara y termocuplas en el visor
 - **Clic derecho** sobre el concreto: el raycast toma la normal del triángulo y la convierte en FaceId según su eje dominante. Aparece un menú contextual flotante junto al cursor.
@@ -375,8 +398,8 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 - **Reporte:** subsección "Estimación del ancho de fisura" dentro de la de esfuerzos, con método, fórmulas sustituidas del calcLog, tabla por zona (I_cr, σ₁, ε_r, ε_ctu, ε_cr, s_r,max, w_k, w_lim, cumple), A_s,min, notas y limitación.
 - **Gráficas de retracción:** deformación libre en el punto crítico (térmica, autógena, secado y total, en µm/m).
 - **Visor.**
-  - Selector "Campo: Temperatura / Esfuerzo σ₁ / Índice de fisuración / Riesgo (mín I_cr)" en las tapas de sección, con leyenda y unidades.
-  - La escala de I_cr es divergente: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.75, verde > 1.75.
+  - Selector «Campo» (Temperatura / Esfuerzo σ₁ / Índice de fisuración / Fisuración) en la barra de animación del visor (§4.4), aplicado a la superficie y a las tapas de sección, con leyenda y unidades.
+  - La escala de I_cr es divergente: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.85, verde ≥ 1.85 (JCI 2016).
   - Casilla "Zonas con riesgo de fisura": cubos rojos semitransparentes en los elementos con mín I_cr < criterio.
 - **Resultados.**
   - Tarjetas: σ₁ máx, mín I_cr (FEM), P y la zona crítica.

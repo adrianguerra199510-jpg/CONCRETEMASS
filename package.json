@@ -1,12 +1,13 @@
 {
   "name": "concretemass",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/adrianguerra199510-jpg/CONCRETEMASS.git"
   },
   "private": true,
   "description": "Análisis térmico de concreto masivo",
+  "desktopName": "concretemass.desktop",
   "main": "dist-electron/main.js",
   "scripts": {
     "postinstall": "node scripts/copy-wasm.mjs",
@@ -99,6 +100,7 @@
         "AppImage"
       ],
       "category": "Science",
+      "syncDesktopName": true,
       "maintainer": "CONCRETEMASS <info@concretemass.local>"
     }
   }

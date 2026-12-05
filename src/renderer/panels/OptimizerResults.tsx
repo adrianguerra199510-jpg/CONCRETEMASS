@@ -9,17 +9,17 @@ const fmt$ = (v: number) => v.toLocaleString('es', { maximumFractionDigits: 0 })
 /** Columnas compactas: caben en el panel derecho (≈ 390 px) sin desplazamiento horizontal; `w` = ancho en px. */
 const COLS: { key: SortKey; label: string; f: (c: OptimizerCandidate) => string; title: string; w: number }[] = [
   { key: 'pass', label: '✓', f: (c) => (c.pass ? '✔' : '✘'), title: 'Cumple / no cumple', w: 16 },
-  { key: 'spacing', label: 's', f: (c) => String(c.spacing), title: 'Espaciamiento (m)', w: 26 },
-  { key: 'flowLpm', label: 'Q', f: (c) => String(c.flowLpm), title: 'Caudal (L/min)', w: 22 },
-  { key: 'inletTemperature', label: 'Tent', f: (c) => String(c.inletTemperature), title: 'T del agua de entrada (°C)', w: 27 },
-  { key: 'circuitMode', label: 'Mod', f: (c) => (c.circuitMode === 'perLayer' ? 'capa' : 'serie'), title: 'Modo de circuitos (capa = un circuito por capa)', w: 29 },
-  { key: 'insulationR', label: 'R', f: (c) => String(c.insulationR), title: 'Aislamiento adicional (m²K/W)', w: 24 },
-  { key: 'placementTemperature', label: 'Tcol', f: (c) => String(c.placementTemperature), title: 'T de colocación (°C)', w: 27 },
-  { key: 'pipeLength', label: 'L', f: (c) => c.pipeLength.toFixed(0), title: 'Longitud de tubería (m)', w: 27 },
-  { key: 'Tmax', label: 'T máx', f: (c) => c.Tmax.toFixed(1), title: 'T máxima (°C)', w: 31 },
-  { key: 'dTmax', label: 'ΔT', f: (c) => c.dTmax.toFixed(1), title: 'Diferencial máximo (°C)', w: 26 },
+  { key: 'spacing', label: 's (m)', f: (c) => String(c.spacing), title: 'Espaciamiento (m)', w: 26 },
+  { key: 'flowLpm', label: 'Q (L/min)', f: (c) => String(c.flowLpm), title: 'Caudal (L/min)', w: 22 },
+  { key: 'inletTemperature', label: 'T ent (°C)', f: (c) => String(c.inletTemperature), title: 'T del agua de entrada (°C)', w: 27 },
+  { key: 'circuitMode', label: 'Modo', f: (c) => (c.circuitMode === 'perLayer' ? 'capa' : 'serie'), title: 'Modo de circuitos (capa = un circuito por capa)', w: 29 },
+  { key: 'insulationR', label: 'R (m²K/W)', f: (c) => String(c.insulationR), title: 'Aislamiento adicional (m²K/W)', w: 24 },
+  { key: 'placementTemperature', label: 'T col (°C)', f: (c) => String(c.placementTemperature), title: 'T de colocación (°C)', w: 27 },
+  { key: 'pipeLength', label: 'L (m)', f: (c) => c.pipeLength.toFixed(0), title: 'Longitud de tubería (m)', w: 27 },
+  { key: 'Tmax', label: 'T máx (°C)', f: (c) => c.Tmax.toFixed(1), title: 'T máxima (°C)', w: 31 },
+  { key: 'dTmax', label: 'ΔT (°C)', f: (c) => c.dTmax.toFixed(1), title: 'Diferencial máximo (°C)', w: 26 },
   { key: 'IcrMin', label: 'I_cr', f: (c) => c.IcrMin.toFixed(2), title: 'Índice de fisuración mínimo', w: 29 },
-  { key: 'cost', label: '$', f: (c) => fmt$(c.cost), title: 'Costo total', w: 38 },
+  { key: 'cost', label: 'Costo (USD)', f: (c) => fmt$(c.cost), title: 'Costo total', w: 38 },
   { key: 'governing', label: 'Gobierna', f: (c) => GOVERNING_LABELS[c.governing] + (c.violation > 0 ? ` +${(c.violation * 100).toFixed(0)}%` : ''), title: 'Criterio que gobierna (T máx., ΔT o I_cr) y su violación relativa si no cumple', w: 46 },
 ];
 

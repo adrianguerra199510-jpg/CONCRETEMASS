@@ -720,7 +720,7 @@ function buildCalcLog(
     add('Enfriamiento', "Resistencia por metro: concreto (radio equivalente de Peaceman)", "R'_{conc} = \\dfrac{\\ln(r_e/r_o)}{2\\pi k_c},\\ r_e = 0.208\\,\\Delta x",
       `R'_{conc} = \\dfrac{\\ln(${t(hyd.rEquiv)}/${t(Do / 2)})}{2\\pi\\cdot${t(mix.conductivity)}}`, hyd.Rterms.ground, 'm·K/W', 'Peaceman (1978)');
     add('Enfriamiento', "Resistencia total por metro", "R' = R'_{conv} + R'_{pared} + R'_{conc}", `R' = ${t(hyd.Rterms.conv)} + ${t(hyd.Rterms.wall)} + ${t(hyd.Rterms.ground)}`, hyd.Rprime, 'm·K/W', 'ACI 207.4R');
-    for (const wmsg of hyd.warnings) add('Enfriamiento', `Advertencia: ${wmsg}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.4');
+    for (const wmsg of hyd.warnings) add('Enfriamiento', `Advertencia: ${wmsg}`, '\\text{—}', '\\text{—}', NaN, '', 'ARQUITECTURA 3.4');
     add('Enfriamiento', 'Longitud total de tubería', 'L = \\sum_{circuitos} L_c', `L = ${t(net.totalLength)}\\ \\text{(${circuits.length} circuito(s); dentro de celdas activas: ${t(net.insideLength)} m)}`, net.totalLength, 'm', 'Trazado generado');
     const EN = 'Enfriamiento';
     const Qv = cooling.flowLpm / 60000;
@@ -812,27 +812,33 @@ function buildCalcLog(
       `\\alpha = ${t(mix.alphaThermal)}\\ \\text{K}^{-1},\\ \\nu_c = ${t(ss.poissonConcrete)},\\ E_{suelo} = ${t(ss.soilE)}\\ \\text{MPa},\\ \\nu_s = ${t(ss.soilPoisson)}`,
       sr.solverStats.elements, 'elementos', 'Zienkiewicz & Taylor; ARQUITECTURA 3.11');
     add('Esfuerzos', 'Incremento de esfuerzo en el centro del elemento (acumulado en el tiempo)', '\\Delta\\sigma_e = D_e\\left(\\bar B\\,\\Delta u_e - \\Delta\\varepsilon_{th,e}\\right),\\quad \\sigma_e \\leftarrow \\sigma_e + \\Delta\\sigma_e',
-      `\\text{elementos nuevos: }\\sigma_e = 0\\ (\\alpha \\ge ${t(0.05)})`, 0, '', 'ARQUITECTURA 3.11');
+      `\\text{elementos nuevos: }\\sigma_e = 0\\ (\\alpha \\ge ${t(0.05)})`, NaN, '', 'ARQUITECTURA 3.11');
     add('Esfuerzos', `Esfuerzo principal máximo σ₁ en el punto crítico (t = ${t(cr.timeH)} h, zona ${cr.zone})`, '\\sigma_1 = \\lambda_{max}(\\sigma)',
       `\\sigma_1 = ${t(cr.sigma1)}\\ \\text{MPa}`, cr.sigma1, 'MPa', 'ARQUITECTURA 3.11');
     add('Esfuerzos', 'Índice de fisuración FEM en el punto crítico', 'I_{cr} = \\dfrac{f_t}{\\sigma_1}', `I_{cr} = \\dfrac{${t(cr.ft)}}{${t(cr.sigma1)}}`, cr.crackIndex, '–', JCI);
-    add('Esfuerzos', 'Probabilidad de fisuración (JCI; verificar coeficientes antes de publicar)', 'P = 1 - \\exp\\left[-\\left(\\dfrac{I_{cr}}{0.92}\\right)^{-4.29}\\right]',
+    add('Esfuerzos', 'Probabilidad de fisuración (JCI 2016)', 'P = 1 - \\exp\\left[-\\left(\\dfrac{I_{cr}}{0.92}\\right)^{-4.29}\\right]',
       `P = 1 - \\exp\\left[-\\left(\\dfrac{${t(cr.crackIndex)}}{${t(JCI_P_A)}}\\right)^{-${t(JCI_P_B)}}\\right]`, crackProbability(cr.crackIndex), '–', JCI);
     add('Esfuerzos', 'Fracción de volumen de concreto con mín I_cr < criterio', 'f_{riesgo} = \\dfrac{V(I_{cr,min} < I_{lim})}{V_{concreto}}',
       `f_{riesgo} = ${t(sr.riskVolumeFraction)}\\ (I_{lim} = ${t(input.criteria.minCrackIndex)})`, sr.riskVolumeFraction, '–', 'ARQUITECTURA 3.11');
     const rs = info.restraint;
     add('Esfuerzos', `Restricciones: base del suelo empotrada y laterales deslizantes; ${rs.existingFaces} cara(s) de elemento en concreto existente empotradas; ${rs.springNodes} nodo(s) con resortes de balasto (normal k = k_s·A_trib, tangencial 0.5k)${rs.minimal321 ? '; sin restricciones: apoyos mínimos 3-2-1' : ''}`,
       'k_n = k_s\\,A_{trib},\\quad k_t = 0.5\\,k_n', `k_s = ${t(ss.subgradeModulus)}\\ \\text{MPa/m},\\ A_{trib} = \\dfrac{(${t(info.size)})^{2}}{4}`, rs.fixedDofs, 'gdl fijados', 'ARQUITECTURA 3.11');
-    add('Esfuerzos', `Solución: agrupación ${info.coarsen}×${info.coarsen}×${info.coarsen} celdas (elemento de ${t(info.size)} m), ${sr.solverStats.elements} elementos máx., ${sr.solverStats.steps} pasos, PCG con Jacobi por bloques 3×3 (tol. 1e-6): iteraciones medias`,
+    add('Esfuerzos', `Solución: agrupación ${info.coarsen}×${info.coarsen}×${info.coarsen} celdas (elemento de ${t(info.size)} m), ${sr.solverStats.elements} elementos máx., ${sr.solverStats.steps} pasos, PCG con precondicionador multinivel (V-cycle simétrico, Gauss-Seidel por bloques 3×3, Galerkin 2×2×2, Cholesky en la malla gruesa; tol. 1e-6): iteraciones medias`,
       '\\bar n_{it} = \\dfrac{1}{N_{pasos}}\\sum_i n_{it,i}', `\\bar n_{it} = ${t(sr.solverStats.avgIterations)}\\ (${t(sr.solverStats.elapsedS)}\\ \\text{s})`, sr.solverStats.avgIterations, 'iter', 'ARQUITECTURA 3.11');
-    for (const w of info.warnings) add('Esfuerzos', `Advertencia: ${w}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
-    add('Esfuerzos', 'Hipótesis: no se considera el peso propio; la retracción autógena y por secado se incluye según la configuración (ver Retracción); acoplamiento térmico → mecánico en un solo sentido', '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
-    if (info.coarsen === 2) add('Esfuerzos', `Advertencia: ${coarsenWarning(info.size)}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    for (const w of info.warnings) add('Esfuerzos', `Advertencia: ${w}`, '\\text{—}', '\\text{—}', NaN, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Hipótesis: no se considera el peso propio; la retracción autógena y por secado se incluye según la configuración (ver Retracción); acoplamiento térmico → mecánico en un solo sentido', '\\text{—}', '\\text{—}', NaN, '', 'ARQUITECTURA 3.11');
+    if (info.coarsen === 2) add('Esfuerzos', `Advertencia: ${coarsenWarning(info.size)}`, '\\text{—}', '\\text{—}', NaN, '', 'ARQUITECTURA 3.11');
     add('Esfuerzos', 'Esfuerzo principal máximo σ₁ en todo el dominio y el tiempo', '\\sigma_{1,max} = \\max_{e,t}\\sigma_1', `\\sigma_{1,max} = ${t(Math.max(0, ...sr.series.maxSigma1))}\\ \\text{MPa}`, Math.max(0, ...sr.series.maxSigma1), 'MPa', 'ARQUITECTURA 3.11');
     add('Esfuerzos', `Intervalo de pasos mecánicos ${t(ss.everyH)} h; tiempo mínimo de evaluación ${t(CRACK_EVAL_FROM_H)} h`, 't_{eval} \\ge 12\\ \\text{h}', `\\Delta t_{mec} = ${t(ss.everyH)}\\ \\text{h}`, ss.everyH, 'h', 'ARQUITECTURA 3.11');
-    add('Esfuerzos', 'Niveles de I_cr (JCI): ≥ 1.75 prevenir fisuras (alta exigencia); ≥ 1.45 prevenir fisuración; ≥ 1.0 limitar el ancho de fisura',
-      'I_{cr} \\ge 1.75,\\ 1.45,\\ 1.0', `I_{cr,min} = ${t(cr.crackIndex)}`, cr.crackIndex, '–', JCI,
+    add('Esfuerzos', 'Niveles de I_cr (JCI 2016): ≥ 1.85 (P ≈ 5 %) prevención de fisuras; ≥ 1.45 (P ≈ 13 %); ≥ 1.0 (P ≈ 50 %) limitar el ancho de fisura',
+      'I_{cr} \\ge 1.85,\\ 1.45,\\ 1.0', `I_{cr,min} = ${t(cr.crackIndex)}`, cr.crackIndex, '–', JCI,
       cr.crackIndex >= input.criteria.minCrackIndex);
+    // Verificación de la curva P(I_cr) contra los niveles de la guía (I_cr = 1.0 ↔ P ≈ 50 %; I_cr ≥ 1.85 ↔ P ≤ 5 %).
+    const P10 = crackProbability(1.0), P185 = crackProbability(1.85);
+    const Psub = (v: number, P: number) => `P(${t(v)}) = 1 - \\exp\\left[-\\left(\\dfrac{${t(v)}}{${t(JCI_P_A)}}\\right)^{-${t(JCI_P_B)}}\\right] = ${t(100 * P)}\\ \\%`;
+    add('Esfuerzos', 'Verificación de la curva de probabilidad con los niveles JCI: P(1.0) ≈ 50 % y P(1.85) ≈ 5 %',
+      'P(I_{cr}) = 1 - \\exp\\left[-\\left(\\dfrac{I_{cr}}{0.92}\\right)^{-4.29}\\right]',
+      `${Psub(1.0, P10)};\\quad ${Psub(1.85, P185)}`, 100 * P185, '%', JCI);
   }
   // ── Retracción (ARQUITECTURA 3.12) ──
   if (ctx.stress) {
@@ -913,8 +919,8 @@ function buildCalcLog(
       'A_{s,min} = \\dfrac{k_c\\,k\\,f_{ct,eff}\\,A_{ct}}{\\sigma_s},\\ A_{ct} = 1000\\,h_{c,eff}',
       `A_{s,min} = \\dfrac{${t(am.kc)}\\cdot${t(am.k)}\\cdot${t(am.fctEff)}\\cdot${t(1000 * am.hcEff)}}{${t(cs.fyk)}}`, am.AsMin, 'mm²/m', 'EN 1992-1-1 §7.3.2', am.pass);
     add('Ancho de fisura', 'Factor k de efecto de la altura de la sección (1.0 para h ≤ 300 mm; 0.65 para h ≥ 800 mm; interpolación lineal)', 'k = 1 - 0.35\\,\\dfrac{h - 300}{500}\\ \\ (300 \\le h \\le 800)', `k = ${t(am.k)}`, am.k, '–', 'EN 1992-1-1 §7.3.2');
-    for (const n of cw.notes) add('Ancho de fisura', `Nota: ${n}`, '\\text{—}', '\\text{—}', 0, '', REF);
-    add('Ancho de fisura', 'Limitación: estimación a partir de un análisis elástico sin fisuración explícita; w_k es un valor característico de diseño, no una predicción exacta', '\\text{—}', '\\text{—}', 0, '', REF);
+    for (const n of cw.notes) add('Ancho de fisura', `Nota: ${n}`, '\\text{—}', '\\text{—}', NaN, '', REF);
+    add('Ancho de fisura', 'Limitación: estimación a partir de un análisis elástico sin fisuración explícita; w_k es un valor característico de diseño, no una predicción exacta', '\\text{—}', '\\text{—}', NaN, '', REF);
   }
   // ── 8. Termocuplas ──
   {
@@ -934,7 +940,7 @@ function buildCalcLog(
     const ok = diff <= 2;
     const [pi, pj, pk] = ctx.peakCell;
     add('Termocuplas', `${sn.label} (set ${sn.set}): T máx predicha vs T máx global — ${ok ? 'representativa' : `reubicar; celda del pico (${pi}, ${pj}, ${pk})`}`,
-      '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(ref)}\\right| = ${t(diff)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
+      '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(ref)}\\right| = ${diff.toFixed(2)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
   });
   void scenario;
   // Orden canónico de la memoria (estable dentro de cada sección).

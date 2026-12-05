@@ -36,10 +36,31 @@ describe('memoria de cálculo completa (calcLog)', () => {
       expect(e.substitutionTex.trim().length, e.title).toBeGreaterThan(0);
       expect(e.title.trim().length).toBeGreaterThan(0);
       expect(e.reference.trim().length, e.title).toBeGreaterThan(0);
-      expect(Number.isFinite(e.result), `${e.section}: ${e.title}`).toBe(true);
+      // Notas, hipótesis y advertencias no tienen valor numérico: result = NaN y unit = ''.
+      expect(Number.isFinite(e.result) || (Number.isNaN(e.result) && e.unit === ''), `${e.section}: ${e.title}`).toBe(true);
+      if (e.unit === '') expect(Number.isNaN(e.result), `${e.section}: ${e.title}`).toBe(true);
       expect(() => katex.renderToString(e.formulaTex, { displayMode: true, throwOnError: true }), `${e.section}: ${e.title}`).not.toThrow();
       expect(() => katex.renderToString(e.substitutionTex, { displayMode: true, throwOnError: true }), `${e.section}: ${e.title}`).not.toThrow();
     }
+  });
+
+  it('el reporte no muestra "Resultado: 0" sin unidad ni bloques de fórmula "—"', () => {
+    const h = buildReportHtml(full.input, full.results, {});
+    expect(h).not.toMatch(/Resultado: <b>0 <\/b>/);
+    expect(h).not.toMatch(/Resultado: <b>— <\/b>/);
+    expect(h).toContain('Hipótesis: no se considera el peso propio');
+    expect(h).toContain('Verificación de la curva de probabilidad con los niveles JCI');
+    const notes = h.slice(h.indexOf('Hipótesis: no se considera el peso propio'));
+    const entry = notes.slice(0, notes.indexOf('</div>\n</div>') + 6);
+    expect(entry).not.toContain('class="tex"');
+    expect(entry).not.toContain('Resultado:');
+  });
+
+  it('verificación de la curva JCI: P(1.0) ≈ 50 % y P(1.85) ≈ 5 %', () => {
+    const e = con.calcLog.find((x) => x.title.startsWith('Verificación de la curva de probabilidad'))!;
+    expect(e.result).toBeGreaterThan(4.5);
+    expect(e.result).toBeLessThan(5.0);
+    expect(e.unit).toBe('%');
   });
 
   it('el balance global de energía cierra y el PCG converge', () => {
@@ -130,10 +151,15 @@ describe('Anexo A — validación en campo', () => {
     expect(annex).toContain('<thead>');
     expect(h).toContain('table.fv thead { display: table-header-group; }');
     expect(annex).toContain('10/12/2026 08:00');
-    expect(annex).toContain('11/12/2026 08:00'); // t = 24 h
-    // 73 filas de datos (0…72 h) en la primera tabla
+    // Plantilla compacta por defecto: 24 filas por tabla (t = 0…23 h)
     const t1 = annex.slice(annex.indexOf('<tbody>'), annex.indexOf('</tbody>'));
-    expect((t1.match(/<tr>/g) ?? []).length).toBe(73);
+    expect((t1.match(/<tr>/g) ?? []).length).toBe(24);
+    // Plantilla completa si el usuario la pide: 73 filas (0…72 h)
+    const hFull = buildReportHtml(p, full.results, {}, null, { fullFieldTemplate: true });
+    const aFull = hFull.slice(hFull.indexOf('Anexo A — Tabla'));
+    expect(aFull).toContain('11/12/2026 08:00'); // t = 24 h
+    const tF = aFull.slice(aFull.indexOf('<tbody>'), aFull.indexOf('</tbody>'));
+    expect((tF.match(/<tr>/g) ?? []).length).toBe(73);
     expect(annex).toContain('Responsable de la medición');
     expect(annex).not.toContain('Resumen estadístico');
     expect(annex).toContain('Uso en obra');

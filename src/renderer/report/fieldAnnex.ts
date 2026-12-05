@@ -18,11 +18,22 @@ const sg = (v: number) => {
 };
 const hh = (v: number) => String(Number(v.toFixed(3)));
 
-function groupTable(val: ValidationResult, group: SensorValidation[], start: string, blank: boolean): string {
+/** Plantilla compacta: filas hasta 7 días (168 h) y máx. 24 (una página por grupo de termocuplas). */
+export const COMPACT_MAX_ROWS = 24;
+export const COMPACT_MAX_H = 168;
+export function compactRowIndices(times: number[]): number[] {
+  const idx: number[] = [];
+  for (let k = 0; k < times.length && idx.length < COMPACT_MAX_ROWS; k++) if (times[k] <= COMPACT_MAX_H + 1e-9) idx.push(k);
+  return idx;
+}
+
+function groupTable(val: ValidationResult, group: SensorValidation[], start: string, blank: boolean, rowIdx?: number[]): string {
   const head1 = group.map((s) => `<th colspan="4" class="tcname">${esc(s.sensor.label)}<small>${esc(ROLE_LABELS[s.sensor.role])}</small></th>`).join('');
   const head2 = group.map(() => '<th>Teór. (°C)</th><th>Med. (°C)</th><th>Dif. (°C)</th><th>✔/✘</th>').join('');
   const rows = val.times
-    .map((t, k) => {
+    .map((t, k) => (rowIdx && !rowIdx.includes(k) ? null : [t, k] as const))
+    .filter((x): x is readonly [number, number] => x !== null)
+    .map(([t, k]) => {
       const cells = group
         .map((s) => {
           const r = s.rows[k];
@@ -37,7 +48,7 @@ function groupTable(val: ValidationResult, group: SensorValidation[], start: str
 }
 
 /** '' si no hay resultados con termocuplas. `chartImages` con claves `validacion-<sensorId>` (opcional). */
-export function fieldAnnexHtml(input: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, chartImages: Record<string, string> = {}): string {
+export function fieldAnnexHtml(input: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, chartImages: Record<string, string> = {}, fullTemplate = false): string {
   const fv0 = input.fieldValidation ?? defaultFieldValidation(input.cooling.enabled);
   const present = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
   if (!present.length || !(input.sensors ?? []).length) return '';
@@ -47,6 +58,8 @@ export function fieldAnnexHtml(input: ProjectInput, results: Partial<Record<Scen
   const val = computeValidation(input, result, fv);
   if (!val.sensors.length) return '';
   const hasData = val.hasReadings && val.sensors.some((s) => s.stats.n > 0 || s.rows.some((r) => Number.isFinite(r.measured)));
+  // Sin lecturas, la plantilla en blanco es compacta salvo que el usuario pida la completa.
+  const rowIdx = !hasData && !fullTemplate ? compactRowIndices(val.times) : undefined;
   const groups: SensorValidation[][] = [];
   for (let i = 0; i < val.sensors.length; i += GROUP) groups.push(val.sensors.slice(i, i + GROUP));
   const start = fv.startDateTime;
@@ -56,7 +69,7 @@ La diferencia se define como <b>Dif. = medido − teórico</b>; una lectura <b>c
 ${hasData ? 'Las columnas «Med.», «Dif.» y «✔/✘» se llenaron con las mediciones importadas.' : '<b>Uso en obra:</b> anote en cada fila la temperatura medida (columna «Med.»), calcule Dif. = Med. − Teór. y marque ✔ o ✘ según la tolerancia. Las columnas en blanco están previstas para escribir a mano; también puede descargar la plantilla CSV desde el panel «Validación en campo», completar las lecturas e importarlas para regenerar este anexo.'}
 Una discrepancia sostenida (mayor que la tolerancia) indica que debe revisarse la calibración del modelo (parámetros de hidratación, condiciones de contorno, temperatura de colocación) o la instalación de las termocuplas.</p>`;
   const tables = groups
-    .map((g, i) => `<h4>A.2.${i + 1} Termocuplas ${g.map((s) => esc(s.sensor.label)).join(', ')}</h4>${groupTable(val, g, start, !hasData)}`)
+    .map((g, i) => `<h4>A.2.${i + 1} Termocuplas ${g.map((s) => esc(s.sensor.label)).join(', ')}</h4>${groupTable(val, g, start, !hasData, rowIdx)}`)
     .join('');
   let stats = '';
   if (hasData) {
@@ -83,8 +96,8 @@ Una discrepancia sostenida (mayor que la tolerancia) indica que debe revisarse l
 <h3>A.2 Tablas por termocupla</h3>${tables}
 ${stats}
 ${figs ? `<h3>A.4 Gráficas teórico vs medido</h3><div class="fvfigs">${figs}</div>` : ''}
-<h3>A.${figs ? 5 : hasData ? 4 : 3} Responsable</h3>
+<div class="avoid-break"><h3>A.${figs ? 5 : hasData ? 4 : 3} Responsable</h3>
 <table class="sign"><tr><td>Responsable de la medición:<div class="line"></div></td><td>Cargo / Registro profesional:<div class="line"></div></td></tr>
 <tr><td>Firma:<div class="line"></div></td><td>Fecha:<div class="line"></div></td></tr>
-<tr><td colspan="2">Observaciones:<div class="line"></div><div class="line"></div><div class="line"></div></td></tr></table>`;
+<tr><td colspan="2">Observaciones:<div class="line"></div><div class="line"></div><div class="line"></div></td></tr></table></div>`;
 }

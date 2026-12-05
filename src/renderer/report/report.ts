@@ -1,6 +1,8 @@
 /** Reporte HTML autocontenido (A4, español) con memoria de cálculo en KaTeX. */
 import katex from 'katex';
-import katexCss from 'katex/dist/katex.min.css?inline';
+import { katexCss } from './katexCss';
+import { mapReference } from './references';
+import { AUTO_MAX_ELEMENTS } from '../../core/mechanical';
 import type { CalcEntry, FaceBC, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
 import { coarsenWarning, sectionOrder } from '../../core/calcSections';
@@ -49,6 +51,19 @@ function num(v: number, digits = 4): string {
   const a = Math.abs(v);
   if (a >= 1e6 || a < 1e-3) return v.toExponential(digits - 1);
   return String(Number(v.toPrecision(digits)));
+}
+
+/** Decimales fijos (formato único del reporte): T y ΔT 1 decimal; I_cr, σ y anchos 2 decimales. */
+const fx = (v: number, d: number): string => (Number.isFinite(v) ? v.toFixed(d) : '—');
+const T1 = (v: number): string => fx(v, 1);
+const D2 = (v: number): string => fx(v, 2);
+
+/** Valor de un "Resultado:" del calcLog con el formato único según unidad/título. */
+export function formatResult(e: { title: string; unit: string; result: number }): string {
+  if (e.unit === '°C' || e.unit === 'K') return T1(e.result);
+  if (e.unit === 'MPa' && !/módulo|E_|E =|resistencia a compresión/i.test(e.title) && Math.abs(e.result) < 100) return D2(e.result);
+  if ((e.unit === '' || e.unit === '–') && /I_cr|índice de fisuración/i.test(e.title)) return D2(e.result);
+  return num(e.result);
 }
 
 function table(rows: [string, string][]): string {
@@ -112,7 +127,7 @@ ${
     ? table([
         ['Tubería D<sub>i</sub> / D<sub>o</sub> / k', `${num(c.pipe.innerDiameter)} / ${num(c.pipe.outerDiameter)} m; ${num(c.pipe.pipeConductivity)} W/(m·K)`],
         ['Caudal por circuito; T de entrada', `${num(c.flowLpm)} L/min; ${num(c.inletTemperature)} °C`],
-        ['Operación', `de ${num(c.startH)} h a ${num(c.endH)} h; inversión cada ${c.reverseEveryH > 0 ? num(c.reverseEveryH) + ' h' : 'nunca'}`],
+        ['Operación', `de ${num(c.startH)} h a ${num(c.endH)} h; ${c.reverseEveryH > 0 ? 'inversión cada ' + num(c.reverseEveryH) + ' h' : 'sin inversión'}`],
         ['Espaciamiento; capas; recubrimiento', `${num(L.spacing)} m; ${num(L.layerSpacing)} m; ${num(L.cover)} m`],
         ['Eje; circuitos; tramo a manifold', `${L.runAxis}; ${L.circuitMode === 'perLayer' ? 'uno por capa' : 'en serie'}; ${num(L.stubLength)} m`],
         ['Entrada → salida', `${L.inletFace} → ${L.outletFace}`],
@@ -126,13 +141,36 @@ ${table([
 ])}`;
 }
 
+/** Ajusta solo las fórmulas que no caben: font-size proporcional (mín. 70 %) respecto del ancho útil de impresión (≈ A4 con márgenes de 1 cm). */
+const FIT_SCRIPT = `(function(){
+var MAXW=680,BASE=1.21;
+function fit(){
+  var ds=document.querySelectorAll('.katex-display');
+  for(var i=0;i<ds.length;i++){
+    var k=ds[i].querySelector('.katex'); if(!k) continue;
+    k.style.fontSize='';
+    var avail=Math.min(ds[i].clientWidth||MAXW,MAXW), w=k.getBoundingClientRect().width;
+    if(w>avail) k.style.fontSize=(BASE*Math.max(0.7,avail/w)).toFixed(3)+'em';
+  }
+}
+fit();
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(fit);
+window.addEventListener('load',fit);
+window.addEventListener('beforeprint',fit);
+})();`;
+
 function entryHtml(e: CalcEntry): string {
   const badge = e.pass === undefined ? '' : e.pass ? '<span class="pass">CUMPLE</span>' : '<span class="fail">NO CUMPLE</span>';
+  // Notas, hipótesis y advertencias: result = NaN (sin valor) y/o fórmula vacía o '—' → solo el texto, sin bloque de fórmula ni línea "Resultado".
+  const noFormula = ['', '—', '\\text{—}'].includes(e.formulaTex.trim());
+  const hasResult = Number.isFinite(e.result);
+  const formula = noFormula ? '' : `<div class="tex">${tex(e.formulaTex, true)}</div>\n<div class="tex sub">${tex(e.substitutionTex, true)}</div>\n`;
+  const res = hasResult
+    ? `<div class="res">Resultado: <b>${formatResult(e)}${e.unit && e.unit !== '–' ? ' ' + esc(e.unit) : ''}</b> <span class="ref">Ref.: ${esc(mapReference(e.reference))}</span></div>`
+    : `<div class="res"><span class="ref">Ref.: ${esc(mapReference(e.reference))}</span></div>`;
   return `<div class="entry">
 <div class="entry-title">${esc(e.title)} ${badge}</div>
-<div class="tex">${tex(e.formulaTex, true)}</div>
-<div class="tex sub">${tex(e.substitutionTex, true)}</div>
-<div class="res">Resultado: <b>${num(e.result)} ${esc(e.unit)}</b> <span class="ref">Ref.: ${esc(e.reference)}</span></div>
+${formula}${res}
 </div>`;
 }
 
@@ -177,7 +215,8 @@ function criteriaSummaryHtml(results: Partial<Record<ScenarioId, ScenarioResult>
         .map((sc) => {
           const v = row.get(results[sc]!);
           if (!v) return '<td>—</td><td>—</td><td>No evaluado</td>';
-          return `<td>${num(v.value)}</td><td>${row.op} ${num(v.limit)}</td><td class="${v.pass ? 'pass' : 'fail'}">${v.pass ? 'CUMPLE' : 'NO CUMPLE'}</td>`;
+          const d = /I<sub>cr|w<sub>k/.test(row.label) ? 2 : 1;
+          return `<td>${fx(v.value, d)}</td><td>${row.op} ${num(v.limit)}</td><td class="${v.pass ? 'pass' : 'fail'}">${v.pass ? 'CUMPLE' : 'NO CUMPLE'}</td>`;
         })
         .join('');
       return `<tr><td>${row.label}</td><td>${row.unit}</td>${cells}</tr>`;
@@ -272,22 +311,22 @@ function resultsHtml(p: ProjectInput, results: Partial<Record<ScenarioId, Scenar
 ${r.checks
   .map(
     (c) =>
-      `<tr><td>${esc(c.label)}</td><td>${num(c.value)}</td><td>${num(c.limit)}</td><td>${num(c.atTimeH)}</td><td class="${c.pass ? 'pass' : 'fail'}">${c.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`,
+      `<tr><td>${esc(c.label)}</td><td>${fx(c.value, c.id === 'maxTemperature' || c.id === 'maxDifferential' ? 1 : 2)}</td><td>${num(c.limit)}</td><td>${T1(c.atTimeH)}</td><td class="${c.pass ? 'pass' : 'fail'}">${c.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`,
   )
   .join('')}</table>
-<p>T máx. = ${num(r.peak.temperature)} °C a las ${num(r.peak.timeH)} h; ΔT máx. = ${num(r.maxDifferential.value)} °C a las ${num(r.maxDifferential.timeH)} h.${ref('Verificación de criterios') ? ` Verificación completa y tabla resumen en la memoria de cálculo, sección ${ref('Verificación de criterios')}.` : ''}</p>`;
+<p>T máx. = ${T1(r.peak.temperature)} °C a las ${T1(r.peak.timeH)} h; ΔT máx. = ${T1(r.maxDifferential.value)} °C a las ${T1(r.maxDifferential.timeH)} h.${ref('Verificación de criterios') ? ` Verificación completa y tabla resumen en la memoria de cálculo, sección ${ref('Verificación de criterios')}.` : ''}</p>`;
   }
   const a = results.sinEnfriamiento;
   const b = results.conEnfriamiento;
   if (a && b) {
     const cr = (r: ScenarioResult) => r.checks.find((c) => c.id === 'crackIndex')?.value ?? NaN;
     out += `<h3>3.${list.length + 1} Comparación sin / con enfriamiento</h3>
-<table class="grid"><tr><th></th><th>Sin</th><th>Con</th><th>Reducción</th></tr>
-<tr><td>T máx. del concreto (°C)</td><td>${num(a.peak.temperature)}</td><td>${num(b.peak.temperature)}</td><td>${num(a.peak.temperature - b.peak.temperature)} °C</td></tr>
-<tr><td>ΔT núcleo–superficie máx. (°C)</td><td>${num(a.maxDifferential.value)}</td><td>${num(b.maxDifferential.value)}</td><td>${num(a.maxDifferential.value - b.maxDifferential.value)} °C</td></tr>
-<tr><td>I<sub>cr</sub> mínimo (${a.stress && b.stress ? 'estimación simplificada ACI 207.2R' : 'simplificado'})</td><td>${num(cr(a))}</td><td>${num(cr(b))}</td><td>${num(cr(b) - cr(a))} (aumento)</td></tr>${
+<table class="grid"><tr><th></th><th>Sin</th><th>Con</th><th>Cambio</th></tr>
+<tr><td>T máx. del concreto (°C)</td><td>${T1(a.peak.temperature)}</td><td>${T1(b.peak.temperature)}</td><td>${T1(b.peak.temperature - a.peak.temperature)} °C</td></tr>
+<tr><td>ΔT núcleo–superficie máx. (°C)</td><td>${T1(a.maxDifferential.value)}</td><td>${T1(b.maxDifferential.value)}</td><td>${T1(b.maxDifferential.value - a.maxDifferential.value)} °C</td></tr>
+<tr><td>I<sub>cr</sub> mínimo (${a.stress && b.stress ? 'estimación simplificada ACI 207.2R' : 'simplificado'})</td><td>${D2(cr(a))}</td><td>${D2(cr(b))}</td><td>${D2(cr(b) - cr(a))}</td></tr>${
       a.stress && b.stress
-        ? `<tr><td>I<sub>cr</sub> mínimo FEM</td><td>${num(a.stress.critical.crackIndex)}</td><td>${num(b.stress.critical.crackIndex)}</td><td>${num(b.stress.critical.crackIndex - a.stress.critical.crackIndex)} (aumento)</td></tr>`
+        ? `<tr><td>I<sub>cr</sub> mínimo FEM</td><td>${D2(a.stress.critical.crackIndex)}</td><td>${D2(b.stress.critical.crackIndex)}</td><td>${D2(b.stress.critical.crackIndex - a.stress.critical.crackIndex)}</td></tr>`
         : ''
     }</table>`;
   }
@@ -383,13 +422,13 @@ function stressHtml(p: ProjectInput, results: Partial<Record<ScenarioId, Scenari
   const eg = first.elementGrid;
   const coarsenTxt = eg.coarsen > 1 ? `${eg.coarsen}×${eg.coarsen}×${eg.coarsen} celdas por elemento` : 'una celda por elemento';
   const method = `<p>Se resuelve un modelo termomecánico por elementos finitos con acoplamiento en un solo sentido (térmico → mecánico): el campo de temperaturas y la edad equivalente del análisis térmico alimentan un paso mecánico cada ${num(st?.everyH ?? NaN)} h.
-Los elementos son hexaedros trilineales de 8 nodos con integración 2×2×2 sobre la malla de vóxeles agrupada (${coarsenTxt}; elemento de ${num(eg.size)} m, malla ${eg.nx}×${eg.ny}×${eg.nz}). La formulación es incremental: K(t<sub>i</sub>)·Δu = Σ<sub>e</sub> ∫ B<sup>T</sup> D<sub>e</sub> Δε<sub>th,e</sub> dV, con Δε<sub>th</sub> = α·ΔT<sub>e</sub>·[1 1 1 0 0 0]<sup>T</sup>, y los esfuerzos se acumulan por elemento. El sistema se resuelve con gradiente conjugado precondicionado (Jacobi por bloques 3×3).</p>
+Los elementos son hexaedros trilineales de 8 nodos con integración 2×2×2 sobre la malla de vóxeles agrupada (${coarsenTxt}; elemento de ${num(eg.size)} m, malla ${eg.nx}×${eg.ny}×${eg.nz}). La formulación es incremental: K(t<sub>i</sub>)·Δu = Σ<sub>e</sub> ∫ B<sup>T</sup> D<sub>e</sub> Δε<sub>th,e</sub> dV, con Δε<sub>th</sub> = α·ΔT<sub>e</sub>·[1 1 1 0 0 0]<sup>T</sup>, y los esfuerzos se acumulan por elemento. El sistema se resuelve con gradiente conjugado con precondicionador multinivel (ciclo V simétrico, suavizado Gauss-Seidel por bloques 3×3, agrupación 2×2×2 de Galerkin PᵀAP y factorización de Cholesky en la malla más gruesa). La agrupación automática usa una celda por elemento si hay hasta ${AUTO_MAX_ELEMENTS.toLocaleString('es').replace(/\u00a0/g, ' ')} elementos activos y 2×2×2 en caso contrario.</p>
 <ul class="lim">
 <li>Propiedades con la edad equivalente t<sub>e</sub>: f<sub>c</sub>(t<sub>e</sub>) = f′<sub>c28</sub>·t/(4 + 0.85·t) (ACI 209), E = 4700·√f<sub>c</sub> (ACI 318), f<sub>t</sub> = 0.33·√f<sub>c</sub> (ACI 207.2R); E mínimo = 0.01·E<sub>28</sub> para el concreto fresco.</li>
 <li>Fluencia temprana (JCI 2016): E<sub>ef</sub> = ψ·E con ψ = ${num(st?.psiEarly ?? NaN)} hasta ${num(st?.psiT1 ?? NaN)} d, ψ = ${num(st?.psiLate ?? NaN)} desde ${num(st?.psiT2 ?? NaN)} d e interpolación lineal entre ambos.</li>
 <li>Poisson del concreto ν = ${num(st?.poissonConcrete ?? NaN)}; suelo modelado con E = ${num(st?.soilE ?? NaN)} MPa, ν = ${num(st?.soilPoisson ?? NaN)} y α = 0.</li>
 <li>Los elementos que nacen (etapas de vaciado o fragua) parten con σ = 0. No se considera el peso propio; la retracción se trata en la subsección ${n}.3.</li>
-<li>Índice de fisuración I<sub>cr</sub> = f<sub>t</sub>/σ<sub>1</sub> con σ<sub>1</sub> = esfuerzo principal máximo (tracción +); I<sub>cr</sub> = 99 si σ<sub>1</sub> ≤ 0. Probabilidad de fisuración (JCI 2016): P = 1 − exp[−(I<sub>cr</sub>/0.92)<sup>−4.29</sup>]; los coeficientes deben verificarse contra la edición vigente de la guía antes de emplear P como criterio de aceptación.</li>
+<li>Índice de fisuración I<sub>cr</sub> = f<sub>t</sub>/σ<sub>1</sub> con σ<sub>1</sub> = esfuerzo principal máximo (tracción +); I<sub>cr</sub> = 99 si σ<sub>1</sub> ≤ 0. Probabilidad de fisuración (JCI 2016): P = 1 − exp[−(I<sub>cr</sub>/0.92)<sup>−4.29</sup>]; la curva reproduce los niveles de la guía (I<sub>cr</sub> = 1.0 ↔ P ≈ 50 %; I<sub>cr</sub> ≥ 1.85 ↔ P ≤ 5 %).</li>
 <li>Criterio de verificación: mín I<sub>cr</sub> (t &gt; 12 h) ≥ ${num(crit)}. Niveles JCI de referencia: ${JCI_LEVELS.map((l) => `${l.short} (${l.label.toLowerCase()})`).join('; ')}.</li>
 </ul>`;
   const refTxt = (sec: string, what: string) => {
@@ -447,7 +486,7 @@ ${list
     const cw = results[sc]!.stress!.crackWidth;
     if (!cw) return '';
     const rows = cw.zones
-      .map((z) => `<tr><td>${esc(z.label)}</td><td>${num(z.minCrackIndex)}</td><td>${num(z.sigma1)}</td><td>${num(z.epsR)}</td><td>${num(z.epsCtu)}</td><td>${num(z.epsCr)}</td><td>${num(z.srMax)}</td><td>${num(z.wk)}</td><td>${num(z.wLimit)}</td><td class="${z.pass ? 'pass' : 'fail'}">${z.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`)
+      .map((z) => `<tr><td>${esc(z.label)}</td><td class="${z.minCrackIndex < crit ? 'fail' : ''}">${z.minCrackIndex >= 99 ? '&gt;10' : D2(z.minCrackIndex)}</td><td>${D2(z.sigma1)}</td><td>${num(z.epsR)}</td><td>${num(z.epsCtu)}</td><td>${num(z.epsCr)}</td><td>${num(z.srMax)}</td><td>${num(z.wk)}</td><td>${num(z.wLimit)}</td><td class="${z.pass ? 'pass' : 'fail'}">${z.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`)
       .join('');
     const a = cw.asMin;
     return `<h4>${SCENARIO_NAMES[sc]}</h4>
@@ -464,7 +503,7 @@ ${refTxt('Ancho de fisura', 'Las fórmulas con su sustitución numérica (ε<sub
     const c = r.stress!.critical;
     const f = r.checks.find((x) => x.id === 'crackIndexFEM');
     const ok = f ? f.pass : c.crackIndex >= crit;
-    return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${num(c.timeH)}</td><td>${c.position.map((v) => v.toFixed(2)).join(', ')}</td><td>${c.zone === 'superficie' ? 'Superficie' : 'Interior'}</td><td>${num(c.sigma1)}</td><td>${num(c.ft)}</td><td>${num(c.crackIndex)}</td><td>${num(c.probability * 100, 3)}</td><td>${num(r.stress!.riskVolumeFraction * 100, 3)}</td><td class="${ok ? 'pass' : 'fail'}">${ok ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`;
+    return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${num(c.timeH)}</td><td>${c.position.map((v) => v.toFixed(2)).join(', ')}</td><td>${c.zone === 'superficie' ? 'Superficie' : 'Interior'}</td><td>${D2(c.sigma1)}</td><td>${D2(c.ft)}</td><td>${D2(c.crackIndex)}</td><td>${num(c.probability * 100, 3)}</td><td>${num(r.stress!.riskVolumeFraction * 100, 3)}</td><td class="${ok ? 'pass' : 'fail'}">${ok ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`;
   };
   const fig = (key: string, cap: string) => (chartImages[key] ? `<figure><img src="${esc(chartImages[key])}" alt="${esc(key)}" /><figcaption>${esc(cap)}</figcaption></figure>` : '');
   const figs =
@@ -523,7 +562,7 @@ function stagesHtml(p: ProjectInput, results: Partial<Record<ScenarioId, Scenari
   const bodyName = (id: string) => p.bodies.find((b) => b.id === id)?.name ?? id;
   const peakCell = (sc: ScenarioId, i: number) => {
     const pk = results[sc]!.stagePeaks?.find((x) => x.stage === i);
-    return pk ? `<td>${num(pk.temperature, 3)}</td><td>${num(pk.timeH, 3)}</td>` : '<td>—</td><td>—</td>';
+    return pk ? `<td>${T1(pk.temperature)}</td><td>${T1(pk.timeH)}</td>` : '<td>—</td><td>—</td>';
   };
   const rows = eff
     .map((s, i) => {
@@ -592,9 +631,9 @@ ${
     ? `${table([
         ['Diseño', esc(describeCandidate(chosen))],
         ['Tubería', `${num(chosen.pipeLength, 4)} m en ${chosen.nCircuits} circuito(s)`],
-        ['T máx.', `${num(chosen.Tmax)} °C (límite ${num(cr.maxTemperature)} °C) — ${chosen.Tmax <= cr.maxTemperature ? 'CUMPLE' : 'NO CUMPLE'}`],
-        ['ΔT máx.', `${num(chosen.dTmax)} °C (límite ${num(cr.maxDifferential)} °C) — ${chosen.dTmax <= cr.maxDifferential ? 'CUMPLE' : 'NO CUMPLE'}`],
-        ['I<sub>cr</sub> mín.', `${num(chosen.IcrMin)} (mínimo ${num(cr.minCrackIndex)}) — ${chosen.IcrMin >= cr.minCrackIndex ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['T máx.', `${T1(chosen.Tmax)} °C (límite ${num(cr.maxTemperature)} °C) — ${chosen.Tmax <= cr.maxTemperature ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['ΔT máx.', `${T1(chosen.dTmax)} °C (límite ${num(cr.maxDifferential)} °C) — ${chosen.dTmax <= cr.maxDifferential ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['I<sub>cr</sub> mín.', `${D2(chosen.IcrMin)} (mínimo ${num(cr.minCrackIndex)}) — ${chosen.IcrMin >= cr.minCrackIndex ? 'CUMPLE' : 'NO CUMPLE'}`],
         ['Costo', `USD ${fmtMoney(chosen.cost)} (tubería ${fmtMoney(cb!.pipe)}; aislamiento ${fmtMoney(cb!.insulation)}; enfriar agua ${fmtMoney(cb!.chilling)}; pre-enfriamiento ${fmtMoney(cb!.precooling)})`],
         ['Verificación', chosen.verified ? 'con la malla del análisis' : 'solo cribado (malla gruesa)'],
       ])}`
@@ -651,6 +690,7 @@ table.kv th { width: 38%; }
 .entry { border: 1px solid #d5dbe1; border-radius: 3pt; padding: 4pt 8pt; margin: 5pt 0; page-break-inside: avoid; }
 .entry-title { font-weight: 600; }
 .tex { overflow-x: auto; }
+@media print { .tex { overflow: visible; } .tex .katex-display { overflow: visible; } }
 .tex .katex-display { margin: 3pt 0; }
 .tex.sub { color: #3e4c59; }
 .res { font-size: 10pt; }
@@ -683,7 +723,9 @@ table.fv.blank td.w { background-image: linear-gradient(to bottom, transparent c
 table.fvs { font-size: 8.5pt; }
 .fvfigs { display: flex; flex-wrap: wrap; gap: 6pt; }
 figure.fvfig { width: 100%; margin: 4pt 0; }
-table.sign { margin-top: 12pt; } table.sign td { width: 50%; padding: 4pt 6pt; vertical-align: top; } table.sign .line { border-bottom: 1px solid #1b2733; height: 16pt; }
+.avoid-break { page-break-inside: avoid; break-inside: avoid; }
+.fail, .pass { white-space: nowrap; }
+table.sign { margin-top: 12pt; page-break-inside: avoid; } table.sign td { width: 50%; padding: 4pt 6pt; vertical-align: top; } table.sign .line { border-bottom: 1px solid #1b2733; height: 16pt; }
 `;
 
 export function buildReportHtml(
@@ -691,6 +733,7 @@ export function buildReportHtml(
   results: Partial<Record<ScenarioId, ScenarioResult>>,
   chartImages: Record<string, string> = {},
   optimizer: OptimizerResult | null = null,
+  opts: { fullFieldTemplate?: boolean; pageFooter?: boolean } = {},
 ): string {
   const date = new Date().toLocaleDateString('es', { year: 'numeric', month: 'long', day: 'numeric' });
   const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
@@ -714,7 +757,7 @@ export function buildReportHtml(
         `<figure><img src="${esc(url)}" alt="${esc(id)}" /><figcaption>${esc(CHART_CAPTIONS[id] ?? id)}</figcaption></figure>`,
     )
     .join('');
-  const annex = fieldAnnexHtml(input, results, chartImages);
+  const annex = fieldAnnexHtml(input, results, chartImages, !!opts.fullFieldTemplate);
   const bodyMain = `${inputTables(input)}
 <h2 class="pagebreak">2. Memoria de cálculo</h2>
 ${mem.html}
@@ -731,7 +774,7 @@ ${annex}`;
   const { body, toc } = withToc(bodyMain);
   return `<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><title>Reporte — ${esc(input.name)}</title>
-<style>${katexCss}</style><style>${CSS}</style></head>
+<style>${katexCss}</style><style>${CSS}</style>${opts.pageFooter ? `<style>@page { @bottom-center { content: "${input.name.replace(/[\\"\n]/g, ' ')} — Página " counter(page) " de " counter(pages); font-size: 8pt; color: #52606d; } }</style>` : ''}</head>
 <body>
 <section class="cover">
 <h1>Memoria de cálculo térmico</h1>
@@ -740,16 +783,14 @@ ${annex}`;
 </section>
 ${toc}
 ${body}
+<script>${FIT_SCRIPT}</script>
 </body></html>`;
 }
 
 /** Exporta a PDF: Electron (`exportPdf`) o, en navegador, ventana nueva + print(). */
-export async function exportReportPdf(html: string, name: string): Promise<void> {
+export async function exportReportPdf(html: string, name: string): Promise<string | null> {
   const api = window.concretemass;
-  if (api?.exportPdf) {
-    await api.exportPdf(html, `${name || 'reporte'}.pdf`);
-    return;
-  }
+  if (api?.exportPdf) return await api.exportPdf(html, `${name || 'reporte'}.pdf`); // ruta guardada o null si se canceló el diálogo
   const w = window.open('', '_blank');
   if (!w) throw new Error('El navegador bloqueó la ventana del reporte.');
   w.document.open();
@@ -757,4 +798,5 @@ export async function exportReportPdf(html: string, name: string): Promise<void>
   w.document.close();
   w.focus();
   setTimeout(() => w.print(), 400);
+  return null;
 }

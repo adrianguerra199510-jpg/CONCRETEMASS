@@ -345,7 +345,7 @@ export interface StressSettings {
   enabled: boolean;
   /** Intervalo entre pasos mecánicos, h (≈3). */
   everyH: number;
-  /** Agrupación de celdas por elemento: 1 = celda, 2 = 2×2×2 celdas, 0 = automático (≤ 15 000 elementos). */
+  /** Agrupación de celdas por elemento: 1 = celda, 2 = 2×2×2 celdas, 0 = automático (1 si ≤ 60 000 elementos activos, si no 2). */
   coarsen: 0 | 1 | 2;
   poissonConcrete: number; // ≈0.18
   soilE: number; // MPa, suelo modelado (≈50)
