@@ -357,6 +357,16 @@ export interface StressSettings {
   psiLate: number; // 0.65
   psiT1: number; // 3 d
   psiT2: number; // 5 d
+  /** Retracción (fib Model Code 2010). */
+  includeAutogenous: boolean;
+  includeDrying: boolean;
+  /** Clase de cemento MC2010: α_bs, α_ds1, α_ds2. */
+  cementClass: '32.5N' | '32.5R_42.5N' | '42.5R_52.5';
+  /** Humedad relativa ambiente, % (40–99). */
+  relativeHumidity: number;
+  /** Factores de ajuste del usuario (calibración / adiciones), 1.0 = modelo. */
+  autogenousFactor: number;
+  dryingFactor: number;
 }
 
 export interface StressSnapshot {
@@ -378,6 +388,10 @@ export interface StressResult {
     /** En el elemento crítico (mín I_cr global): */
     sigmaCritical: number[];
     ftCritical: number[];
+    /** Deformaciones libres en el elemento crítico, µm/m (negativo = acortamiento). */
+    thermalStrainCritical: number[];
+    autogenousStrainCritical: number[];
+    dryingStrainCritical: number[];
   };
   critical: {
     timeH: number;
@@ -390,6 +404,8 @@ export interface StressResult {
   };
   /** Mínimo I_cr en el tiempo por elemento (mapa de riesgo). */
   minCrackIndexField: Float32Array;
+  /** Retracción autógena final (en t_final) promedio del concreto y retracción por secado máx. en superficie, µm/m. */
+  shrinkageSummary: { autogenousFinal: number; dryingSurfaceMax: number };
   /** Fracción del volumen de concreto con mín I_cr < criterio. */
   riskVolumeFraction: number;
   /** Serie de σ₁ e I_cr en cada termocupla de concreto. */

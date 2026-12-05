@@ -179,7 +179,7 @@ Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de run
   - Nodos en caras `concretoExistente`: empotrados (conservador).
   - Caras `suelo` no modeladas: resortes de balasto, normal k = subgradeModulus·A_trib y tangencial 0.5k, en la diagonal.
   - Si no hay ninguna restricción, se aplican apoyos mínimos 3-2-1 en la cara inferior: solo restricción interna.
-  - Peso propio y retracción: no se consideran en esta versión (se declara en el reporte).
+  - Peso propio: no se considera (se declara en el reporte). Retracción: ver §3.12.
 - **Solver.** PCG sin matriz (producto elemento por elemento con K_e0 escalada), con precondicionador Jacobi por bloques nodales 3×3. Arranque en caliente con el Δu del paso anterior, tolerancia 1e-6 y máximo 2000 iteraciones. Si no converge, se registra una advertencia.
 - **Resultados por elemento:** σ₁ = esfuerzo principal máximo (autovalores de la matriz 3×3 simétrica, método analítico), I_cr = f_t/σ₁ (99 si σ₁ ≤ 0) y mín I_cr en el tiempo.
 - **Probabilidad de fisuración** (JCI 2016): P = 1 − exp[−(I_cr/0.92)^(−4.29)]. Hay que verificar los coeficientes antes de publicar el reporte, y la referencia se deja en el calcLog.
@@ -201,6 +201,40 @@ Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de run
   - Barra 1D restringida en sus extremos: σ_xx = −E·α·ΔT, con apoyos laterales deslizantes.
   - Placa con gradiente lineal libre: σ ≈ 0.
   - Simetría del campo en una caja simétrica.
+
+### 3.12 Retracción autógena y por secado (fib Model Code 2010, §5.1.9.4.4)
+Notación: f_cm = fc28 + 8 MPa, t en días.
+- **Coeficientes por clase de cemento** (cementClass):
+
+  | Clase | α_bs | α_ds1 | α_ds2 |
+  |---|---|---|---|
+  | 32.5N | 800 | 3 | 0.013 |
+  | 32.5R_42.5N | 700 | 4 | 0.012 |
+  | 42.5R_52.5 | 600 | 6 | 0.012 |
+
+  Atención: en MC2010, α_ds2 multiplica a f_cm en exp(−α_ds2·f_cm). Los valores 0.013/0.012 corresponden a f_cm en MPa. Verifícalo con la referencia antes de implementar y documéntalo en el código.
+- **Autógena** (todo elemento de concreto mecánicamente activo):
+  - ε_cbs0 = −α_bs·[(0.1·f_cm)/(6 + 0.1·f_cm)]^2.5 × 10⁻⁶.
+  - β_bs(t) = 1 − exp(−0.2·√t), con t = t_e en días (edad equivalente, efecto de la temperatura).
+  - Incremento libre del paso: Δε_as = autogenousFactor·ε_cbs0·[β_bs(t_e,i) − β_bs(t_e,i−1)]. Solo cuenta desde la activación mecánica (fragua, α ≥ 0.05), así que no se acumula retracción previa a la fragua.
+- **Secado** (solo elementos de concreto con al menos una cara en contacto con aire y sin protección):
+  - Una cara "seca" si su kind es `expuesta` sin manta vigente (t ≥ insulationRemovalH o insulationR = 0), o `encofrado` después de formworkRemovalH y del retiro del aislamiento. Las caras `concretoExistente`, `suelo` y `adiabatica` no secan.
+  - t_s del elemento = primer instante en que alguna de sus caras empieza a secar.
+  - ε_cds0 = (220 + 110·α_ds1)·exp(−α_ds2·f_cm) × 10⁻⁶.
+  - β_RH = −1.55·[1 − (RH/100)³]·β_s1 para 40 ≤ RH < 99 %, con β_s1 = (35/f_cm)^0.1 ≤ 1. Si RH ≥ 99 % (×β_s1), β_RH = 0.25.
+  - β_ds(t − t_s) = √[(t − t_s)/(0.035·h² + (t − t_s))], con h en mm.
+  - **h local** del elemento = 2·V/u = 2·size/n_caras_secas (en mm), donde size es el lado del elemento mecánico. Es una simplificación: cada elemento de superficie se trata como un miembro que seca por sus caras expuestas; los elementos interiores no secan. Se declara en el reporte.
+  - Incremento libre: Δε_ds = dryingFactor·ε_cds0·β_RH·[β_ds(t_i − t_s) − β_ds(t_{i−1} − t_s)], con t real en días (no equivalente).
+- **Acoplamiento.** La deformación libre total del paso es Δε_0 = (α·ΔT + Δε_as + Δε_ds)·[1 1 1 0 0 0]ᵀ. Reemplaza a Δε_th en §3.11, con el mismo módulo efectivo ψ·E.
+- **Resultados.**
+  - Series en el elemento crítico: deformación térmica, autógena y por secado acumuladas, en µm/m.
+  - shrinkageSummary: autógena final promedio y secado máximo en superficie.
+- **calcLog**, sección 'Retracción': f_cm, ε_cbs0, β_bs y ε_cbs en el punto crítico y en t_final; ε_cds0, β_s1, β_RH, h local, β_ds y ε_cds en el punto crítico; deformación libre total. Referencia: fib Model Code 2010.
+- **Pruebas.**
+  - Bloque libre con solo retracción autógena uniforme: σ ≈ 0.
+  - Barra empotrada con solo retracción autógena: σ_xx = −ψE·Δε_as acumulada en sentido incremental, en tracción. La prueba se verifica con un paso.
+  - Valores de ε_cbs0 y ε_cds0 para f_cm = 38 MPa y clase 42.5N, comparados contra el cálculo a mano.
+  - Con includeAutogenous y includeDrying en false, los resultados son idénticos a los de §3.11.
 
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
@@ -255,7 +289,8 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 - **Termocuplas**: esferas pequeñas (tamaño visual mínimo legible) con color por rol y etiqueta sprite "TC-01", siempre visibles por encima del concreto transparente. Se activan con la casilla "Termocuplas". Al pasar el mouse se muestra un tooltip con etiqueta, rol, coordenadas y medidas. Con resultados, el tooltip incluye la T predicha en el snapshot actual.
 
 ### 4.3 Esfuerzos en la UI
-- **Panel "9. Esfuerzos y agrietamiento":** activar, intervalo, agrupación, ν, suelo E y ν, balasto, ψ JCI y niveles de I_cr.
+- **Panel "9. Esfuerzos y agrietamiento":** activar, intervalo, agrupación, ν, suelo E y ν, balasto, ψ JCI y niveles de I_cr. Subsección "Retracción (fib MC2010)": casillas autógena y secado, clase de cemento, HR % y factores de ajuste.
+- **Gráficas de retracción:** deformación libre en el punto crítico (térmica, autógena, secado y total, en µm/m).
 - **Visor.**
   - Selector "Campo: Temperatura / Esfuerzo σ₁ / Índice de fisuración / Riesgo (mín I_cr)" en las tapas de sección, con leyenda y unidades.
   - La escala de I_cr es divergente: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.75, verde > 1.75.
@@ -302,7 +337,7 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 
 ## 5. Proyecto por defecto (demo)
 Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con encofrado de triplay 18 mm retirado a las 72 h; +z expuesta con manta R = 0.1 retirada a las 168 h; −z suelo (modelado). Termocuplas: autoPlace, profundidad 0.05 m, redundancia 2, separación de núcleos 10 m, esquina, fondo y agua activados. Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
-Esfuerzos: enabled true, everyH 3, coarsen 0, ν 0.18, soilE 50, soilPoisson 0.3, balasto 50, ψ 0.42/0.65/3/5.
+Esfuerzos: enabled true, everyH 3, coarsen 0, ν 0.18, soilE 50, soilPoisson 0.3, balasto 50, ψ 0.42/0.65/3/5, autógena y secado activados, clase 32.5R_42.5N, HR 60 %, factores 1.0.
 Etapas: modo `unico`, liftHeight 1.25 m, liftIntervalH 72 h. Optimizador:
 - spacings [0.75, 1.0, 1.25]
 - flows [15, 25, 40]
