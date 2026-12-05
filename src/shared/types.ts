@@ -189,6 +189,18 @@ export interface PipeLayoutParams {
   circuitMode: 'perLayer' | 'series';
   /** Longitud de los tramos que salen del concreto hasta el manifold, m. */
   stubLength: number;
+  /**
+   * Circuitos por capa (≥ 1, por defecto 1). La capa se divide en k franjas contiguas de líneas
+   * (perpendicular a runAxis), cada una con su propio serpentín. En 'series', k circuitos que
+   * recorren todas las capas (cada uno por su franja).
+   */
+  circuitsPerLayer?: number;
+  /**
+   * Sentido del agua (por defecto 'none'): 'circuits' alterna circuitos vecinos de la misma capa,
+   * 'layers' alterna capas consecutivas, 'both' en damero. Un circuito alternado intercambia
+   * inletFace ↔ outletFace (el agua fría entra por el otro lado; contraflujo).
+   */
+  alternateFlow?: 'none' | 'circuits' | 'layers' | 'both';
 }
 
 /** Un circuito de tubería: polilínea ordenada desde la entrada hasta la salida. */
@@ -197,6 +209,12 @@ export interface PipeCircuit {
   points: Vec3[];
   /** Etapa a la que pertenece (0 si vaciado único). startH/endH del enfriamiento son relativos a su colocación. */
   stage?: number;
+  /** Índice de capa (0 = la más baja) y de franja dentro de la capa. */
+  layer?: number;
+  band?: number;
+  /** Caras reales de entrada y salida de este circuito (pueden diferir de las globales por alternancia o desvío). */
+  inletFace?: FaceId;
+  outletFace?: FaceId;
 }
 
 // ───────────────────────────── Termocuplas ─────────────────────────────
