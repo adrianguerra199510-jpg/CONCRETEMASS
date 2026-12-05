@@ -100,6 +100,10 @@ function webglAvailable(): boolean {
   }
 }
 
+/** Corte Y al centro por defecto al elegir por primera vez un campo mecánico (una vez por sesión). */
+let autoSectionDone = false;
+const MECH_FIELDS: AnimField[] = ['sigma1', 'crackIndex', 'cracking'];
+
 const fmtV = (v: number, d: number) => (Number.isFinite(v) ? v.toFixed(d) : '—');
 const SCENARIO_NAMES: Record<ScenarioId, string> = { sinEnfriamiento: 'Sin enfriamiento', conEnfriamiento: 'Con enfriamiento' };
 
@@ -126,6 +130,9 @@ export function ViewerPanel(props: ViewerPanelProps) {
   const [accumulate, setAccumulate] = useState(false);
   const [smooth, setSmooth] = useState(true);
   const [surface, setSurface] = useState(true);
+  const [pipesOn, setPipesOn] = useState(true); // estado del visor (no del proyecto)
+  const [ioOn, setIoOn] = useState(true);
+  const [elementMesh, setElementMesh] = useState(false);
   const [info, setInfo] = useState<AnimFrameInfo | null>(null);
   const [recProg, setRecProg] = useState<number | null>(null);
   const [recErr, setRecErr] = useState<string | null>(null);
@@ -188,6 +195,7 @@ export function ViewerPanel(props: ViewerPanelProps) {
   const nSnap = result?.snapshots.length ?? 0;
   const snap = result && nSnap ? result.snapshots[Math.min(Math.max(curIdx, 0), nSnap - 1)] : null;
   const effField: AnimField = stress ? field : 'temperature';
+  const mechOpaque = MECH_FIELDS.includes(effField); // en esfuerzos el concreto es opaco (el visor ignora el deslizador)
   const riskThreshold = props.minCrackIndex ?? 1.45;
   const times = useMemo(() => (result ? result.snapshots.map((s) => s.timeH) : []), [result]);
   const marks = useMemo(() => timelineMarks(result, viewerStages?.stages ?? []), [result, viewerStages]);
@@ -232,6 +240,20 @@ export function ViewerPanel(props: ViewerPanelProps) {
   useEffect(() => {
     viewerRef.current?.setConcreteOpacity(opacity);
   }, [opacity, ready]);
+  useEffect(() => {
+    viewerRef.current?.setPipesVisible(pipesOn);
+  }, [pipesOn, ready]);
+  useEffect(() => {
+    viewerRef.current?.setInletOutletVisible(ioOn);
+  }, [ioOn, ready]);
+  useEffect(() => {
+    viewerRef.current?.setElementMesh(elementMesh);
+  }, [elementMesh, ready]);
+  useEffect(() => {
+    if (!mechOpaque || autoSectionDone) return;
+    autoSectionDone = true;
+    setSec((s) => (s.x.on || s.y.on || s.z.on ? s : { ...s, y: { ...s.y, on: true, pos: 0.5 } }));
+  }, [mechOpaque]);
   useEffect(() => {
     viewerRef.current?.setCircuits(circuits, pipeOuterDiameter);
   }, [circuits, pipeOuterDiameter, ready]);
@@ -482,7 +504,7 @@ export function ViewerPanel(props: ViewerPanelProps) {
             </button>
           </div>
 
-          <label className="cmv-row cmv-col">
+          <label className="cmv-row cmv-col" title={mechOpaque ? 'En esfuerzos el concreto se muestra opaco' : undefined}>
             <span>Transparencia del concreto</span>
             <div className="cmv-inline">
               <input
@@ -490,10 +512,12 @@ export function ViewerPanel(props: ViewerPanelProps) {
                 min={0.05}
                 max={1}
                 step={0.01}
-                value={opacity}
+                value={mechOpaque ? 1 : opacity}
+                disabled={mechOpaque}
+                data-testid="opacity-slider"
                 onChange={(e) => setOpacity(parseFloat(e.target.value))}
               />
-              <span className="cmv-val">{Math.round(opacity * 100)} %</span>
+              <span className="cmv-val">{Math.round((mechOpaque ? 1 : opacity) * 100)} %</span>
             </div>
           </label>
 
@@ -567,6 +591,20 @@ export function ViewerPanel(props: ViewerPanelProps) {
             <input type="checkbox" checked={showTC} onChange={(e) => setShowTC(e.target.checked)} />
             Termocuplas
           </label>
+          <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
+            <input type="checkbox" checked={pipesOn} onChange={(e) => setPipesOn(e.target.checked)} data-testid="pipes-check" />
+            Tuberías
+          </label>
+          <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
+            <input type="checkbox" checked={ioOn} onChange={(e) => setIoOn(e.target.checked)} data-testid="io-check" />
+            Entrada/Salida
+          </label>
+          {stress && (
+            <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }} title="Vista por elementos (colores por cara de elemento y cubos de fisuración) para revisión técnica">
+              <input type="checkbox" checked={elementMesh} onChange={(e) => setElementMesh(e.target.checked)} data-testid="element-mesh-check" />
+              Ver malla de elementos
+            </label>
+          )}
           <div className="cmv-sep" />
           <div className="cmv-views">
             <button type="button" onClick={() => view('iso')}>

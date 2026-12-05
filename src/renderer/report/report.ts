@@ -3,13 +3,13 @@ import katex from 'katex';
 import { katexCss } from './katexCss';
 import { mapReference } from './references';
 import { AUTO_MAX_ELEMENTS } from '../../core/mechanical';
-import type { CalcEntry, FaceBC, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
+import type { BBox, CalcEntry, FaceBC, PipeCircuit, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
 import { coarsenWarning, sectionOrder } from '../../core/calcSections';
 import { optimizerCalcLog } from '../../core/optimizerLog';
 import { fieldAnnexHtml } from './fieldAnnex';
 import { ADJUST_NOTE } from '../sensorAdjust';
-import { buildElevationSvg, buildPlanSvg } from './plans';
+import { buildElevationSvg, buildPipePlanSvg, buildPlanSvg } from './plans';
 import { buildStageElevationSvg } from './stageSvg';
 import { GOVERNING_LABELS, MODE_LABELS, buildScatterSvg, countCandidates, describeCandidate } from '../optimizerUi';
 import { STAGE_MODE_LABELS, effectiveStages } from '../stageUi';
@@ -130,6 +130,7 @@ ${
         ['Operación', `de ${num(c.startH)} h a ${num(c.endH)} h; ${c.reverseEveryH > 0 ? 'inversión cada ' + num(c.reverseEveryH) + ' h' : 'sin inversión'}`],
         ['Espaciamiento; capas; recubrimiento', `${num(L.spacing)} m; ${num(L.layerSpacing)} m; ${num(L.cover)} m`],
         ['Eje; circuitos; tramo a manifold', `${L.runAxis}; ${L.circuitMode === 'perLayer' ? 'uno por capa' : 'en serie'}; ${num(L.stubLength)} m`],
+        ['Circuitos por capa; sentido del agua', `${num(L.circuitsPerLayer ?? 1)}; ${SENSE_LABELS[L.alternateFlow ?? 'none']}`],
         ['Entrada → salida', `${L.inletFace} → ${L.outletFace}`],
       ])
     : '<p>Sin sistema de enfriamiento.</p>'
@@ -301,6 +302,38 @@ function withToc(body: string): { body: string; toc: string } {
   return { body: out, toc };
 }
 
+const FACE_SHORT: Record<string, string> = { '-x': '−X', '+x': '+X', '-y': '−Y', '+y': '+Y', '-z': '−Z', '+z': '+Z' };
+const SENSE_LABELS: Record<string, string> = {
+  none: 'todos los circuitos con el mismo sentido',
+  circuits: 'alternado entre circuitos vecinos de cada capa (contraflujo)',
+  layers: 'alternado por capa',
+  both: 'alternado en damero (capa y franja)',
+};
+
+/**
+ * Circuitos de enfriamiento: tabla (id, capa, franja, entrada → salida, longitud, caudal), nota del sentido del agua y planos de
+ * tuberías con flechas de sentido. Longitud = suma de segmentos (m); caudal por circuito = q (L/min) y total = n·q.
+ */
+export function circuitsHtml(p: ProjectInput, circuits: PipeCircuit[], box: BBox): string {
+  if (!circuits.length) return '';
+  const L = p.cooling.layout;
+  const len = (c: PipeCircuit) => c.points.slice(1).reduce((s, q, i) => s + Math.hypot(q[0] - c.points[i][0], q[1] - c.points[i][1], q[2] - c.points[i][2]), 0);
+  const q = p.cooling.flowLpm;
+  const fc = (f: string | undefined) => (f ? FACE_SHORT[f] ?? f : '—');
+  const rows = circuits
+    .map((c) => `<tr><td>${esc(c.id)}</td><td>${c.layer !== undefined ? c.layer + 1 : '—'}</td><td>${c.band !== undefined ? c.band + 1 : '—'}</td><td>${fc(c.inletFace ?? L.inletFace)} → ${fc(c.outletFace ?? L.outletFace)}</td><td>${num(len(c), 3)}</td><td>${num(q)}</td></tr>`)
+    .join('');
+  const k = L.circuitsPerLayer ?? 1;
+  const sense = L.alternateFlow ?? 'none';
+  const layers = [...new Set(circuits.map((c) => c.layer ?? 0))].sort((a, b) => a - b);
+  const shown = layers.length <= 4 ? layers : [0, 1, 2, 3].map((i) => layers[Math.round((i * (layers.length - 1)) / 3)]);
+  const figs = shown.map((l) => `<figure class="plan">${buildPipePlanSvg(circuits, box, 'plan', l)}<figcaption>Planta de tuberías, capa ${l + 1}: sentido del agua por circuito.</figcaption></figure>`).join('');
+  return `<h4>Circuitos de enfriamiento</h4>
+<p>${circuits.length} circuito(s); ${k} por capa; sentido del agua: ${SENSE_LABELS[sense]}. Caudal por circuito q = ${num(q)} L/min; caudal total = ${circuits.length} × ${num(q)} = <b>${num(circuits.length * q)} L/min</b>. La entrada es el primer extremo de cada circuito (agua fría a ${num(p.cooling.inletTemperature)} °C); con sentido alternado el agua fría entra por la cara opuesta en los circuitos alternados (contraflujo), que reparte la extracción de calor entre ambos lados del elemento (ACI 207.4R).</p>
+<table class="grid"><tr><th>Circuito</th><th>Capa</th><th>Franja</th><th>Entrada → salida</th><th>Longitud (m)</th><th>Caudal (L/min)</th></tr>${rows}</table>
+${figs}<figure class="plan">${buildPipePlanSvg(circuits, box, 'elev')}<figcaption>Elevación de tuberías: capas y stubs de entrada (azul) y salida (rojo).</figcaption></figure>`;
+}
+
 function resultsHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, ref: (section: string) => string = () => ''): string {
   const list = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
   let out = '<h2>3. Resultados</h2>';
@@ -314,7 +347,7 @@ ${r.checks
       `<tr><td>${esc(c.label)}</td><td>${fx(c.value, c.id === 'maxTemperature' || c.id === 'maxDifferential' ? 1 : 2)}</td><td>${num(c.limit)}</td><td>${T1(c.atTimeH)}</td><td class="${c.pass ? 'pass' : 'fail'}">${c.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`,
   )
   .join('')}</table>
-<p>T máx. = ${T1(r.peak.temperature)} °C a las ${T1(r.peak.timeH)} h; ΔT máx. = ${T1(r.maxDifferential.value)} °C a las ${T1(r.maxDifferential.timeH)} h.${ref('Verificación de criterios') ? ` Verificación completa y tabla resumen en la memoria de cálculo, sección ${ref('Verificación de criterios')}.` : ''}</p>`;
+<p>T máx. = ${T1(r.peak.temperature)} °C a las ${T1(r.peak.timeH)} h; ΔT máx. = ${T1(r.maxDifferential.value)} °C a las ${T1(r.maxDifferential.timeH)} h.${ref('Verificación de criterios') ? ` Verificación completa y tabla resumen en la memoria de cálculo, sección ${ref('Verificación de criterios')}.` : ''}</p>${id === 'conEnfriamiento' ? circuitsHtml(p, r.circuits, concreteBBox(p.bodies) ?? { min: [0, 0, 0], max: [1, 1, 1] }) : ''}`;
   }
   const a = results.sinEnfriamiento;
   const b = results.conEnfriamiento;
@@ -620,7 +653,7 @@ ${table([
   ['Criterios', `T máx. ≤ ${num(cr.maxTemperature)} °C; ΔT ≤ ${num(cr.maxDifferential)} °C; I<sub>cr</sub> ≥ ${num(cr.minCrackIndex)}`],
 ])}
 <h3>${n}.2 Modelo de costos</h3>
-<p>Costos unitarios: tubería c<sub>t</sub> = ${num(o.costs.pipePerM)} USD/m; aislamiento c<sub>a</sub> = ${num(o.costs.insulationPerM2)} USD/m²; enfriamiento del agua c<sub>e</sub> = ${num(o.costs.chillingPerKWh)} USD/kWh; pre-enfriamiento c<sub>p</sub> = ${num(o.costs.precoolingPerDegM3)} USD/(°C·m³). Valores supuestos: deben reemplazarse por precios del proyecto.</p>
+<p>Costos unitarios: tubería c<sub>t</sub> = ${num(o.costs.pipePerM)} USD/m; por circuito c<sub>c</sub> = ${num(o.costs.perCircuit ?? 0)} USD/circuito (manifold, válvula, uniones y mano de obra); aislamiento c<sub>a</sub> = ${num(o.costs.insulationPerM2)} USD/m²; enfriamiento del agua c<sub>e</sub> = ${num(o.costs.chillingPerKWh)} USD/kWh; pre-enfriamiento c<sub>p</sub> = ${num(o.costs.precoolingPerDegM3)} USD/(°C·m³). Valores supuestos: deben reemplazarse por precios del proyecto.</p>
 ${costTex}
 <h3>${n}.3 Mejores candidatos (top ${top.length} de ${r.candidates.length})</h3>
 <table class="grid opt"><tr><th>#</th><th>s (m)</th><th>Q (L/min)</th><th>T<sub>ent</sub> (°C)</th><th>Circuitos</th><th>R<sub>ais</sub></th><th>T<sub>col</sub> (°C)</th><th>L (m)</th><th>T máx (°C)</th><th>ΔT (°C)</th><th>I<sub>cr</sub></th><th>Costo (USD)</th><th>Estado</th><th>Verif.</th></tr>${top.map(trow).join('')}</table>
@@ -634,7 +667,7 @@ ${
         ['T máx.', `${T1(chosen.Tmax)} °C (límite ${num(cr.maxTemperature)} °C) — ${chosen.Tmax <= cr.maxTemperature ? 'CUMPLE' : 'NO CUMPLE'}`],
         ['ΔT máx.', `${T1(chosen.dTmax)} °C (límite ${num(cr.maxDifferential)} °C) — ${chosen.dTmax <= cr.maxDifferential ? 'CUMPLE' : 'NO CUMPLE'}`],
         ['I<sub>cr</sub> mín.', `${D2(chosen.IcrMin)} (mínimo ${num(cr.minCrackIndex)}) — ${chosen.IcrMin >= cr.minCrackIndex ? 'CUMPLE' : 'NO CUMPLE'}`],
-        ['Costo', `USD ${fmtMoney(chosen.cost)} (tubería ${fmtMoney(cb!.pipe)}; aislamiento ${fmtMoney(cb!.insulation)}; enfriar agua ${fmtMoney(cb!.chilling)}; pre-enfriamiento ${fmtMoney(cb!.precooling)})`],
+        ['Costo', `USD ${fmtMoney(chosen.cost)} (tubería ${fmtMoney(cb!.pipe)}${cb!.circuits ? `; circuitos ${fmtMoney(cb!.circuits)}` : ''}; aislamiento ${fmtMoney(cb!.insulation)}; enfriar agua ${fmtMoney(cb!.chilling)}; pre-enfriamiento ${fmtMoney(cb!.precooling)})`],
         ['Verificación', chosen.verified ? 'con la malla del análisis' : 'solo cribado (malla gruesa)'],
       ])}`
     : ''

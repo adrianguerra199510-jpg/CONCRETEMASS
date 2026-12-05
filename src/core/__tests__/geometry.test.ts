@@ -103,7 +103,7 @@ describe('generatePipeLayout', () => {
   it('perLayer: capas, espaciamiento, dominio y stubs', () => {
     const cs = generatePipeLayout(grid, params);
     expect(cs.length).toBe(2); // altura util 1.5 -> floor(1.5)+1 = 2
-    expect(cs.map((c) => c.id)).toEqual(['C1', 'C2']);
+    expect(cs.map((c) => c.id)).toEqual(['C1.1', 'C2.1']);
     for (const c of cs) {
       const pts = c.points;
       expect(pts[0][0]).toBeCloseTo(bb.min[0] - 0.5, 9);

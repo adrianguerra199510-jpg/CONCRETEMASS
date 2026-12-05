@@ -1,5 +1,9 @@
 # Registro de cambios
 
+## Sin publicar
+
+- Circuitos por capa (1–6): cada capa se divide en franjas, cada una con su serpentín y sus acometidas; sentido del agua alternable (circuitos vecinos, capas o damero) para contraflujo. Ids `C{capa}.{franja}` / `S{franja}`; flechas de entrada/salida por circuito en el visor, tabla de circuitos y planos de tuberías en el reporte, y variantes k / contraflujo y costo por circuito en el optimizador. Proyectos versión 6.
+
 ## 0.1.2
 
 - Tuberías sin cruces internos: el serpentín se planifica para empezar en la cara de entrada y terminar en la de salida; despeje mínimo entre tuberías max(0.5·s, 3·Do, 0.15 m) en tramos, retornos, subidas y acometidas; la validación detecta cruces. Si no hay salida libre, la acometida cambia de cara con aviso.

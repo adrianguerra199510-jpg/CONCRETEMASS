@@ -14,6 +14,14 @@ const warnSubs = new Set<() => void>();
 function setPipeWarning(w: string | null) { if (w !== pipeWarning) { pipeWarning = w; warnSubs.forEach((f) => f()); } }
 const usePipeWarning = () => useSyncExternalStore((f) => { warnSubs.add(f); return () => { warnSubs.delete(f); }; }, () => pipeWarning);
 
+/** Resumen 'n circuitos por capa' (valor común o rango) de los circuitos de la vista previa. */
+function perLayerSummary(cs: { id: string; layer?: number; stage?: number }[]): string {
+  const m = new Map<string, number>();
+  for (const c of cs) { const k = `${c.stage ?? 0}:${c.layer ?? 0}`; m.set(k, (m.get(k) ?? 0) + 1); }
+  const v = [...m.values()];
+  return Math.min(...v) === Math.max(...v) ? `${v[0]}` : `${Math.min(...v)}–${Math.max(...v)}`;
+}
+
 const faceOptions = FACE_IDS.map((f) => ({ value: f, label: FACE_LABELS[f] }));
 
 /**
@@ -108,6 +116,27 @@ export function CoolingPanel() {
         ]}
         onChange={(v) => act.patchLayout({ circuitMode: v })}
       />
+      <NumField
+        label="Circuitos por capa"
+        value={L.circuitsPerLayer ?? 1}
+        min={1}
+        max={6}
+        disabled={off}
+        title="La capa se divide en franjas contiguas de líneas; cada franja es un serpentín independiente con su propia entrada y salida."
+        onChange={(v) => act.patchLayout({ circuitsPerLayer: Math.min(6, Math.max(1, Math.round(v))) })}
+      />
+      <SelectField
+        label="Sentido del agua"
+        value={L.alternateFlow ?? 'none'}
+        disabled={off}
+        options={[
+          { value: 'none', label: 'Todos igual' },
+          { value: 'circuits', label: 'Alternar circuitos vecinos (contraflujo)' },
+          { value: 'layers', label: 'Alternar por capa' },
+          { value: 'both', label: 'Damero' },
+        ]}
+        onChange={(v) => act.patchLayout({ alternateFlow: v })}
+      />
       <NumField label="Tramo hasta manifold" unit="m" value={L.stubLength} disabled={off} onChange={(v) => act.patchLayout({ stubLength: v })} />
       <h4>Entrada y salida</h4>
       {(['inlet', 'outlet'] as const).map((mode) => {
@@ -132,6 +161,8 @@ export function CoolingPanel() {
         <strong>Vista previa del trazado</strong>
         <div>Longitud total de tubería: {state.previewLength.toFixed(1)} m</div>
         <div>Número de circuitos: {state.previewCircuits.length}</div>
+        {state.previewCircuits.length > 0 && <div>Circuitos por capa: {perLayerSummary(state.previewCircuits)}</div>}
+        {state.previewCircuits.length > 0 && <div>Caudal total = {state.previewCircuits.length} × {c.flowLpm} = {(state.previewCircuits.length * c.flowLpm).toFixed(0)} L/min</div>}
         {c.enabled && warn && <div className="msg-error">{warn}</div>}
       </div>
     </Section>

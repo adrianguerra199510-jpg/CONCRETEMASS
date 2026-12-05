@@ -44,14 +44,28 @@ describe('serialización de proyecto', () => {
     expect(q.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
   });
   describe('versión 3 (etapas y optimizador)', () => {
-    it('escribe version 5', () => {
-      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(5);
+    it('migra v5 sin circuitos por capa / sentido del agua: 1 / none', () => {
+      const p = syntheticProject() as unknown as { cooling: { layout: Record<string, unknown> } };
+      delete p.cooling.layout.circuitsPerLayer;
+      delete p.cooling.layout.alternateFlow;
+      const q = deserializeProject(serializeProject(p as never).replace('"version":6', '"version":5'));
+      expect(q.cooling.layout.circuitsPerLayer).toBe(1);
+      expect(q.cooling.layout.alternateFlow).toBe('none');
+    });
+    it('conserva circuitos por capa y sentido del agua', () => {
+      const p = syntheticProject();
+      p.cooling.layout = { ...p.cooling.layout, circuitsPerLayer: 3, alternateFlow: 'both' };
+      const q = deserializeProject(serializeProject(p));
+      expect([q.cooling.layout.circuitsPerLayer, q.cooling.layout.alternateFlow]).toEqual([3, 'both']);
+    });
+    it('escribe version 6', () => {
+      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(6);
     });
     it('migra proyectos v2 sin stages/optimizer con los valores por defecto de §5', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.stages;
       delete p.optimizer;
-      const json = serializeProject(p as never).replace('"version":5', '"version":2');
+      const json = serializeProject(p as never).replace('"version":6', '"version":2');
       const q = deserializeProject(json);
       expect(q.stages).toEqual({ mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 });
       expect(q.optimizer.spacings).toEqual([0.75, 1, 1.25]);
@@ -60,7 +74,7 @@ describe('serialización de proyecto', () => {
       expect(q.optimizer.circuitModes).toEqual(['perLayer']);
       expect(q.optimizer.insulationOptions).toEqual([0, 0.5]);
       expect(q.optimizer.placementTemperatures).toEqual([25, 20]);
-      expect(q.optimizer.costs).toEqual({ pipePerM: 4, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
+      expect(q.optimizer.costs).toEqual({ pipePerM: 4, perCircuit: 50, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
       expect(q.optimizer).toMatchObject({ screeningDx: 0.375, screeningDtH: 1, verifyTop: 3 });
     });
     it('ida y vuelta conserva etapas y optimizador editados', () => {
@@ -82,7 +96,7 @@ describe('serialización de proyecto', () => {
       p.optimizer = { spacings: [1], costs: { pipePerM: 9 } };
       const q = deserializeProject(serializeProject(p as never));
       expect(q.optimizer.spacings).toEqual([1]);
-      expect(q.optimizer.costs).toEqual({ pipePerM: 9, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
+      expect(q.optimizer.costs).toEqual({ pipePerM: 9, perCircuit: 50, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
       expect(q.optimizer.flows).toEqual([15, 25, 40]);
     });
   });
@@ -90,7 +104,7 @@ describe('serialización de proyecto', () => {
     it('migra proyectos v3 sin stress con los valores por defecto y enabled = true', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.stress;
-      const json = serializeProject(p as never).replace('"version":5', '"version":3');
+      const json = serializeProject(p as never).replace('"version":6', '"version":3');
       const q = deserializeProject(json);
       expect(q.stress).toEqual(defaultStressSettings());
       expect(q.stress).toMatchObject({ enabled: true, everyH: 3, coarsen: 0, poissonConcrete: 0.18, soilE: 50, soilPoisson: 0.3, subgradeModulus: 50, psiEarly: 0.42, psiLate: 0.65, psiT1: 3, psiT2: 5 });
@@ -115,7 +129,7 @@ describe('serialización de proyecto', () => {
     it('migra proyectos v4 sin fieldValidation con los valores por defecto', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.fieldValidation;
-      const q = deserializeProject(serializeProject(p as never).replace('"version":5', '"version":4'));
+      const q = deserializeProject(serializeProject(p as never).replace('"version":6', '"version":4'));
       expect(q.fieldValidation).toEqual({ intervalH: 1, startDateTime: '', scenario: 'conEnfriamiento', sensorIds: [], includeWater: false, toleranceC: 3, readings: [] });
     });
     it('el escenario por defecto es sinEnfriamiento si no hay enfriamiento', () => {
@@ -133,5 +147,15 @@ describe('serialización de proyecto', () => {
       partial.fieldValidation = { intervalH: 4 };
       expect(deserializeProject(serializeProject(partial as never)).fieldValidation).toEqual({ ...defaultFieldValidation(true), intervalH: 4 });
     });
+  });
+});
+
+describe('migración v6 de ids de circuito', () => {
+  it('C{n} → C{n}.1 y conserva E{k}-', async () => {
+    const { migrateProject } = await import('../projectIO');
+    const base = withSensors(syntheticProject());
+    const s0 = base.sensors[0];
+    const p = { ...base, sensors: ['C2', 'E1-C1', 'C1.2'].map((c, i) => ({ ...s0, id: `W${i}`, circuitId: c })) };
+    expect(migrateProject(p).sensors.map((s) => s.circuitId)).toEqual(['C2.1', 'E1-C1.1', 'C1.2']);
   });
 });

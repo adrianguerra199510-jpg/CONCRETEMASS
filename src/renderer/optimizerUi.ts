@@ -2,6 +2,7 @@
  * Utilidades del optimizador para la UI y el reporte (docs/ARQUITECTURA.md §3.10, §4.2). Sin dependencias de DOM.
  * `applyCandidateToProject` replica la regla "Aplicar un candidato" de §3.10 sobre el proyecto de la UI.
  */
+import { circuitVariants } from '../core/circuitVariants';
 import type { OptimizerCandidate, OptimizerSettings, ProjectInput } from '../shared/types';
 
 /** Número de candidatos = producto de las longitudes de las listas (§3.10). */
@@ -11,6 +12,7 @@ export function countCandidates(o: OptimizerSettings): number {
     o.flows.length *
     o.inletTemperatures.length *
     o.circuitModes.length *
+    circuitVariants(o).length *
     o.insulationOptions.length *
     o.placementTemperatures.length
   );
@@ -49,7 +51,7 @@ export function applyCandidateToProject(p: ProjectInput, c: OptimizerCandidate):
       enabled: true,
       flowLpm: c.flowLpm,
       inletTemperature: c.inletTemperature,
-      layout: { ...p.cooling.layout, spacing: c.spacing, layerSpacing: c.spacing, circuitMode: c.circuitMode },
+      layout: { ...p.cooling.layout, spacing: c.spacing, layerSpacing: c.spacing, circuitMode: c.circuitMode, circuitsPerLayer: c.circuitsPerLayer ?? 1, alternateFlow: c.alternateFlow ?? 'none' },
     },
     faces: p.faces.map((f) =>
       c.insulationR > 0 && (f.kind === 'encofrado' || f.kind === 'expuesta')
@@ -88,7 +90,7 @@ export const MODE_LABELS: Record<OptimizerCandidate['circuitMode'], string> = { 
 
 /** Descripción corta de un candidato. */
 export function describeCandidate(c: OptimizerCandidate): string {
-  return `s = ${c.spacing} m · Q = ${c.flowLpm} L/min · T_ent = ${c.inletTemperature} °C · ${MODE_LABELS[c.circuitMode]} · R_aisl = ${c.insulationR} · T_col = ${c.placementTemperature} °C`;
+  return `s = ${c.spacing} m · Q = ${c.flowLpm} L/min · T_ent = ${c.inletTemperature} °C · ${MODE_LABELS[c.circuitMode]}${c.circuitsPerLayer && c.circuitsPerLayer > 1 ? ` ×${c.circuitsPerLayer}${c.alternateFlow === 'circuits' ? ' (contraflujo)' : ''}` : ''} · R_aisl = ${c.insulationR} · T_col = ${c.placementTemperature} °C`;
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

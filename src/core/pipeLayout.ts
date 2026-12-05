@@ -175,7 +175,13 @@ function orthoJoin(p: Vec3, q: Vec3): Vec3[] {
 // ───────────────────────────── trazado por etapa ─────────────────────────────
 
 interface Tramo { y: number; jb: number; u: number; v: number; ent: number; ext: number; }
-interface Layer { z: number; k: number; lines: { y: number; jb: number; tramos: Tramo[] }[]; occ: Map<number, Uint8Array>; }
+interface Layer {
+  z: number; k: number; lines: { y: number; jb: number; tramos: Tramo[] }[]; occ: Map<number, Uint8Array>;
+  /** Franjas (de la misma capa) hermanas, incluida esta: sus tramos son obstáculos para el despeje. Se comparte por referencia. */
+  sib?: Layer[];
+}
+/** Circuito interno (sin stubs) con su ubicación y las caras de entrada/salida que debe respetar. */
+interface InnerCircuit { pts: Vec3[]; layer: number; band: number; inF: FaceId; outF: FaceId; }
 interface Item { t: Tramo; layer: Layer; enterHi: boolean; }
 
 interface Env {
@@ -190,7 +196,7 @@ interface Env {
 }
 
 /** Circuitos (polilíneas internas, sin stubs) de la región factible de una etapa (o de todo el concreto si stage = undefined). */
-function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
+function layoutRegion(env: Env, stage: number | undefined): InnerCircuit[] {
   const { grid, p, a, b } = env;
   const { nx, ny, nz, dx, origin: org } = grid;
   const dist = concreteDistance(grid, stage);
@@ -247,7 +253,11 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     return lo <= hi ? [lo, hi] : [(lo + hi) / 2, (lo + hi) / 2];
   };
 
-  const inAx = axisIdx(p.inletFace), outAx = axisIdx(p.outletFace);
+  // Caras de entrada/salida del circuito en construcción (cambian con la alternancia del sentido del agua).
+  let inF: FaceId = p.inletFace, outF: FaceId = p.outletFace;
+  let inAx = axisIdx(inF), outAx = axisIdx(outF);
+  const setFaces = (i: FaceId, o: FaceId) => { inF = i; outF = o; inAx = axisIdx(i); outAx = axisIdx(o); };
+  const parityOf = (i: FaceId, o: FaceId): boolean | null => (axisIdx(i) === a && axisIdx(o) === a ? faceSign(i) !== faceSign(o) : null);
 
   // Rango z factible y capas.
   let kmin = nz, kmax = -1;
@@ -262,39 +272,8 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   if (kmax < 0) return [];
   const zs = centered(...ends(cLo, cHi, 2), p.layerSpacing);
 
-  const defaultOdd: boolean | null = inAx === a && outAx === a ? faceSign(p.inletFace) !== faceSign(p.outletFace) : null;
-  const buildLayer = (z: number, wantOdd: boolean | null = defaultOdd): Layer | null => {
-    const k = cellOf(z, 2);
-    let jlo = nb, jhi = -1;
-    let eLo: number[] = [0, 0, k], eHi: number[] = [0, 0, k];
-    for (let ib = 0; ib < nb; ib++)
-      for (let ia = 0; ia < na; ia++)
-        if (feas(ia, ib, k)) {
-          if (ib < jlo) { jlo = ib; eLo = a === 0 ? [ia, ib, k] : [ib, ia, k]; }
-          if (ib > jhi) { jhi = ib; eHi = a === 0 ? [ia, ib, k] : [ib, ia, k]; }
-          break;
-        }
-    if (jhi < 0) return null;
-    const [yLo, yHi] = ends(eLo, eHi, b);
-    let ys = centered(yLo, yHi, p.spacing);
-    // Planificación de paridad: con entrada y salida sobre el eje de los tramos, el serpentín debe terminar del lado de la salida:
-    // nº de líneas impar si están en caras opuestas, par si están en la misma. Se ajusta el nº de líneas modificando el
-    // espaciamiento (preferentemente reduciéndolo; nunca aumentándolo más de 10 %).
-    if (wantOdd !== null && yHi - yLo > EPS) {
-      const n = ys.length;
-      if ((n % 2 === 1) !== wantOdd) {
-        const R = yHi - yLo;
-        const cands: number[] = [];
-        if (R / n >= dmin - EPS) cands.push(n + 1); // espaciamiento R/n < actual
-        if (n >= 3 && R / (n - 2) <= 1.1 * p.spacing + EPS) cands.push(n - 1);
-        if (n === 2 && wantOdd) cands.push(1);
-        cands.sort((x, y) => Math.abs(R / (x - 1 || 1) - p.spacing) - Math.abs(R / (y - 1 || 1) - p.spacing));
-        if (cands.length) {
-          const m = cands[0];
-          ys = m === 1 ? [(yLo + yHi) / 2] : Array.from({ length: m }, (_, i) => yLo + (i * R) / (m - 1));
-        }
-      }
-    }
+  /** Líneas con tramos (intervalos factibles contiguos de longitud ≥ 2·dx) de las posiciones `ys` de la capa de celda k. */
+  const makeLines = (ys: number[], k: number): Layer['lines'] => {
     const lines: Layer['lines'] = [];
     for (const y of ys) {
       const jb = cellOf(y, b);
@@ -313,7 +292,118 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
       }
       if (tramos.length) lines.push({ y, jb, tramos });
     }
-    return lines.length ? { z, k, lines, occ: new Map() } : null;
+    return lines;
+  };
+
+  /** Posiciones de línea de una capa (cota z) y las posiciones con tramos (F), antes de dividir en franjas. */
+  interface LayerBase { z: number; k: number; yLo: number; yHi: number; ys0: number[]; F: number[]; }
+  const baseOf = (z: number): LayerBase | null => {
+    const k = cellOf(z, 2);
+    let jlo = nb, jhi = -1;
+    let eLo: number[] = [0, 0, k], eHi: number[] = [0, 0, k];
+    for (let ib = 0; ib < nb; ib++)
+      for (let ia = 0; ia < na; ia++)
+        if (feas(ia, ib, k)) {
+          if (ib < jlo) { jlo = ib; eLo = a === 0 ? [ia, ib, k] : [ib, ia, k]; }
+          if (ib > jhi) { jhi = ib; eHi = a === 0 ? [ia, ib, k] : [ib, ia, k]; }
+          break;
+        }
+    if (jhi < 0) return null;
+    const [yLo, yHi] = ends(eLo, eHi, b);
+    const ys0 = centered(yLo, yHi, p.spacing);
+    const F: number[] = [];
+    makeLines(ys0, k).forEach((ln) => F.push(ys0.findIndex((y) => y === ln.y)));
+    return F.length ? { z, k, yLo, yHi, ys0, F } : null;
+  };
+  /** Nº de franjas efectivo de una capa: cada franja necesita ≥ 2 líneas factibles. */
+  const bandsOf = (base: LayerBase, kReq: number): number => Math.max(1, Math.min(kReq, Math.floor(base.F.length / 2)));
+
+  /**
+   * Franja `bj` de `kEff` de la capa: las líneas FACTIBLES se reparten en kEff grupos contiguos con nº lo más parejo posible
+   * (los primeros reciben una línea más). Las franjas extremas llegan hasta el borde factible de la capa.
+   * Planificación de paridad: con entrada y salida sobre el eje de los tramos, el serpentín debe terminar del lado de la salida:
+   * nº de líneas impar si están en caras opuestas, par si es la misma. Se ajusta el nº de líneas de la franja modificando el
+   * espaciamiento (preferentemente reduciéndolo; nunca aumentándolo más de 10 %).
+   */
+  const buildBand = (base: LayerBase, kEff: number, bj: number, wantOdd: boolean | null): Layer | null => {
+    const { k, ys0, F } = base;
+    const n0 = ys0.length;
+    const per = Math.floor(F.length / kEff), extra = F.length % kEff;
+    const g0 = bj * per + Math.min(bj, extra);
+    const g1 = g0 + per + (bj < extra ? 1 : 0) - 1;
+    const i0 = bj === 0 ? 0 : F[g0], i1 = bj === kEff - 1 ? n0 - 1 : F[g1];
+    let ys = ys0.slice(i0, i1 + 1);
+    const lo = bj === 0 ? base.yLo : ys0[i0], hi = bj === kEff - 1 ? base.yHi : ys0[i1];
+    if (wantOdd !== null && hi - lo > EPS) {
+      const n = ys.length;
+      if ((n % 2 === 1) !== wantOdd) {
+        const R = hi - lo;
+        const cands: number[] = [];
+        if (R / n >= dmin - EPS) cands.push(n + 1); // espaciamiento R/n < actual
+        if (n >= 3 && R / (n - 2) <= 1.1 * p.spacing + EPS) cands.push(n - 1);
+        if (n === 2 && wantOdd && kEff === 1) cands.push(1);
+        cands.sort((x, y) => Math.abs(R / (x - 1 || 1) - p.spacing) - Math.abs(R / (y - 1 || 1) - p.spacing));
+        if (cands.length) {
+          const m = cands[0];
+          ys = m === 1 ? [(lo + hi) / 2] : Array.from({ length: m }, (_, i) => lo + (i * R) / (m - 1));
+        }
+      }
+    }
+    const lines = makeLines(ys, k);
+    return lines.length ? { z: base.z, k, lines, occ: new Map() } : null;
+  };
+
+  /**
+   * Todas las franjas de una capa a la vez (perLayer). Si todas las posiciones de línea tienen tramos, se planifica el nº TOTAL
+   * de líneas N ∈ {n, n±1, n±2} y el reparto en franjas casi parejas con la paridad que exige el sentido de cada circuito
+   * (`reqs[j]`: true = impar, false = par, null = libre): se prefiere el N cuyo espaciamiento R/(N−1) más se acerca al pedido
+   * (≥ dmin; nunca > 110 % del pedido) y el reparto que menos se aparta del parejo (±1 línea por franja). Con k = 1 reproduce
+   * exactamente la planificación de paridad de una sola serpentina. En formas irregulares (líneas sin tramos) se ajusta cada
+   * franja por separado (buildBand).
+   */
+  const buildBands = (base: LayerBase, kEff: number, reqs: (boolean | null)[]): (Layer | null)[] => {
+    const n = base.ys0.length;
+    const local = () => reqs.map((r, bj) => buildBand(base, kEff, bj, r));
+    if (base.F.length !== n) return local();
+    const R = base.yHi - base.yLo;
+    const minS = kEff === 1 ? 1 : 2;
+    const sizesFor = (N: number): number[] | null => {
+      const per = Math.floor(N / kEff), ex = N % kEff;
+      const s0 = Array.from({ length: kEff }, (_, j) => per + (j < ex ? 1 : 0));
+      let best: number[] | null = null, bestCost = Infinity;
+      const total = 3 ** kEff;
+      for (let code = 0; code < total; code++) {
+        let c = code, sum = 0, cost = 0, ok = true;
+        const sz: number[] = [];
+        for (let j = 0; j < kEff; j++) {
+          const d = (c % 3) - 1; c = Math.floor(c / 3);
+          const v = s0[j] + d;
+          if (v < minS || (reqs[j] !== null && (v % 2 === 1) !== reqs[j])) { ok = false; break; }
+          sz.push(v); sum += d; cost += Math.abs(d) * 1000 + (v - N / kEff) ** 2;
+        }
+        if (ok && sum === 0 && cost < bestCost) { best = sz; bestCost = cost; }
+      }
+      return best;
+    };
+    const spOf = (N: number) => (N === n ? p.spacing : N === 1 ? R : R / (N - 1));
+    const cands = [n, n + 1, n - 1, n + 2, n - 2].filter((N) => {
+      if (N === n) return true;
+      if (R <= EPS || N < minS * kEff) return false;
+      if (N === 1) return n === 2;
+      return N > n ? spOf(N) >= dmin - EPS : spOf(N) <= 1.1 * p.spacing + EPS;
+    }).sort((x, y) => Math.abs(spOf(x) - p.spacing) - Math.abs(spOf(y) - p.spacing));
+    for (const N of cands) {
+      const sz = sizesFor(N);
+      if (!sz) continue;
+      const ys = N === n ? base.ys0 : N === 1 ? [(base.yLo + base.yHi) / 2] : Array.from({ length: N }, (_, i) => base.yLo + (i * R) / (N - 1));
+      let at = 0;
+      return sz.map((m) => {
+        const lines = makeLines(ys.slice(at, at + m), base.k);
+        at += m;
+        return lines.length ? { z: base.z, k: base.k, lines, occ: new Map() } : null;
+      });
+    }
+    return local();
   };
 
   const dmin = env.dmin;
@@ -322,7 +412,8 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   /** Cajas (a0,a1,y) de todos los tramos de la capa con sus extremos actuales. */
   const tramoBoxes = (layer: Layer, skip: Tramo[] = []) => {
     const out: { lo: number; hi: number; y: number }[] = [];
-    for (const ln of layer.lines) for (const t of ln.tramos) if (!skip.includes(t)) out.push({ lo: Math.min(t.ent, t.ext), hi: Math.max(t.ent, t.ext), y: t.y });
+    for (const l of layer.sib ?? [layer])
+      for (const ln of l.lines) for (const t of ln.tramos) if (!skip.includes(t)) out.push({ lo: Math.min(t.ent, t.ext), hi: Math.max(t.ent, t.ext), y: t.y });
     return out;
   };
 
@@ -424,12 +515,12 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   // Orden de líneas y lado de inicio de una capa según las caras de entrada/salida.
   const firstLayerRule = (n: number): { ascending: boolean; startHi: boolean } => {
     let ascending = true;
-    if (inAx === b) ascending = faceSign(p.inletFace) < 0;
-    else if (outAx === b) ascending = faceSign(p.outletFace) > 0;
+    if (inAx === b) ascending = faceSign(inF) < 0;
+    else if (outAx === b) ascending = faceSign(outF) > 0;
     let startHi = false;
-    if (inAx === a) startHi = faceSign(p.inletFace) > 0;
+    if (inAx === a) startHi = faceSign(inF) > 0;
     else if (outAx === a) {
-      const endHi = faceSign(p.outletFace) > 0;
+      const endHi = faceSign(outF) > 0;
       startHi = n % 2 === 1 ? !endHi : endHi;
     }
     return { ascending, startHi };
@@ -488,7 +579,7 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   const finish = (cur: Vec3[], last: Item): void => {
     cur.push(exitPt(last));
     if (outAx !== a) return;
-    const sg = faceSign(p.outletFace);
+    const sg = faceSign(outF);
     const exitHi = !last.enterHi;
     if (exitHi === (sg > 0)) return;
     const layer = last.layer;
@@ -573,71 +664,127 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     }
   };
 
-  const layers: Layer[] = [];
-  for (const z of zs) {
-    const l = buildLayer(z, p.circuitMode === 'perLayer' ? defaultOdd : null);
-    if (l) layers.push(l);
-  }
-  const result: Vec3[][] = [];
-  if (!layers.length) return result;
-  const leftovers: Item[][] = [];
+  // ── Circuitos por capa y sentido del agua ──
+  const kReq = Math.max(1, Math.round(p.circuitsPerLayer ?? 1));
+  const alt = p.alternateFlow ?? 'none';
+  const series = p.circuitMode === 'series';
+  const opposite = (f: FaceId): FaceId => ((f[0] === '+' ? '-' : '+') + f[1]) as FaceId;
+  let warnedSame = false;
+  /** Caras (entrada, salida) del circuito de la capa `li` y la franja `bj`: el alternado intercambia entrada ↔ salida. */
+  const facesOf = (li: number, bj: number): [FaceId, FaceId] => {
+    const swap = series
+      ? (alt === 'circuits' || alt === 'both') && bj % 2 === 1
+      : alt === 'circuits' ? bj % 2 === 1 : alt === 'layers' ? li % 2 === 1 : alt === 'both' ? (li + bj) % 2 === 1 : false;
+    if (!swap) return [p.inletFace, p.outletFace];
+    if (p.inletFace === p.outletFace) {
+      if (!warnedSame) { env.warnings.push(`Entrada y salida en la misma cara (${p.inletFace}): los circuitos alternados usan la cara opuesta (${opposite(p.inletFace)}) para ambas`); warnedSame = true; }
+      return [opposite(p.inletFace), opposite(p.outletFace)];
+    }
+    return [p.outletFace, p.inletFace];
+  };
 
-  if (p.circuitMode === 'perLayer') {
-    for (const layer of layers) {
-      const { ascending, startHi } = firstLayerRule(layer.lines.length);
-      const r = build(sequence(layer, ascending, startHi), [], result);
-      if (r.cur.length) result.push(r.cur);
-      if (r.skipped.length) leftovers.push(r.skipped);
-    }
+  const bases: LayerBase[] = [];
+  for (const z of zs) { const bs = baseOf(z); if (bs) bases.push(bs); }
+  const result: InnerCircuit[] = [];
+  if (!bases.length) return result;
+  const tag = (pts: Vec3[][], layer: number, band: number): void => {
+    for (const q of pts) result.push({ pts: q, layer, band, inF, outF });
+  };
+  const effK = bases.map((bs) => bandsOf(bs, kReq));
+  const kSeries = Math.min(...effK);
+  effK.forEach((ke, li) => {
+    if (ke < kReq && !series) env.warnings.push(`Capa ${li + 1}: se redujeron los circuitos de ${kReq} a ${ke} (cada franja necesita al menos 2 líneas)`);
+  });
+  if (series && kSeries < kReq) env.warnings.push(`En serie se redujeron los circuitos de ${kReq} a ${kSeries} (cada franja necesita al menos 2 líneas en todas las capas)`);
+  if (alt === 'layers' && series) env.warnings.push("El sentido alternado por capa no aplica en circuito en serie (cada circuito recorre todas las capas); use 'circuitos'");
+
+  if (!series) {
+    bases.forEach((base, li) => {
+      const kEff = effK[li];
+      const sib: Layer[] = [];
+      const reqs = Array.from({ length: kEff }, (_, bj) => parityOf(...facesOf(li, bj)));
+      for (const l of buildBands(base, kEff, reqs)) if (l) { l.sib = sib; sib.push(l); }
+      sib.forEach((layer, bj) => {
+        const [fi, fo] = facesOf(li, bj);
+        setFaces(fi, fo);
+        const out: Vec3[][] = [];
+        const { ascending, startHi } = firstLayerRule(layer.lines.length);
+        const r = build(sequence(layer, ascending, startHi), [], out);
+        if (r.cur.length) out.push(r.cur);
+        if (r.skipped.length) drain(r.skipped, out);
+        tag(out, li, bj);
+      });
+    });
   } else {
-    // Orden de capas: arrancar en la capa más cercana a la cara de entrada (o terminar en la de salida) si es ±z.
-    let ordered = layers;
-    if ((inAx === 2 && faceSign(p.inletFace) > 0) || (inAx !== 2 && outAx === 2 && faceSign(p.outletFace) < 0)) ordered = layers.slice().reverse();
-    let cur: Vec3[] = [];
-    let prevLast: Item | null = null;
-    for (let li = 0; li < ordered.length; li++) {
-      let layer = ordered[li];
-      if (li === ordered.length - 1 && outAx === a) {
-        // Última capa: nº de líneas con la paridad que hace terminar el serpentín del lado de la salida.
-        const S = prevLast ? !prevLast.enterHi : inAx === a ? faceSign(p.inletFace) > 0 : null;
-        if (S !== null) layer = buildLayer(layer.z, faceSign(p.outletFace) > 0 !== S) ?? layer;
+    // Franjas de cada capa (sin planificación de paridad; solo la última capa de cada circuito la ajusta).
+    const grid2: Layer[][] = bases.map((base) => {
+      const sib: Layer[] = [];
+      for (let bj = 0; bj < kSeries; bj++) {
+        const l = buildBand(base, kSeries, bj, null);
+        if (l) { l.sib = sib; sib.push(l); }
       }
-      let ascending: boolean, startHi: boolean;
-      if (!prevLast) {
-        ({ ascending, startHi } = firstLayerRule(layer.lines.length));
-        // Salida sobre el eje de apilado: cada capa recorre las líneas en sentido contrario a la anterior, así que el sentido de
-        // la primera depende de la paridad del número de capas para que la última termine del lado de la salida.
-        if (inAx !== b && outAx === b) ascending = faceSign(p.outletFace) > 0 === (ordered.length % 2 === 1);
+      return sib;
+    });
+    for (let bj = 0; bj < kSeries; bj++) {
+      const [fi, fo] = facesOf(0, bj);
+      setFaces(fi, fo);
+      const out: Vec3[][] = [];
+      const leftovers: Item[][] = [];
+      const bandLayers = grid2.map((arr) => arr[bj]).filter((l): l is Layer => !!l);
+      if (!bandLayers.length) continue;
+      // Orden de capas: arrancar en la capa más cercana a la cara de entrada (o terminar en la de salida) si es ±z.
+      let ordered = bandLayers;
+      if ((inAx === 2 && faceSign(inF) > 0) || (inAx !== 2 && outAx === 2 && faceSign(outF) < 0)) ordered = bandLayers.slice().reverse();
+      let cur: Vec3[] = [];
+      let prevLast: Item | null = null;
+      for (let li = 0; li < ordered.length; li++) {
+        let layer = ordered[li];
+        if (li === ordered.length - 1 && outAx === a) {
+          // Última capa: nº de líneas con la paridad que hace terminar el serpentín del lado de la salida.
+          const S = prevLast ? !prevLast.enterHi : inAx === a ? faceSign(inF) > 0 : null;
+          if (S !== null) {
+            const gi = grid2.findIndex((arr) => arr[bj] === layer);
+            const nl = buildBand(bases[gi], kSeries, bj, faceSign(outF) > 0 !== S);
+            if (nl) { nl.sib = layer.sib; layer.sib![layer.sib!.indexOf(layer)] = nl; layer = nl; grid2[gi][bj] = nl; }
+          }
+        }
+        let ascending: boolean, startHi: boolean;
+        if (!prevLast) {
+          ({ ascending, startHi } = firstLayerRule(layer.lines.length));
+          // Salida sobre el eje de apilado: cada capa recorre las líneas en sentido contrario a la anterior, así que el sentido de
+          // la primera depende de la paridad del número de capas para que la última termine del lado de la salida.
+          if (inAx !== b && outAx === b) ascending = faceSign(outF) > 0 === (ordered.length % 2 === 1);
+        } else {
+          // La nueva capa arranca en el lado y la línea más cercanos al final de la anterior.
+          startHi = !prevLast.enterHi;
+          const ye = prevLast.t.y;
+          ascending = Math.abs(layer.lines[0].y - ye) <= Math.abs(layer.lines[layer.lines.length - 1].y - ye);
+        }
+        const seq = sequence(layer, ascending, startHi);
+        if (prevLast) {
+          const mid = connect(prevLast, seq[0]);
+          if (mid === null) {
+            finish(cur, prevLast);
+            out.push(cur);
+            cur = [];
+          } else cur.push(exitPt(prevLast), ...mid);
+        }
+        const r = build(seq, cur, out, false);
+        cur = r.cur;
+        if (r.skipped.length) leftovers.push(r.skipped);
+        // build() ya agregó el punto de salida del último tramo; se retira para que la conexión siguiente lo agregue.
+        prevLast = r.last;
+        cur.pop();
       }
-      else {
-        // La nueva capa arranca en el lado y la línea más cercanos al final de la anterior.
-        startHi = !prevLast.enterHi;
-        const ye = prevLast.t.y;
-        ascending = Math.abs(layer.lines[0].y - ye) <= Math.abs(layer.lines[layer.lines.length - 1].y - ye);
-      }
-      const seq = sequence(layer, ascending, startHi);
       if (prevLast) {
-        const mid = connect(prevLast, seq[0]);
-        if (mid === null) {
-          finish(cur, prevLast);
-          result.push(cur);
-          cur = [];
-        } else cur.push(exitPt(prevLast), ...mid);
+        finish(cur, prevLast);
+        out.push(cur);
       }
-      const r = build(seq, cur, result, false);
-      cur = r.cur;
-      if (r.skipped.length) leftovers.push(r.skipped);
-      // build() ya agregó el punto de salida del último tramo; se retira para que la conexión siguiente lo agregue.
-      prevLast = r.last;
-      cur.pop();
-    }
-    if (prevLast) {
-      finish(cur, prevLast);
-      result.push(cur);
+      for (const l of leftovers) drain(l, out);
+      tag(out, 0, bj);
     }
   }
-  for (const l of leftovers) drain(l, result);
-  return result.map(simplify).filter((c) => c.length >= 2);
+  return result.map((c) => ({ ...c, pts: simplify(c.pts) })).filter((c) => c.pts.length >= 2);
 }
 
 // ───────────────────────────── stubs ─────────────────────────────
@@ -660,11 +807,11 @@ function boxGap(a: { lo: Vec3; hi: Vec3 }, b: { lo: Vec3; hi: Vec3 }): number {
 }
 
 /** Stubs de entrada y salida (un segmento recto cada uno) sobre las polilíneas internas de todos los circuitos. */
-function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci: number; start: boolean; face: string }[]; trimmed: { ci: number; length: number }[]; dropped: number } {
+function addStubs(env: Env, inner: InnerCircuit[]): { circuits: Vec3[][]; kept: number[]; faces: { inF: FaceId; outF: FaceId }[]; moved: { ci: number; start: boolean; face: string }[]; trimmed: { ci: number; length: number }[]; dropped: number } {
   const { grid, p, ext, dmin } = env;
   const { nx, ny, nz, dx, origin: org } = grid;
   const segs: Seg[] = [];
-  inner.forEach((pts, ci) => {
+  inner.forEach(({ pts }, ci) => {
     for (let q = 1; q < pts.length; q++) segs.push({ ...segBox(pts[q - 1], pts[q]), circuit: ci });
   });
 
@@ -691,6 +838,7 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
   };
 
   const moved: { ci: number; start: boolean; face: string }[] = [];
+  const actualFace = new Map<string, FaceId>(); // cara real por extremo ('ci:start' / 'ci:end') cuando difiere de la pedida
   const trimmed = new Map<number, number>(); // longitud (m) recortada por circuito interno
   /**
    * Coloca el stub de un extremo. Si el extremo no tiene salida libre (ni por la cara pedida ni por otra), se recorta la
@@ -723,6 +871,7 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
       const pa = axisIdx(face), ps = faceSign(face);
       let best = attempt(pa, ps, true);
       let movedFace = '';
+      let movedId: FaceId | null = null;
       if (!best) {
         // La cara pedida no es accesible sin cruzar otras tuberías: sale por la cara libre más cercana al extremo.
         const alts: { ax: number; sg: number; l: number }[] = [];
@@ -731,7 +880,7 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
         alts.sort((x, y) => x.l - y.l);
         for (const al of alts) {
           const r = attempt(al.ax, al.sg, false);
-          if (r) { best = r; movedFace = (al.sg > 0 ? '+' : '−') + 'xyz'[al.ax]; break; }
+          if (r) { best = r; movedFace = (al.sg > 0 ? '+' : '−') + 'xyz'[al.ax]; movedId = ((al.sg > 0 ? '+' : '-') + 'xyz'[al.ax]) as FaceId; break; }
         }
       }
       if (!best) {
@@ -745,6 +894,7 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
         continue;
       }
       if (movedFace) moved.push({ ci, start: atStart, face: movedFace });
+      if (movedId) actualFace.set(`${ci}:${atStart ? 'start' : 'end'}`, movedId);
       if (atStart) pts.splice(0, 1, best.end, ...(best.t > 0 ? [best.anchor] : [P0]));
       else pts.splice(pts.length - 1, 1, ...(best.t > 0 ? [best.anchor] : [P0]), best.end);
       segs.push({ ...segBox(best.anchor, best.end), circuit: ci });
@@ -753,13 +903,22 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
   };
 
   const circuits: Vec3[][] = [];
+  const kept: number[] = [];
+  const faces: { inF: FaceId; outF: FaceId }[] = [];
   const remap = new Map<number, number>();
-  inner.forEach((pts, ci) => {
-    const c = pts.map((q) => [...q] as Vec3);
-    if (stubFor(c, ci, true, p.inletFace) && stubFor(c, ci, false, p.outletFace) && c.length >= 4) { remap.set(ci, circuits.length); circuits.push(c); }
+  inner.forEach((ic, ci) => {
+    const c = ic.pts.map((q) => [...q] as Vec3);
+    if (stubFor(c, ci, true, ic.inF) && stubFor(c, ci, false, ic.outF) && c.length >= 4) {
+      remap.set(ci, circuits.length);
+      circuits.push(c);
+      kept.push(ci);
+      faces.push({ inF: actualFace.get(`${ci}:start`) ?? ic.inF, outF: actualFace.get(`${ci}:end`) ?? ic.outF });
+    }
   });
   return {
     circuits,
+    kept,
+    faces,
     moved: moved.filter((m) => remap.has(m.ci)).map((m) => ({ ...m, ci: remap.get(m.ci)! })),
     trimmed: [...trimmed].filter(([ci, l]) => remap.has(ci) && l > 1e-9).map(([ci, length]) => ({ ci: remap.get(ci)!, length })),
     dropped: inner.length - circuits.length,
@@ -784,9 +943,22 @@ export function generatePipeLayoutDetailed(grid: VoxelGrid, params: PipeLayoutPa
   for (const s of regions) {
     const stage = s !== undefined ? s : present.length === 1 ? present[0] : 0;
     const inner = layoutRegion(env, s);
-    const { circuits: withStubs, moved, trimmed, dropped } = addStubs(env, inner);
-    const ids = withStubs.map((_, n) => (staged ? `E${stage + 1}-C${n + 1}` : `C${n + 1}`));
-    withStubs.forEach((points, n) => out.push({ id: ids[n], points, stage }));
+    const { circuits: withStubs, kept, faces, moved, trimmed, dropped } = addStubs(env, inner);
+    // Ids estables: perLayer 'C{capa+1}.{franja+1}', series 'S{franja+1}' (prefijo 'E{etapa+1}-' con varias etapas). Si una franja
+    // se parte en varios circuitos (obstáculos), los extra llevan sufijo de letra: C1.1, C1.1b, C1.1c…
+    const seen = new Map<string, number>();
+    const ids = withStubs.map((_, n) => {
+      const ic = inner[kept[n]];
+      const base = (params.circuitMode === 'series' ? `S${ic.band + 1}` : `C${ic.layer + 1}.${ic.band + 1}`);
+      const m = seen.get(base) ?? 0;
+      seen.set(base, m + 1);
+      return (staged ? `E${stage + 1}-` : '') + base + (m > 0 ? String.fromCharCode(97 + m) : '');
+    });
+    withStubs.forEach((points, n) => {
+      const ic = inner[kept[n]];
+      out.push({ id: ids[n], points, stage, layer: ic.layer, band: ic.band, inletFace: faces[n].inF, outletFace: faces[n].outF });
+    });
+    warnings.push(...env.warnings.splice(0));
     for (const t of trimmed) warnings.push(`El circuito ${ids[t.ci]} se recortó ${t.length.toFixed(1)} m para poder ubicar su entrada/salida sin cruces`);
     if (dropped > 0) warnings.push(`${dropped} circuito(s)${staged ? ` de la etapa ${stage + 1}` : ''} no pudieron conectarse a la cara sin cruces y se omitieron`);
     for (const m of moved)

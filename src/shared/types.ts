@@ -308,8 +308,14 @@ export interface OptimizerSettings {
   insulationOptions: number[];
   /** Temperaturas de colocación a evaluar (pre-enfriamiento), °C. */
   placementTemperatures: number[];
+  /** Circuitos por capa a evaluar (opcional; por defecto [1]). Con k = 1 no se combina con el sentido alternado. */
+  circuitsPerLayerOptions?: number[];
+  /** Sentido del agua a evaluar (opcional; por defecto ['none']). Solo se combina con k ≥ 2. */
+  alternateFlowOptions?: ('none' | 'circuits')[];
   costs: {
     pipePerM: number; // $/m de tubería instalada
+    /** $/circuito (manifold, válvula, uniones y mano de obra por circuito). Opcional; ausente = 0. */
+    perCircuit?: number;
     insulationPerM2: number; // $/m² por aplicación de aislamiento (si R > 0)
     chillingPerKWh: number; // $/kWh térmico de enfriar agua por debajo de la T ambiente media
     precoolingPerDegM3: number; // $/(°C·m³) de reducir la T de colocación
@@ -328,6 +334,9 @@ export interface CandidateSpec {
   circuitMode: 'perLayer' | 'series';
   insulationR: number;
   placementTemperature: number;
+  /** Circuitos por capa y sentido del agua (ausentes = 1 / 'none'). */
+  circuitsPerLayer?: number;
+  alternateFlow?: 'none' | 'circuits';
 }
 
 export interface OptimizerCandidate extends CandidateSpec {
@@ -343,7 +352,7 @@ export interface OptimizerCandidate extends CandidateSpec {
   /** Violación relativa máxima (≤ 0 si cumple). */
   violation: number;
   cost: number;
-  costBreakdown: { pipe: number; insulation: number; chilling: number; precooling: number };
+  costBreakdown: { pipe: number; insulation: number; chilling: number; precooling: number; /** costo por circuito (manifold/accesorios) */ circuits?: number };
   verified: boolean; // evaluado con la malla fina
 }
 

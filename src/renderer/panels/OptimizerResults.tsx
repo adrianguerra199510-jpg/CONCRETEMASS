@@ -74,7 +74,7 @@ export function OptimizerResults() {
               <small>mínimo {cr.minCrackIndex} · sin enfriamiento {r.baseline.IcrMin.toFixed(2)}</small>
             </div>
             <small className="hint">
-              Costo: tubería {fmt$(chosen.costBreakdown.pipe)} · aislamiento {fmt$(chosen.costBreakdown.insulation)} · enfriar agua {fmt$(chosen.costBreakdown.chilling)} · pre-enfriamiento {fmt$(chosen.costBreakdown.precooling)}
+              Costo: tubería {fmt$(chosen.costBreakdown.pipe)}{chosen.costBreakdown.circuits ? ` · circuitos ${fmt$(chosen.costBreakdown.circuits)}` : ''} · aislamiento {fmt$(chosen.costBreakdown.insulation)} · enfriar agua {fmt$(chosen.costBreakdown.chilling)} · pre-enfriamiento {fmt$(chosen.costBreakdown.precooling)}
               {chosen.verified ? ' · verificado con la malla del análisis' : ' · solo cribado (malla gruesa)'}
             </small>
           </div>

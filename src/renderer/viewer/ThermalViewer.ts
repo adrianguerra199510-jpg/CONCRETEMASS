@@ -29,6 +29,18 @@ import {
 import type { AnimField, CrackVolume } from './animation';
 import { buildShell, newRegionBuf, regionBoundary, shellFaceElements } from './animationGeometry';
 import type { RegionBuf, Shell } from './animationGeometry';
+import {
+  NodalCumulativeMin,
+  buildNodeMap,
+  buildSurfaceSampler,
+  crackingRgbInto,
+  elemToNodes,
+  elemToNodesIcr,
+  icrSmoothRgbInto,
+  sampleNodal,
+  sampleSurface,
+} from './smoothField';
+import type { NodeMap, SurfaceSampler } from './smoothField';
 
 type Axis = 'x' | 'y' | 'z';
 export type FaceContextCb = (face: FaceId, clientX: number, clientY: number) => void;
@@ -244,6 +256,17 @@ export class ThermalViewer {
   private lastInfoMs = 0;
   private lastInfo: AnimFrameInfo | null = null;
   private activeSection: THREE.Plane[] = [];
+  // Campo nodal continuo (σ₁, I_cr, Fisuración): promedio de elementos a nodos + interpolación trilineal (smoothField.ts)
+  private elementMesh = false; // «Ver malla de elementos»: vista por elementos (colores por cara de elemento y cubos de fisuración)
+  private nodeMap: NodeMap | null = null;
+  private nodeMapGrid: object | null = null;
+  private bufNS: Float32Array | null = null; // σ₁ nodal
+  private bufNI: Float32Array | null = null; // I_cr nodal instantáneo
+  private bufNC: Float32Array | null = null; // I_cr nodal acumulado
+  private nodal: Float32Array | null = null; // campo nodal del campo activo
+  private nodalCum: NodalCumulativeMin | null = null;
+  private surfSampler: { s: SurfaceSampler; shell: Shell; eg: object } | null = null;
+  private surfVals: Float32Array | null = null;
 
   // Condiciones de cara, resaltado y termocuplas
   private bodyGeos: { geo: THREE.BufferGeometry; selected: boolean }[] = [];
@@ -804,6 +827,7 @@ export class ThermalViewer {
     this.circuits = circuits;
     this.pipeOuterDiameter = outerDiameter;
     this.rebuildPipes();
+    if (this.inletOutlet) this.rebuildArrows();
     this.markDirty();
   }
   private pipeOuterDiameter = 0.025;
@@ -813,6 +837,27 @@ export class ThermalViewer {
     this.waterRange = range;
     this.recolorPipes();
     this.markDirty();
+  }
+
+  /** Muestra/oculta TODOS los tubos (visibilidad del grupo contenedor; se conserva al reconstruir). */
+  setPipesVisible(visible: boolean): void {
+    this.pipeGroup.visible = visible;
+    this.markDirty();
+  }
+
+  /** Muestra/oculta las flechas y etiquetas ENTRADA/SALIDA (visibilidad del grupo contenedor; se conserva al reconstruir). */
+  setInletOutletVisible(visible: boolean): void {
+    this.arrowGroup.visible = visible;
+    this.markDirty();
+  }
+
+  /** «Ver malla de elementos»: vista por elementos (revisión técnica) en lugar del campo nodal continuo. */
+  setElementMesh(on: boolean): void {
+    if (this.elementMesh === on) return;
+    this.elementMesh = on;
+    this.applyOpacity();
+    this.syncConcreteVisibility();
+    this.setAnimPosition(this.animPos);
   }
 
   setInletOutlet(inlet: FaceId, outlet: FaceId, bbox: BBox): void {
@@ -855,8 +900,9 @@ export class ThermalViewer {
   /** Campo mostrado en las tapas de sección. */
   setCapField(kind: CapField): void {
     this.capField = kind;
+    this.nodal = null; // el campo nodal se recalcula en setAnimPosition
     this.emitProbe(null); // la sonda mostraba el campo anterior
-    this.applyShellStyle();
+    this.applyOpacity();
     this.refreshSurface();
     this.updateCrackMeshes();
     for (const a of AXES) this.capDirty[a] = true;
@@ -1157,8 +1203,16 @@ export class ThermalViewer {
 
   // ───────────────────────────── Concreto ─────────────────────────────
 
+  /** Campos mecánicos (σ₁, I_cr, Fisuración): el concreto se muestra opaco, ignorando el deslizador de transparencia. */
+  private mechField(): boolean {
+    return this.capField === 'sigma1' || this.capField === 'crackIndex' || this.capField === 'cracking';
+  }
+  private effOpacity(): number {
+    return this.mechField() ? 1 : this.opacity;
+  }
+
   private applyOpacity() {
-    const o = this.opacity;
+    const o = this.effOpacity();
     const transparent = o < 1;
     for (const [m, f] of [
       [this.matSel, 1],
@@ -1283,6 +1337,11 @@ export class ThermalViewer {
     const { inlet, outlet, bbox } = this.inletOutlet;
     const size = new THREE.Vector3(...bbox.max).sub(new THREE.Vector3(...bbox.min));
     const L = Math.max(0.8, Math.max(size.x, size.y, size.z) * 0.22);
+    if (this.circuits.some((c) => c.points.length >= 2)) {
+      this.buildCircuitArrows(inlet, outlet, bbox, size, L);
+      this.applyAuxClips();
+      return;
+    }
     const mk = (face: FaceId, isInlet: boolean) => {
       const n = faceNormal(face);
       const center = faceCenter(face, bbox);
@@ -1304,6 +1363,61 @@ export class ThermalViewer {
   }
 
 
+  /**
+   * Flechas de ENTRADA (azul, hacia el concreto) y SALIDA (roja, hacia afuera) en el stub real de cada circuito, con el id corto
+   * del circuito (C1.2), y una etiqueta grande por cara (ENTRADA / SALIDA). Con alternancia, una misma cara puede tener ambas.
+   */
+  private buildCircuitArrows(inlet: FaceId, outlet: FaceId, bbox: BBox, size: THREE.Vector3, L: number): void {
+    const many = this.circuits.length > 6;
+    const La = Math.max(0.3, Math.min(1.0, size.length() * 0.05));
+    const faces = new Map<string, { face: FaceId; isIn: boolean }>();
+    for (const c of this.circuits) {
+      const n = c.points.length;
+      if (n < 2) continue;
+      const mkEnd = (tip: Vec3, inner: Vec3, isIn: boolean) => {
+        const T = new THREE.Vector3(...tip), I = new THREE.Vector3(...inner);
+        const stub = T.distanceTo(I);
+        if (stub < 1e-9) return;
+        const dir = I.clone().sub(T).normalize(); // del extremo exterior hacia el concreto
+        const len = Math.min(La, Math.max(0.15, stub * 0.9));
+        const color = isIn ? 0x1565d8 : 0xd62828;
+        // Entrada: la flecha termina en el extremo del tubo y apunta hacia adentro. Salida: nace en el extremo y apunta hacia afuera.
+        const origin = isIn ? T.clone().addScaledVector(dir, -len) : T.clone();
+        const arrowDir = isIn ? dir : dir.clone().negate();
+        this.arrowGroup.add(buildArrow(origin, arrowDir, len, color));
+        const label = makeLabel(c.id.replace(/^E\d+-/, ''), '#ffffff', isIn ? '#1565d8' : '#d62828', 40, false);
+        const aspect = (label.userData as { aspect: number }).aspect;
+        const h = many ? len * 0.45 : len * 0.6;
+        label.scale.set(h * aspect, h, 1);
+        const away = isIn ? dir.clone().negate() : arrowDir; // hacia afuera del concreto
+        label.position.copy(isIn ? origin : T.clone().addScaledVector(away, len)).addScaledVector(away, h * 0.6);
+        label.position.z += h * 0.9;
+        this.arrowGroup.add(label);
+      };
+      const fi = c.inletFace ?? inlet, fo = c.outletFace ?? outlet;
+      faces.set(`${fi}:i`, { face: fi, isIn: true });
+      faces.set(`${fo}:o`, { face: fo, isIn: false });
+      mkEnd(c.points[0], c.points[1], true);
+      mkEnd(c.points[n - 1], c.points[n - 2], false);
+    }
+    // Una sola etiqueta grande por cara y tipo.
+    for (const { face, isIn } of faces.values()) {
+      const both = faces.has(`${face}:i`) && faces.has(`${face}:o`);
+      const nrm = faceNormal(face);
+      const label = makeLabel(isIn ? 'ENTRADA' : 'SALIDA', '#ffffff', isIn ? '#1565d8' : '#d62828', 48);
+      const aspect = (label.userData as { aspect: number }).aspect;
+      const h = L * 0.38;
+      label.scale.set(h * aspect, h, 1);
+      label.position.copy(faceCenter(face, bbox)).addScaledVector(nrm, L * 1.25);
+      if (both) {
+        // Entrada y salida en la misma cara: se separan en el plano de la cara (visible también en planta).
+        const t = Math.abs(nrm.x) > 0.5 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+        label.position.addScaledVector(t, (isIn ? 1 : -1) * h * 0.65);
+      } else label.position.z += h * 0.9;
+      this.arrowGroup.add(label);
+    }
+  }
+
   // ───────────────────────────── Animación de campos (§4.4) ─────────────────────────────
 
   /** Resultado a animar (null = sin animación). Prepara buffers reutilizables, la corteza exterior y la escala fija. */
@@ -1311,6 +1425,7 @@ export class ThermalViewer {
     this.animData = data;
     this.cumMin = null;
     this.bufT = this.bufS = this.bufI = this.bufC = this.crackArr = null;
+    this.nodal = this.nodalCum = null;
     this.faceElem = null;
     this.lastInfo = null;
     if (!data || !data.result.snapshots.length) {
@@ -1428,6 +1543,8 @@ export class ThermalViewer {
       this.crackArr = null;
     }
 
+    this.updateNodal(p);
+
     // Temperatura: rango fijo o del instante (solo concreto colocado)
     let tr = d.tRange;
     let tLo = NaN;
@@ -1464,6 +1581,68 @@ export class ThermalViewer {
       this.lastInfoMs = now;
       this.frameCb(info);
     }
+  }
+
+  /** ¿Se pinta el campo mecánico con el campo nodal continuo (no con la malla de elementos)? */
+  private smoothMech(): boolean {
+    return this.mechField() && !this.elementMesh;
+  }
+
+  /**
+   * Campo nodal del campo activo (σ₁, I_cr o I_cr instantáneo/acumulado de Fisuración) a partir de los buffers de elemento ya
+   * interpolados en el tiempo: nodal = M·elem con M (CSR elemento→nodo) calculado una sola vez por malla. Sin asignaciones por cuadro.
+   */
+  private updateNodal(p: number) {
+    const st = this.animData?.result.stress;
+    const f = this.capField;
+    if (!this.smoothMech() || !st || !st.snapshots.length || !this.bufS || !this.bufI) {
+      this.nodal = null;
+      return;
+    }
+    const eg = st.elementGrid;
+    if (!this.nodeMap || this.nodeMapGrid !== eg) {
+      this.nodeMap = buildNodeMap(eg);
+      this.nodeMapGrid = eg;
+      this.bufNS = this.bufNI = this.bufNC = null;
+      this.nodalCum = null;
+    }
+    const map = this.nodeMap;
+    const N = map.nNodes;
+    if (f === 'sigma1') {
+      if (!this.bufNS) this.bufNS = new Float32Array(N);
+      this.nodal = elemToNodes(map, this.bufS, this.bufNS);
+      return;
+    }
+    if (!this.bufNI) this.bufNI = new Float32Array(N);
+    elemToNodesIcr(map, this.bufI, this.bufNI);
+    if (f === 'cracking' && this.animOpts.accumulate) {
+      if (!this.nodalCum) this.nodalCum = new NodalCumulativeMin(st.snapshots.length, N, (k, out) => elemToNodesIcr(map, st.snapshots[k].crackIndex, out));
+      if (!this.bufNC) this.bufNC = new Float32Array(N);
+      this.nodal = this.nodalCum.atPos(framePos(p, st.snapshots.length).i, this.bufNI, this.bufNC);
+    } else this.nodal = this.bufNI;
+  }
+
+  /** Color continuo del campo mecánico activo para un valor nodal (σ₁ en MPa o I_cr). Escribe en `out[o..o+2]`; NaN → gris. */
+  private smoothRgbInto(v: number, out: Float32Array, o: number) {
+    if (v !== v) {
+      out[o] = GRAY_RGB[0];
+      out[o + 1] = GRAY_RGB[1];
+      out[o + 2] = GRAY_RGB[2];
+    } else if (this.capField === 'sigma1') sigmaRgbInto(v, this.stressData?.sigmaMax ?? 1, out, o);
+    else if (this.capField === 'cracking') crackingRgbInto(v, this.crackCrit, out, o);
+    else icrSmoothRgbInto(v, out, o);
+  }
+
+  /** Pinta la corteza con el campo nodal: color por vértice (Gouraud) muestreando trilinealmente los nodos en cada vértice. */
+  private paintSmooth(sh: NonNullable<ThermalViewer['shell']>, out: Float32Array) {
+    const eg = this.animData?.result.stress?.elementGrid;
+    if (!eg || !this.nodal) return;
+    if (!this.surfSampler || this.surfSampler.shell !== sh.data || this.surfSampler.eg !== eg) {
+      this.surfSampler = { s: buildSurfaceSampler(sh.data.positions, eg), shell: sh.data, eg };
+      this.surfVals = new Float32Array(sh.data.nVerts);
+    }
+    const vals = sampleSurface(this.nodal, this.surfSampler.s, this.surfVals!);
+    for (let v = 0; v < vals.length; v++) this.smoothRgbInto(vals[v], out, 3 * v);
   }
 
   /** Mín/máx de la temperatura en celdas de concreto colocado (°C). */
@@ -1554,7 +1733,7 @@ export class ThermalViewer {
   private applyShellStyle() {
     const m = this.shellMat;
     if (!m) return;
-    const o = this.capField === 'cracking' ? Math.min(this.opacity, 0.18) : this.opacity;
+    const o = this.capField === 'cracking' && this.elementMesh ? Math.min(this.opacity, 0.18) : this.effOpacity();
     const transparent = o < 1;
     if (m.transparent !== transparent) m.needsUpdate = true;
     m.opacity = o;
@@ -1571,6 +1750,13 @@ export class ThermalViewer {
     const out = col.array as Float32Array;
     const D = sh.data;
     const field = this.capField;
+    if (this.smoothMech()) {
+      if (!this.nodal) return; // el campo nodal se calcula en setAnimPosition
+      sh.grayed = false;
+      this.paintSmooth(sh, out);
+      col.needsUpdate = true;
+      return;
+    }
     if (field === 'cracking') {
       if (!sh.grayed) {
         out.fill(CRACK_GRAY);
@@ -1654,7 +1840,7 @@ export class ThermalViewer {
 
   /** Volúmenes fisurados (modo Fisuración): caras exteriores de los elementos con I_cr < 1.0 (rojo) y 1.0 ≤ I_cr < criterio (naranja). */
   private updateCrackMeshes() {
-    const on = this.capField === 'cracking' && !!this.stressData && !!this.crackArr;
+    const on = this.capField === 'cracking' && this.elementMesh && !!this.stressData && !!this.crackArr;
     const mk = (mat: THREE.Material, order: number) => {
       const geo = new THREE.BufferGeometry();
       const mesh = new THREE.Mesh(geo, mat);
@@ -1782,7 +1968,11 @@ export class ThermalViewer {
     const r = this.capRect(a);
     const du = r.umax - r.umin;
     const dv = r.vmax - r.vmin;
-    const k = (this.animPlaying ? CAP_RES_PLAY : CAP_RES) / Math.max(du, dv, 1e-9);
+    // Campo nodal: ≈ 4 px por elemento (mín. la resolución base), filtro lineal → sin pixelado por elemento
+    const smoothCap = this.smoothMech() && !!this.nodal && !!this.stressData;
+    let res = this.animPlaying ? CAP_RES_PLAY : CAP_RES;
+    if (smoothCap) res = Math.min(Math.max(res, (4 * Math.max(du, dv)) / this.stressData!.elementGrid.size), this.animPlaying ? 256 : 640);
+    const k = res / Math.max(du, dv, 1e-9);
     const W = Math.max(2, Math.round(du * k));
     const H = Math.max(2, Math.round(dv * k));
 
@@ -1843,7 +2033,11 @@ export class ThermalViewer {
             // Campo mecánico: vecino más cercano de la malla de elementos; NaN (elemento inactivo / sin dato) → transparente
             const v = this.elementValue(pt[0], pt[1], pt[2]);
             if (Number.isFinite(v)) {
-              const c = this.mechColor(v);
+              let c: [number, number, number];
+              if (smoothCap) {
+                this.smoothRgbInto(v, this.rgbTmp, 0);
+                c = [this.rgbTmp[0], this.rgbTmp[1], this.rgbTmp[2]];
+              } else c = this.mechColor(v);
               if (sm.kind === 2) {
                 [R, G, B] = [c[0] * 255 * 0.65 + 120 * 0.35, c[1] * 255 * 0.65 + 85 * 0.35, c[2] * 255 * 0.65 + 55 * 0.35];
                 A = 190;
@@ -1974,6 +2168,7 @@ export class ThermalViewer {
   /** Valor del campo mecánico activo en el elemento que contiene el punto (vecino más cercano; NaN fuera de la malla). */
   private elementValue(x: number, y: number, z: number): number {
     const d = this.stressData;
+    if (d && this.nodal && this.smoothMech()) return sampleNodal(this.nodal, d.elementGrid, x, y, z); // trilineal sobre el campo nodal
     const arr = this.mechArray();
     if (!d || !arr) return NaN;
     const { origin, size, nx, ny, nz } = d.elementGrid;
@@ -1984,6 +2179,8 @@ export class ThermalViewer {
     const v = arr[i + nx * (j + ny * k)];
     return v === undefined ? NaN : v;
   }
+
+  private rgbTmp = new Float32Array(3);
 
   private mechColor(v: number): [number, number, number] {
     if (this.capField === 'cracking') return v < ICR_CRACKED ? [0.84, 0.16, 0.16] : v < this.crackCrit ? [0.94, 0.54, 0.11] : [0.86, 0.87, 0.9];

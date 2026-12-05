@@ -7,7 +7,7 @@ import { FORMWORK_PRESETS } from '../shared/types';
 import { DEFAULT_SENSOR_SETTINGS, defaultFieldValidation, defaultOptimizerSettings, defaultStageSettings, defaultStressSettings, makeFaceBC } from './defaults';
 
 const FORMAT = 'concretemass';
-const VERSION = 5;
+const VERSION = 6;
 
 export function serializeProject(project: ProjectInput): string {
   return JSON.stringify({ format: FORMAT, version: VERSION, project }, (_k, v: unknown) => {
@@ -74,7 +74,7 @@ export function migrateFace(raw: Record<string, unknown>, deepTemperature: numbe
   return makeFaceBC(face, { kind: 'expuesta', formworkR: 0, contactTemperature: deepTemperature });
 }
 
-/** Migra proyectos antiguos: caras con `type`, proyectos sin `sensors` / `sensorSettings` (v3) sin `stages` / `optimizer` y (v4) sin `stress` y (v5) sin `fieldValidation`. */
+/** Migra proyectos antiguos: caras con `type`, proyectos sin `sensors` / `sensorSettings` (v3) sin `stages` / `optimizer` y (v4) sin `stress` y (v5) sin `fieldValidation` y (v6) sin circuitos por capa / sentido del agua (1 / 'none'). */
 export function migrateProject(p: ProjectInput): ProjectInput {
   const deep = typeof p.soil?.deepTemperature === 'number' ? p.soil.deepTemperature : 22;
   const faces = (p.faces as unknown as Record<string, unknown>[]).map((f) => migrateFace(f, deep));
@@ -97,5 +97,15 @@ export function migrateProject(p: ProjectInput): ProjectInput {
     sensorIds: Array.isArray(rawF?.sensorIds) ? rawF.sensorIds : defF.sensorIds,
     readings: Array.isArray(rawF?.readings) ? rawF.readings : defF.readings,
   };
-  return { ...p, faces, sensors, sensorSettings, stages, optimizer, stress, fieldValidation };
+  // v6: circuitos por capa y sentido alternado del agua; los proyectos anteriores conservan 1 circuito por capa, mismo sentido.
+  const cooling = p.cooling
+    ? { ...p.cooling, layout: { ...p.cooling.layout, circuitsPerLayer: p.cooling.layout?.circuitsPerLayer ?? 1, alternateFlow: p.cooling.layout?.alternateFlow ?? ('none' as const) } }
+    : p.cooling;
+  // v6: ids de circuito 'C{capa}' → 'C{capa}.1' (perLayer) o 'S1' (series); conserva el prefijo de etapa 'E{n}-'.
+  const series = p.cooling?.layout?.circuitMode === 'series';
+  const sensorsV6 = sensors.map((s) => {
+    const m = typeof s.circuitId === 'string' ? /^(E\d+-)?C(\d+)$/.exec(s.circuitId) : null;
+    return m ? { ...s, circuitId: series ? `${m[1] ?? ''}S1` : `${m[1] ?? ''}C${m[2]}.1` } : s;
+  });
+  return { ...p, faces, cooling, sensors: sensorsV6, sensorSettings, stages, optimizer, stress, fieldValidation };
 }

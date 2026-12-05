@@ -68,6 +68,20 @@ Algoritmo (válido para cualquier forma; unidades SI; recubrimiento según ACI 2
    salida libre. Si el tramo termina en el lado opuesto a la cara de salida y no hubo planificación posible (formas irregulares), se conecta por dentro con BFS
    de despeje duro hasta la celda libre más cercana a la cara. Nunca se rodea por fuera del concreto.
    **Convención**: el primer y el último segmento de cada circuito son stubs; el validador solo omite esos dos.
+8. **Circuitos por capa y sentido del agua** (`circuitsPerLayer = k`, `alternateFlow`; por defecto 1 / `'none'`, sin cambios de resultado):
+   - **Franjas.** En cada capa las líneas (perpendiculares a `runAxis`) se reparten en k franjas contiguas con nº de líneas lo más parejo posible
+     (formas irregulares: se reparten las líneas *factibles*). Cada franja es un serpentín independiente con sus propios stubs. Una franja necesita ≥ 2 líneas:
+     si no, k se reduce para esa capa (en serie, al mínimo de todas las capas) y `warnings` lo informa. En `'series'` hay k circuitos y cada uno recorre su franja
+     en todas las capas (subidas verticales dentro de la franja). Los tramos de las franjas vecinas son obstáculos de despeje (dmin) en los retornos y subidas.
+   - **Sentido.** `alternateFlow`: `'circuits'` intercambia entrada↔salida en las franjas impares, `'layers'` en las capas impares, `'both'` en damero
+     (capa+franja impar); en serie solo las franjas (las capas no aplican, con aviso). Cada circuito usa SUS caras (`inletFace`/`outletFace`) para el barrido,
+     la paridad del nº de líneas y los stubs, de modo que empieza en su entrada y termina en su salida sin cruces. Si entrada = salida, el alternado usa la cara
+     opuesta para ambas (aviso). `PipeCircuit.inletFace/outletFace` guardan la cara REAL (incluye el desvío de stub a otra cara).
+   - **Paridad con k > 1** (perLayer, todas las líneas factibles): se planifica el nº total N ∈ {n, n±1, n±2} (espaciamiento R/(N−1) ≥ dmin y ≤ 1.1·s) y un reparto
+     en franjas con la paridad que exige el sentido de cada circuito (±1 línea respecto del reparto parejo); p. ej. 12 líneas, k = 2, caras opuestas: 7 + 5.
+   - **Ids** estables: `C{capa+1}.{franja+1}` (perLayer), `S{franja+1}` (series), prefijo `E{etapa+1}-` con varias etapas; si una franja se parte en varios
+     circuitos por obstáculos, los adicionales llevan sufijo `b`, `c`… (antes: `C{n}`; los proyectos antiguos con termocuplas de agua `circuitId: 'C1'` no la reencuentran).
+   - Longitud total ≈ la de k = 1 (los k serpentines cubren las mismas líneas; la diferencia viene de la paridad y los retornos).
 6. `validatePipeLayout(grid, circuits, params)` muestrea los segmentos internos cada dx/4 y verifica concreto con d ≥ cover (distancia a la
    superficie ≥ cover − dx/2) (`kind: 'cover'`) y el despeje ≥ dmin entre ejes de segmentos no adyacentes de cualquier circuito, incluidos los stubs
    (`kind: 'clearance'`; se admiten consecutivos y los separados por un codo más corto que dmin); devuelve `{ ok, violations[{circuitId, point, distance, kind}] }`. CoolingPanel muestra un aviso si hay violaciones o 0 circuitos.
@@ -121,6 +135,8 @@ Agua: ρ_w = 998 kg/m³, c_w = 4186 J/(kg·K), μ = 1.0e-3 Pa·s, k_w = 0.60 W/(
 - Tras resolver, se marcha el agua a lo largo del circuito: T_w,out = T_c + (T_w,in − T_c)·e^(−NTU). El primer tramo recibe inletTemperature.
 - Inversión: si reverseEveryH > 0 y floor((t − startH)/reverseEveryH) es impar, el circuito se recorre al revés.
 - Calor removido total = Σ ṁ·c_w·(T_w,out,circuito − T_in) (W).
+- Con k circuitos por capa el caudal sigue siendo POR circuito: caudal total = n_circuitos × q. El primer punto de cada circuito es SU entrada (agua a T_in), también cuando
+  el sentido está alternado (contraflujo: el agua fría entra por lados opuestos en circuitos vecinos y reparte la extracción de calor; ACI 207.4R).
 
 ### 3.5 Esfuerzo y fisuración (simplificado ACI 207.2R / JCI; en el reporte se declara como simplificación)
 - Edad: t_e en días, de la celda de superficie más fría.
@@ -177,13 +193,16 @@ Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT).
 - La duración del análisis se cuenta desde t = 0. La UI avisa si durationH < última colocación + 120 h.
 
 ### 3.10 Optimizador del sistema de enfriamiento (`src/core/optimizer.ts` + pool de workers)
-- **Candidatos.** Producto cartesiano de spacings × flows × inletTemperatures × circuitModes × insulationOptions × placementTemperatures. Se usa layerSpacing = spacing, y el resto del trazado (recubrimiento, eje, caras de entrada y salida, stub) se toma del proyecto. Si hay más de 400 candidatos, la UI avisa.
+- **Candidatos.** Producto cartesiano de spacings × flows × inletTemperatures × circuitModes × variantes de circuito × insulationOptions × placementTemperatures.
+  Variantes (`circuitVariants`, `OptimizerSettings.circuitsPerLayerOptions` ∈ {1,2,…} y `alternateFlowOptions` ∈ {'none','circuits'}; ambos opcionales, por defecto [1] y ['none']):
+  k × sentido, pero con k = 1 solo 'none' (sin efecto); p. ej. {1,2}×{none,circuits} = 3 variantes. Se usa layerSpacing = spacing, y el resto del trazado (recubrimiento, eje, caras de entrada y salida, stub) se toma del proyecto. Si hay más de 400 candidatos, la UI avisa.
 - **Aplicar un candidato.** Se copia el input con los campos del candidato y cooling.enabled = true.
   - insulationR se suma al de las caras `encofrado`/`expuesta` y deja insulationRemovalH = Infinity si R > 0.
   - placementTemperature se aplica al input, y a las etapas con el mismo desplazamiento respecto a la T base.
 - **Cribado.** Malla gruesa: dx = min(screeningDx, spacing/2), dtH = screeningDtH, un solo snapshot. Corre solo el escenario `conEnfriamiento`. Los sensores no se recalculan (sensors = [], porque no afectan el resultado).
 - **Costo.**
   - Tubería: pipePerM·L.
+  - Circuitos: perCircuit·n_circuitos (manifold, válvula, uniones y mano de obra; `costs.perCircuit`, por defecto 50 $/circuito ≈ 12 m de tubería; opcional, ausente = 0).
   - Aislamiento: insulationPerM2·A_aisl si R > 0, con A_aisl = área de las caras de concreto con kind encofrado o expuesta, calculada desde las celdas de superficie de la malla.
   - Enfriamiento del agua: chillingPerKWh·Σ_circuitos ṁ·c_w·max(0, ambientMean − T_in)·(endH − startH)·3600/3.6e6.
   - Pre-enfriamiento: precoolingPerDegM3·max(0, T_base − T_colocación)·Volumen.
@@ -335,6 +354,8 @@ class ThermalViewer {
   setCircuits(circuits: PipeCircuit[], outerDiameter: number): void // TubeGeometry, mínimo 3 cm de grosor visual
   setWaterTemperatures(temps: Float32Array[] | null, range: [number, number]): void // color por vértice
   setInletOutlet(inlet: FaceId, outlet: FaceId, bbox: BBox): void // flechas: entrada azul, salida roja, con etiqueta
+  // Con circuitos: flecha de ENTRADA (azul, hacia el concreto) y SALIDA (roja, hacia afuera) en el stub real de cada circuito, con su id corto (C1.2);
+  // una etiqueta grande ENTRADA/SALIDA por cara (separadas si una cara tiene ambas). Reporte: tabla de circuitos y planos de tuberías con flechas (`plans.ts: buildPipePlanSvg`).
   setTemperatureField(grid: VoxelGrid | null, temperature: Float32Array | null, range: [number, number]): void
   setSection(axis: 'x'|'y'|'z', enabled: boolean, position01: number, flip: boolean): void
   // Animación (§4.4)
@@ -381,7 +402,8 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 - **Barra de animación** dentro del visor (inferior): ⏮ ◂ ▶/⏸ ▸ ⏭, velocidad, bucle, etiqueta `t = 36.0 h (1 d 12 h)`, deslizador continuo con marcas (T pico, máx σ₁, mín I_cr, nacimiento de etapas; clic = saltar), selector de escenario (si hay ambos), selector de campo, «Acumulado» (modo Fisuración), «Escala por instante», «Suavizar», «Superficie» y «Grabar video». Teclado con el foco en el visor: espacio = play/pausa, ←/→ = paso.
 - **Campos animados:** Temperatura (°C), Esfuerzo σ₁ (MPa), Índice de fisuración I_cr y Fisuración, **en la superficie exterior y en los cortes** en cada instante. Los campos por snapshot se interpolan linealmente en el tiempo celda a celda (T) o elemento a elemento (σ₁, I_cr; I_cr saturado a 6 antes de interpolar). Sin dato (NaN: etapa no colocada o elemento inactivo) la superficie se ve gris y la tapa transparente.
 - **Superficie exterior:** corteza de **caras expuestas** de la malla de vóxeles (`buildShell`: caras de celdas de concreto colocado cuyo vecino no es concreto; sin caras internas). Geometría construida una vez (y al cambiar el conjunto de etapas colocadas); por cuadro solo se reescribe el atributo de color. T: color por vértice = media de las ≤ 8 celdas que comparten la esquina (suave); σ₁/I_cr: color por cara = elemento mecánico que la contiene (se distingue cada elemento). Con > 60 000 caras la T también va por cara. Con la corteza activa se ocultan las mallas de los cuerpos (quedan aristas y contornos de etapas); el clic derecho de condición de cara sigue funcionando sobre la corteza.
-- **Modo Fisuración:** dentro del concreto translúcido (corteza al 18 %) se dibujan los volúmenes de elementos con **I_cr < 1.0** en rojo sólido («fisuración probable», P ≥ 50 %, JCI 2016) y **1.0 ≤ I_cr < minCrackIndex** en naranja semitransparente («riesgo»). Malla de **caras exteriores de la región** (`regionBoundary`, culling de caras internas, buffers reutilizados con `drawRange`; sin un cubo por elemento). «Acumulado» usa el mínimo I_cr hasta t (`CumulativeMin`: la fisura no se cierra). La barra muestra el volumen fisurado: V = Σ elementos·h³ [m³] y % del volumen total (elementos activos en algún instante; los elementos de borde cuentan como h³ completos).
+- **Campo nodal continuo (σ₁, I_cr, Fisuración; `viewer/smoothField.ts`).** El concreto se muestra **opaco** en estos campos (el deslizador de transparencia se deshabilita con «En esfuerzos el concreto se muestra opaco» y su valor se restaura al volver a Temperatura). Los valores de elemento se promedian a **nodos** (esquinas de elemento): promedio ponderado por volumen de los ≤ 8 elementos activos (finitos) que comparten el nodo, con un mapa CSR elemento→nodo calculado una vez por malla (por cuadro: nodal = M·elem tras la interpolación temporal; ≈ 1–3 ms). **I_cr nodal** = 1/⟨1/I_cr⟩ (media armónica ponderada, 1/I_cr = σ₁/f_t con tope I_cr ≤ 6): evita que el 99 de «sin tracción» contamine a los vecinos. **Corteza:** color por vértice (Gouraud) muestreando trilinealmente el campo nodal en cada vértice de las caras expuestas (resolución ≈ dx; sin escalones). **Tapas de corte:** misma interpolación trilineal, textura de ≈ 4 px por elemento (máx. 640 px; 256 al reproducir) con filtro lineal. **Fisuración:** mapa de 3 colores con borde suave (rojo I_cr < 1.0, naranja I_cr < criterio, gris claro neutro; transición ±0.08) sobre caras y cortes, sin cubos; «Acumulado» = mínimo en el tiempo del I_cr **por nodo**; el volumen fisurado de la barra sigue calculándose por elementos. Al elegir por primera vez uno de estos campos se activa el Corte Y al centro si no hay cortes (una vez por sesión). **«Ver malla de elementos»** (desactivada por defecto) restaura la vista por elementos (color por cara de elemento y cubos/volúmenes de fisuración, corteza al 18 % en Fisuración) para revisión técnica. Casillas del visor **«Tuberías»** y **«Entrada/Salida»** (estado del visor, no del proyecto): `setPipesVisible` / `setInletOutletVisible` actúan sobre los grupos contenedores y se conservan al reconstruir.
+- **Modo Fisuración (vista por elementos):** dentro del concreto translúcido (corteza al 18 %) se dibujan los volúmenes de elementos con **I_cr < 1.0** en rojo sólido («fisuración probable», P ≥ 50 %, JCI 2016) y **1.0 ≤ I_cr < minCrackIndex** en naranja semitransparente («riesgo»). Malla de **caras exteriores de la región** (`regionBoundary`, culling de caras internas, buffers reutilizados con `drawRange`; sin un cubo por elemento). «Acumulado» usa el mínimo I_cr hasta t (`CumulativeMin`: la fisura no se cierra). La barra muestra el volumen fisurado: V = Σ elementos·h³ [m³] y % del volumen total (elementos activos en algún instante; los elementos de borde cuentan como h³ completos).
 - **Escala fija:** T = mín/máx de **todos** los snapshots del escenario (enteros); σ₁ = ±máx|σ₁| global (redondeado a 0.1 MPa, centrada en 0); I_cr = niveles JCI fijos 1.85/1.45/1.0 (`stressUi.JCI_LEVELS`). La leyenda muestra la escala y el **máx/mín del instante**. «Escala por instante» usa el rango del cuadro actual.
 - **Interpolación:** lineal en el tiempo entre snapshots (opción «Suavizar»); se desactiva a 4× al reproducir (< 2 cuadros por snapshot). Durante la reproducción las tapas se muestrean a 160 px (256 px en reposo). Los buffers de interpolación se reutilizan (sin asignaciones por cuadro).
 - **Grabar video:** `canvas.captureStream(30)` + `MediaRecorder` (webm VP9 → VP8) sobre un canvas compuesto (fondo + 3D + tiempo + leyenda con valores del instante). Recorre todo el rango una vez a la velocidad elegida (mín. 3 s); la posición sale del reloj de pared (si el render es lento el video conserva la duración con menos cuadros). Descarga `concretemass-<campo>-<escenario>.webm`.

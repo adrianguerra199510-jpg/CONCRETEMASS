@@ -15,6 +15,7 @@ import {
   type ProjectInput,
   type VoxelGrid,
 } from '../shared/types';
+import { circuitVariants } from './circuitVariants';
 import { defaultStressSettings } from './mechanical';
 import { runScenario } from './analysis';
 import { generatePipeLayoutDetailed } from './pipeLayout';
@@ -43,21 +44,23 @@ export type OptimizerResponse =
 
 // ───────────────────────────── Enumeración ─────────────────────────────
 
-/** Producto cartesiano spacings × flows × inletTemperatures × circuitModes × insulationOptions × placementTemperatures. */
+/** Producto cartesiano spacings × flows × inletTemperatures × circuitModes × variantes (k, sentido) × insulationOptions × placementTemperatures. */
 export function enumerateCandidates(s: ProjectInput['optimizer']): CandidateSpec[] {
   const out: CandidateSpec[] = [];
   for (const spacing of s.spacings)
     for (const flowLpm of s.flows)
       for (const inletTemperature of s.inletTemperatures)
         for (const circuitMode of s.circuitModes)
-          for (const insulationR of s.insulationOptions)
-            for (const placementTemperature of s.placementTemperatures)
-              out.push({ spacing, flowLpm, inletTemperature, circuitMode, insulationR, placementTemperature });
+          for (const v of circuitVariants(s))
+            for (const insulationR of s.insulationOptions)
+              for (const placementTemperature of s.placementTemperatures)
+                out.push({ spacing, flowLpm, inletTemperature, circuitMode, insulationR, placementTemperature, ...(v.circuitsPerLayer > 1 ? { circuitsPerLayer: v.circuitsPerLayer, alternateFlow: v.alternateFlow } : {}) });
   return out;
 }
 
 export function candidateId(s: CandidateSpec): string {
-  return `S${s.spacing}_Q${s.flowLpm}_Tw${s.inletTemperature}_${s.circuitMode}_R${s.insulationR}_T0${s.placementTemperature}`;
+  const k = s.circuitsPerLayer && s.circuitsPerLayer > 1 ? `_k${s.circuitsPerLayer}${s.alternateFlow && s.alternateFlow !== 'none' ? 'A' : ''}` : '';
+  return `S${s.spacing}_Q${s.flowLpm}_Tw${s.inletTemperature}_${s.circuitMode}${k}_R${s.insulationR}_T0${s.placementTemperature}`;
 }
 
 // ───────────────────────────── Aplicar candidato ─────────────────────────────
@@ -86,7 +89,7 @@ export function applyCandidate(input: ProjectInput, spec: CandidateSpec): Projec
       flowLpm: spec.flowLpm,
       inletTemperature: spec.inletTemperature,
       pipe: { ...input.cooling.pipe },
-      layout: { ...input.cooling.layout, spacing: spec.spacing, layerSpacing: spec.spacing, circuitMode: spec.circuitMode },
+      layout: { ...input.cooling.layout, spacing: spec.spacing, layerSpacing: spec.spacing, circuitMode: spec.circuitMode, circuitsPerLayer: spec.circuitsPerLayer ?? 1, alternateFlow: spec.alternateFlow ?? 'none' },
     },
     settings: { ...input.settings },
     criteria: { ...input.criteria },
@@ -106,6 +109,8 @@ export function applyCandidate(input: ProjectInput, spec: CandidateSpec): Projec
       flows: [...input.optimizer.flows],
       inletTemperatures: [...input.optimizer.inletTemperatures],
       circuitModes: [...input.optimizer.circuitModes],
+      circuitsPerLayerOptions: input.optimizer.circuitsPerLayerOptions ? [...input.optimizer.circuitsPerLayerOptions] : undefined,
+      alternateFlowOptions: input.optimizer.alternateFlowOptions ? [...input.optimizer.alternateFlowOptions] : undefined,
       insulationOptions: [...input.optimizer.insulationOptions],
       placementTemperatures: [...input.optimizer.placementTemperatures],
       costs: { ...input.optimizer.costs },
@@ -170,6 +175,7 @@ export function surfaceAndVolume(grid: VoxelGrid, faces: ProjectInput['faces']):
  *      con ṁ = ρ_w·Q (kg/s), Q = flowLpm/60000 m³/s; ṁ·c_w·ΔT en W; W·h/1000 = kWh térmicos.
  *      Δt_h = max(0, min(endH, durationH) − startH) (se acota a la duración analizada).
  *  - Pre-enfriamiento: precoolingPerDegM3·max(0, T_base − T_colocación)·Volumen
+ *  - Circuitos: perCircuit·n_circuitos (manifold, válvula, uniones y mano de obra por circuito; 0 si no se define).
  */
 export function candidateCost(input: ProjectInput, spec: CandidateSpec, geo: CandidateGeometry): { cost: number; breakdown: OptimizerCandidate['costBreakdown'] } {
   const c = input.optimizer.costs;
@@ -181,7 +187,8 @@ export function candidateCost(input: ProjectInput, spec: CandidateSpec, geo: Can
   const kWh = (geo.nCircuits * mdot * WATER_CP * dTw * hours * 3600) / 3.6e6;
   const chilling = c.chillingPerKWh * kWh;
   const precooling = c.precoolingPerDegM3 * Math.max(0, input.placementTemperature - spec.placementTemperature) * geo.volume;
-  return { cost: pipe + insulation + chilling + precooling, breakdown: { pipe, insulation, chilling, precooling } };
+  const circuits = (c.perCircuit ?? 0) * geo.nCircuits;
+  return { cost: pipe + insulation + chilling + precooling + circuits, breakdown: { pipe, insulation, chilling, precooling, ...(circuits > 0 ? { circuits } : {}) } };
 }
 
 /**
@@ -301,6 +308,7 @@ export function specOf(c: CandidateSpec): CandidateSpec {
   return {
     spacing: c.spacing, flowLpm: c.flowLpm, inletTemperature: c.inletTemperature,
     circuitMode: c.circuitMode, insulationR: c.insulationR, placementTemperature: c.placementTemperature,
+    ...(c.circuitsPerLayer && c.circuitsPerLayer > 1 ? { circuitsPerLayer: c.circuitsPerLayer, alternateFlow: c.alternateFlow ?? 'none' } : {}),
   };
 }
 

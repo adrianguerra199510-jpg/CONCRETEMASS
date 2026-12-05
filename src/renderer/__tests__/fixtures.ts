@@ -23,7 +23,7 @@ export function syntheticProject(): ProjectInput {
       enabled: true,
       pipe: { innerDiameter: 0.0266, outerDiameter: 0.0334, pipeConductivity: 0.4 },
       flowLpm: 20, inletTemperature: 18, startH: 0, endH: 120, reverseEveryH: 0,
-      layout: { spacing: 1, layerSpacing: 1, cover: 0.5, runAxis: 'x', inletFace: '-x', outletFace: '+x', circuitMode: 'perLayer', stubLength: 0.5 },
+      layout: { spacing: 1, layerSpacing: 1, cover: 0.5, runAxis: 'x', inletFace: '-x', outletFace: '+x', circuitMode: 'perLayer', stubLength: 0.5, circuitsPerLayer: 1, alternateFlow: 'none' },
     },
     settings: { durationH: 168, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },

@@ -91,7 +91,7 @@ describe('generatePipeLayout sobre la máscara', () => {
     const ms = performance.now() - t0;
     expect(ms).toBeLessThan(300);
     expectValid(g, cs);
-    expect(cs.map((c) => c.id)).toEqual(['C1', 'C2']);
+    expect(cs.map((c) => c.id)).toEqual(['C1.1', 'C2.1']);
     for (const c of cs) {
       const pts = c.points;
       expect(pts[0][0]).toBeCloseTo(-0.5, 9); // 0.5 m fuera de la cara real −x
@@ -122,7 +122,7 @@ describe('generatePipeLayout sobre la máscara', () => {
     assignStages(g, [], makeInput({ stages: makeStageSettings({ mode: 'capas', stages: makeLiftStages(0, 2.5, 1.25, 72, 25) }) }));
     const cs = generatePipeLayout(g, { ...params, cover: 0.3, layerSpacing: 0.5 });
     expectValid(g, cs, { ...params, cover: 0.3 });
-    expect(cs.every((c) => /^E[12]-C\d+$/.test(c.id))).toBe(true);
+    expect(cs.every((c) => /^E[12]-C\d+\.\d+$/.test(c.id))).toBe(true);
     for (const c of cs) for (const p of c.points.slice(1, -1)) {
       const z0 = c.stage === 0 ? 0 : 1.25;
       expect(p[2]).toBeGreaterThanOrEqual(z0 + 0.3 - 1e-9);

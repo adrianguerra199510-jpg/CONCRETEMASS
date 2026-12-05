@@ -144,7 +144,7 @@ describe('regresión: modo único idéntico al comportamiento anterior', () => {
     expect(Math.abs(sum(con.sensorSeries[0].temperature) - 15652.574909701108)).toBeLessThan(1e-7);
     expect(con.stagePeaks.length).toBe(1);
     expect(con.stagePeaks[0].temperature).toBe(con.peak.temperature);
-    expect(circ.every((c) => c.stage === 0 && /^C\d+$/.test(c.id))).toBe(true);
+    expect(circ.every((c) => c.stage === 0 && /^C\d+\.\d+$/.test(c.id))).toBe(true);
   });
 });
 
@@ -275,7 +275,7 @@ describe('trazado y termocuplas por etapa', () => {
     const circ = generatePipeLayout(grid, params);
     expect(circ.length).toBeGreaterThan(2);
     for (const c of circ) {
-      expect(c.id).toMatch(/^E[12]-C\d+$/);
+      expect(c.id).toMatch(/^E[12]-C\d+\.\d+$/);
       expect(c.id.startsWith(`E${c.stage! + 1}-`)).toBe(true);
       const bb = stageBBox(grid, c.stage!)!;
       for (const p of c.points) {
@@ -295,7 +295,7 @@ describe('trazado y termocuplas por etapa', () => {
     const g1 = voxelize([makeBox('z', [8, 6, 2.5])], 0.25, NOSOIL);
     assignStages(g1, [], makeInput());
     const circ = generatePipeLayout(g1, params);
-    expect(circ.every((c) => /^C\d+$/.test(c.id) && c.stage === 0)).toBe(true);
+    expect(circ.every((c) => /^C\d+\.\d+$/.test(c.id) && c.stage === 0)).toBe(true);
   });
 
   it('sensores por etapa: núcleo dentro de su capa, stage, etiquetas continuas', () => {

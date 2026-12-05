@@ -273,3 +273,29 @@ describe('buildRecommendations', () => {
     expect(r('crackIndex')).toMatch(/índice de fisuración/);
   });
 });
+
+describe('circuitos por capa y sentido del agua en el optimizador', () => {
+  const o = { ...makeInput().optimizer, spacings: [1], flows: [20], inletTemperatures: [15], insulationOptions: [0], placementTemperatures: [25] };
+  it('sin las listas opcionales: solo k = 1 (retrocompatible)', () => {
+    expect(enumerateCandidates(o)).toHaveLength(1);
+    expect(enumerateCandidates(o)[0].circuitsPerLayer).toBeUndefined();
+  });
+  it('k ∈ {1, 2} × sentido {none, circuits}: 3 variantes (k = 1 no se combina con alternar)', () => {
+    const list = enumerateCandidates({ ...o, circuitsPerLayerOptions: [1, 2], alternateFlowOptions: ['none', 'circuits'] });
+    expect(list.map((c) => [c.circuitsPerLayer ?? 1, c.alternateFlow ?? 'none'])).toEqual([[1, 'none'], [2, 'none'], [2, 'circuits']]);
+    expect(new Set(list.map(candidateId)).size).toBe(3);
+  });
+  it('applyCandidate fija circuitsPerLayer y alternateFlow del layout', () => {
+    const inp = smallInput();
+    const q = applyCandidate(inp, { spacing: 1, flowLpm: 20, inletTemperature: 15, circuitMode: 'perLayer', insulationR: 0, placementTemperature: 25, circuitsPerLayer: 2, alternateFlow: 'circuits' });
+    expect([q.cooling.layout.circuitsPerLayer, q.cooling.layout.alternateFlow]).toEqual([2, 'circuits']);
+  });
+  it('costo por circuito: perCircuit·n_circuitos se suma al total', () => {
+    const inp = { ...makeInput(), optimizer: { ...makeInput().optimizer, costs: { ...makeInput().optimizer.costs, perCircuit: 50 } } };
+    const spec: CandidateSpec = { spacing: 1, flowLpm: 20, inletTemperature: 30, circuitMode: 'perLayer', insulationR: 0, placementTemperature: 25 };
+    const a = candidateCost(inp, spec, { pipeLength: 100, nCircuits: 2, insulationArea: 0, volume: 10 });
+    const b = candidateCost(inp, spec, { pipeLength: 100, nCircuits: 4, insulationArea: 0, volume: 10 });
+    expect(b.cost - a.cost).toBeCloseTo(100, 9); // 2 circuitos más × 50 $
+    expect(b.breakdown.circuits).toBeCloseTo(200, 9);
+  });
+});

@@ -22,6 +22,12 @@ export function OptimizerPanel() {
     const next = on ? [...o.circuitModes, m] : o.circuitModes.filter((x) => x !== m);
     if (next.length > 0) act.patchOptimizer({ circuitModes: next });
   };
+  /** Activa/desactiva un valor de una lista opcional del espacio (siempre queda al menos uno). */
+  const toggle = <K extends 'circuitsPerLayerOptions' | 'alternateFlowOptions'>(key: K, val: NonNullable<OptimizerSettings[K]>[number], on: boolean, dflt: NonNullable<OptimizerSettings[K]>) => {
+    const cur = (o[key] ?? dflt) as NonNullable<OptimizerSettings[K]>;
+    const next = (on ? [...cur, val] : cur.filter((x) => x !== val)) as NonNullable<OptimizerSettings[K]>;
+    if (next.length > 0) act.patchOptimizer({ [key]: next } as Partial<OptimizerSettings>);
+  };
   const c = o.costs;
   const patchCosts = (x: Partial<OptimizerSettings['costs']>) => act.patchOptimizer({ costs: { ...c, ...x } });
   return (
@@ -36,10 +42,18 @@ export function OptimizerPanel() {
       <div className="field-label" style={{ marginTop: 4 }}>Circuitos</div>
       <CheckField label="Uno por capa" checked={o.circuitModes.includes('perLayer')} onChange={(v) => setMode('perLayer', v)} />
       <CheckField label="En serie (todas las capas)" checked={o.circuitModes.includes('series')} onChange={(v) => setMode('series', v)} />
+      <div className="field-label" style={{ marginTop: 4 }}>Circuitos por capa</div>
+      {[1, 2].map((k) => (
+        <CheckField key={k} label={k === 1 ? '1 circuito por capa' : '2 circuitos por capa'} checked={(o.circuitsPerLayerOptions ?? [1]).includes(k)} onChange={(v) => toggle('circuitsPerLayerOptions', k, v, [1])} />
+      ))}
+      <div className="field-label" style={{ marginTop: 4 }}>Sentido del agua (solo con 2 circuitos)</div>
+      <CheckField label="Todos igual" checked={(o.alternateFlowOptions ?? ['none']).includes('none')} onChange={(v) => toggle('alternateFlowOptions', 'none', v, ['none'])} />
+      <CheckField label="Alternar circuitos vecinos (contraflujo)" checked={(o.alternateFlowOptions ?? ['none']).includes('circuits')} onChange={(v) => toggle('alternateFlowOptions', 'circuits', v, ['none'])} />
       <ListField label="Aislamiento adicional R (0 = ninguno)" unit="m²K/W" values={o.insulationOptions} onChange={(v) => act.patchOptimizer({ insulationOptions: v })} />
       <ListField label="T de colocación (pre-enfriamiento)" unit="°C" values={o.placementTemperatures} onChange={(v) => act.patchOptimizer({ placementTemperatures: v })} />
       <h4>Costos unitarios</h4>
       <NumField label="Tubería instalada" unit="$/m" value={c.pipePerM} onChange={(v) => patchCosts({ pipePerM: v })} />
+      <NumField label="Por circuito (manifold, accesorios)" unit="$/circuito" value={c.perCircuit ?? 0} onChange={(v) => patchCosts({ perCircuit: v })} />
       <NumField label="Aislamiento" unit="$/m²" value={c.insulationPerM2} onChange={(v) => patchCosts({ insulationPerM2: v })} />
       <NumField label="Enfriar el agua" unit="$/kWh" value={c.chillingPerKWh} onChange={(v) => patchCosts({ chillingPerKWh: v })} />
       <NumField label="Pre-enfriamiento" unit="$/(°C·m³)" value={c.precoolingPerDegM3} onChange={(v) => patchCosts({ precoolingPerDegM3: v })} />
