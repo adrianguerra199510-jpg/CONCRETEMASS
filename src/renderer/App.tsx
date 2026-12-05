@@ -1,16 +1,107 @@
+import { useRef, useState } from 'react';
+import type { FaceId } from '../shared/types';
+import { createDefaultProject } from './defaults';
+import { LeftPanel } from './panels/LeftPanel';
+import { ResultsPanel } from './panels/ResultsPanel';
+import { StoreProvider, openProjectFile, saveProjectFile, useProjectActions, useStore } from './store';
+import { ViewerPanel } from './viewer/ViewerPanel';
+
+function TopBar() {
+  const { state, dispatch } = useStore();
+  const act = useProjectActions();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <header className="topbar">
+      <span className="brand">CONCRETEMASS</span>
+      <input
+        className="project-name"
+        value={state.project.name}
+        onChange={(e) => act.patch({ name: e.target.value })}
+        aria-label="Nombre del proyecto"
+      />
+      <button
+        className="btn-top"
+        onClick={() => {
+          if (confirm('¿Crear un proyecto nuevo? Se perderán los cambios no guardados.'))
+            dispatch({ type: 'project/replace', project: createDefaultProject() });
+        }}
+      >
+        Nuevo
+      </button>
+      <button className="btn-top" onClick={() => fileRef.current?.click()}>
+        Abrir
+      </button>
+      <button className="btn-top" onClick={() => saveProjectFile(state.project)}>
+        Guardar
+      </button>
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          try {
+            dispatch({ type: 'project/replace', project: await openProjectFile(f) });
+            setErr(null);
+          } catch (x) {
+            setErr(x instanceof Error ? x.message : String(x));
+          }
+        }}
+      />
+      {err && <span className="top-error">{err}</span>}
+    </header>
+  );
+}
+
+function Main() {
+  const { state, dispatch } = useStore();
+  const act = useProjectActions();
+  const { project, results, visibleScenario, snapshotIndex, pickMode } = state;
+  const result = results[visibleScenario] ?? null;
+  const circuits = result && result.circuits.length > 0 ? result.circuits : state.previewCircuits;
+  const L = project.cooling.layout;
+  const onFacePicked = (face: FaceId, mode: 'inlet' | 'outlet') => {
+    act.patchLayout(mode === 'inlet' ? { inletFace: face } : { outletFace: face });
+    dispatch({ type: 'pick/set', mode: 'none' });
+  };
+  return (
+    <div className="body">
+      <aside className="panel panel-left">
+        <LeftPanel />
+      </aside>
+      <main id="viewer-root">
+        <ViewerPanel
+          bodies={project.bodies.filter((b) => b.selected)}
+          circuits={circuits}
+          pipeOuterDiameter={project.cooling.pipe.outerDiameter}
+          inletFace={L.inletFace}
+          outletFace={L.outletFace}
+          showInletOutlet={project.cooling.enabled}
+          result={result}
+          snapshotIndex={Math.min(snapshotIndex, Math.max(0, (result?.snapshots.length ?? 1) - 1))}
+          pickMode={pickMode}
+          onFacePicked={onFacePicked}
+          onCancelPick={() => dispatch({ type: 'pick/set', mode: 'none' })}
+        />
+      </main>
+      <aside className="panel panel-right">
+        <ResultsPanel />
+      </aside>
+    </div>
+  );
+}
+
 export default function App() {
   return (
-    <div className="app">
-      <header className="topbar">CONCRETEMASS — Análisis térmico de concreto masivo</header>
-      <div className="body">
-        <aside className="panel panel-left">
-          <h2>Datos de entrada</h2>
-        </aside>
-        <main id="viewer-root" />
-        <aside className="panel panel-right">
-          <h2>Resultados</h2>
-        </aside>
+    <StoreProvider>
+      <div className="app">
+        <TopBar />
+        <Main />
       </div>
-    </div>
+    </StoreProvider>
   );
 }

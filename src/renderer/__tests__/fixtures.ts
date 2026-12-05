@@ -1,0 +1,58 @@
+import type { CalcEntry, ProjectInput, ScenarioResult, TimeSeries } from '../../shared/types';
+
+export function syntheticProject(): ProjectInput {
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]);
+  const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]);
+  const face = (f: '-x' | '+x' | '-y' | '+y' | '-z' | '+z') => ({
+    face: f,
+    type: 'ambient' as const,
+    formworkR: 0.1,
+    formworkRemovalH: f === '+z' ? Infinity : 72,
+  });
+  return {
+    name: 'Proyecto <prueba>',
+    bodies: [{ id: 'b1', name: 'Zapata', source: 'box', positions, indices, bbox: { min: [0, 0, 0], max: [1, 1, 1] }, selected: true }],
+    mix: {
+      name: 'Tipo I', cement: 400, slag: 0, flyAsh: 0, flyAshCaO: 0, water: 180, Hcem: 460000, tau: 13.4, beta: 0.84,
+      alphaU: 0.8, autoAlphaU: true, Ea: 41000, density: 2400, specificHeat: 950, conductivity: 2, alphaThermal: 1e-5, fc28: 28,
+    },
+    placementTemperature: 25,
+    soil: { enabled: true, depth: 1.5, density: 1800, specificHeat: 1000, conductivity: 1.5, deepTemperature: 22 },
+    climate: { ambientMean: 22, ambientAmplitude: 6, wind: 2, solarPeak: 800, solarAbsorptivity: 0.65, placementHour: 8 },
+    faces: [face('-x'), face('+x'), face('-y'), face('+y'), face('-z'), face('+z')],
+    cooling: {
+      enabled: true,
+      pipe: { innerDiameter: 0.0266, outerDiameter: 0.0334, pipeConductivity: 0.4 },
+      flowLpm: 20, inletTemperature: 18, startH: 0, endH: 120, reverseEveryH: 0,
+      layout: { spacing: 1, layerSpacing: 1, cover: 0.5, runAxis: 'x', inletFace: '-x', outletFace: '+x', circuitMode: 'perLayer', stubLength: 0.5 },
+    },
+    settings: { durationH: 168, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
+    criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
+  };
+}
+
+export function syntheticResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento'): ScenarioResult {
+  const t = [0, 0.5, 1];
+  const series: TimeSeries = {
+    timeH: t, maxConcrete: [25, 30, 35], surfaceMean: [25, 26, 27], differential: [0, 4, 8],
+    ambient: [22, 22, 23], pipeHeatRemoval: [0, 0, 0], waterOutlet: [NaN, NaN, NaN], crackIndex: [99, 2, 1.8],
+  };
+  const calcLog: CalcEntry[] = [
+    { section: 'Hidratación', title: 'Elevación adiabática', formulaTex: '\\Delta T_{ad} = \\frac{H_u C_c \\alpha_u}{\\rho c}',
+      substitutionTex: '\\frac{400\\,000 \\cdot 400 \\cdot 0.8}{2400 \\cdot 950}', result: 56.1, unit: '°C', reference: 'ACI 207.2R' },
+    { section: 'Criterios', title: 'T máxima', formulaTex: 'T_{max} \\le 70', substitutionTex: '35 \\le 70', result: 35, unit: '°C', reference: 'ACI 301', pass: true },
+    { section: 'Criterios', title: 'Fórmula inválida', formulaTex: '\\frac{', substitutionTex: 'x', result: 1, unit: '–', reference: 'n/a', pass: false },
+  ];
+  return {
+    scenario,
+    grid: { origin: [0, 0, 0], dx: 0.25, nx: 1, ny: 1, nz: 1, mask: new Uint8Array(1), soilLayers: 0 },
+    circuits: [], series, snapshots: [], peak: { temperature: 35, timeH: 1, cell: [0, 0, 0] },
+    maxDifferential: { value: 8, timeH: 1 },
+    checks: [
+      { id: 'maxTemperature', label: 'Temperatura máxima', value: 35, limit: 70, pass: true, atTimeH: 1 },
+      { id: 'maxDifferential', label: 'Diferencial', value: 8, limit: 19, pass: true, atTimeH: 1 },
+      { id: 'crackIndex', label: 'Índice de fisuración', value: 1.8, limit: 1.45, pass: true, atTimeH: 1 },
+    ],
+    calcLog,
+  };
+}
