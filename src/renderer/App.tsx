@@ -93,6 +93,8 @@ function Main() {
           onFaceBCChange={act.setFace}
           sensors={project.sensors}
           concreteBox={concreteBox}
+          stages={state.previewStages}
+          stageMode={project.stages.mode}
         />
       </main>
       <aside className="panel panel-right">

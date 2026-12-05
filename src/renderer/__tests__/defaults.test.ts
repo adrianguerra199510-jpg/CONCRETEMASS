@@ -13,6 +13,8 @@ describe('proyecto por defecto', () => {
     expect(p.sensors).toEqual([]);
     expect(p.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
     expect(p.bodies[0].bbox.max[2] - p.bodies[0].bbox.min[2]).toBeCloseTo(2.5);
+    expect(p.stages).toEqual({ mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 });
+    expect(p.optimizer.verifyTop).toBe(3);
     expect(validateProject(p)).toEqual([]);
     expect(deserializeProject(serializeProject(p)).faces).toEqual(p.faces);
     expect(MIX_PRESETS.map((m) => m.name)).toContain('Tipo I + 50% escoria');

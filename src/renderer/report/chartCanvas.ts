@@ -20,6 +20,8 @@ export interface LineChartSpec {
   series: ChartLine[];
   width?: number;
   height?: number;
+  /** Líneas verticales punteadas (colocación de etapas), t en unidades de x. */
+  marks?: { t: number; label: string }[];
 }
 
 /** Marcas "agradables" (paso 1, 2, 5 × 10^n) para el intervalo [lo, hi]. */
@@ -163,6 +165,22 @@ export function drawLineChart(spec: LineChartSpec): HTMLCanvasElement {
       pen = true;
     }
     g.stroke();
+  }
+  // Colocación de etapas: líneas verticales punteadas con rótulo
+  if (spec.marks?.length) {
+    g.strokeStyle = '#8a4b00';
+    g.fillStyle = '#8a4b00';
+    g.lineWidth = 1.2;
+    g.setLineDash([5, 4]);
+    g.font = '11px system-ui, Arial, sans-serif';
+    g.textAlign = 'left';
+    g.textBaseline = 'top';
+    for (const m of spec.marks) {
+      if (!(m.t >= xmin && m.t <= xmax)) continue;
+      const x = sx(m.t);
+      g.beginPath(); g.moveTo(x, py); g.lineTo(x, py + ph); g.stroke();
+      g.fillText(`${m.label} · ${Math.round(m.t * 10) / 10} h`, x + 3, py + 3);
+    }
   }
   g.restore();
   drawLegend(g, spec.series, 20, T + plotH + 4, W - 40, 1, false);

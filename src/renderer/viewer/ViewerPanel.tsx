@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, ScenarioResult, Sensor, Vec3 } from '../../shared/types';
+import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, PourStage, ScenarioResult, Sensor, StageMode, Vec3 } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
 import { CONDITION_COLORS, CONDITION_LEGEND } from '../faceUi';
 import { ROLE_COLORS, ROLE_LABELS, sensorTempAt } from '../sensorUi';
 import { FaceContextMenu } from './FaceContextMenu';
+import { stageColor } from '../stageUi';
 import { ThermalViewer } from './ThermalViewer';
+import type { ViewerStages } from './ThermalViewer';
 import { colormapCssGradient } from './colormap';
 import './viewer.css';
 
@@ -27,6 +29,9 @@ export interface ViewerPanelProps {
   sensors: Sensor[];
   /** Caja envolvente del concreto analizado (para las medidas del tooltip). */
   concreteBox: BBox | null;
+  /** Etapas efectivas (assignStages) y modo; con ≤ 1 etapa no hay visualización por etapa. */
+  stages?: PourStage[];
+  stageMode?: StageMode;
 }
 
 type Axis = 'x' | 'y' | 'z';
@@ -113,10 +118,31 @@ export function ViewerPanel(props: ViewerPanelProps) {
   const [wire, setWire] = useState(false);
   const [colorMode, setColorMode] = useState<boolean | null>(null); // null = automático (activo sin resultado)
   const [showTC, setShowTC] = useState(true);
+  const [colorStage, setColorStage] = useState(false);
   const [menu, setMenu] = useState<{ face: FaceId; x: number; y: number } | null>(null);
   const [tip, setTip] = useState<{ id: string; x: number; y: number } | null>(null);
   const colorOn = colorMode ?? !result;
   const { faces, sensors, concreteBox } = props;
+  const stages = props.stages;
+  const stageMode = props.stageMode ?? 'unico';
+  // Configuración de etapas para el visor: solo con más de una etapa y, si hay resultados, coherente con ellos.
+  const viewerStages = useMemo<ViewerStages | null>(() => {
+    if (!stages || stages.length < 2 || stageMode === 'unico') return null;
+    if (result && result.stagePeaks && result.stagePeaks.length !== stages.length) return null;
+    return {
+      mode: stageMode,
+      stages: stages.map((s, i) => ({
+        name: s.name,
+        placementTimeH: s.placementTimeH,
+        color: stageColor(i),
+        zMin: s.zMin,
+        zMax: s.zMax,
+        bodyIds: s.bodyIds,
+        implicit: s.id === 'etapa-resto',
+      })),
+    };
+  }, [stages, stageMode, result]);
+  const stageOn = colorStage && !!viewerStages;
   const menuBC = menu ? faces.find((f) => f.face === menu.face) ?? null : null;
 
   const range = useMemo(() => colorRange(result), [result]);
@@ -139,6 +165,15 @@ export function ViewerPanel(props: ViewerPanelProps) {
   useEffect(() => {
     viewerRef.current?.setBodies(bodies);
   }, [bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setStages(viewerStages);
+  }, [viewerStages, bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setStageTime(snap ? snap.timeH : null);
+  }, [snap, viewerStages, ready]);
+  useEffect(() => {
+    viewerRef.current?.setColorByStage(stageOn);
+  }, [stageOn, bodies, viewerStages, ready]);
   useEffect(() => {
     viewerRef.current?.setConcreteOpacity(opacity);
   }, [opacity, ready]);
@@ -291,8 +326,31 @@ export function ViewerPanel(props: ViewerPanelProps) {
 
           <div className="cmv-sep" />
           <label className="cmv-check" style={{ width: 'auto' }}>
-            <input type="checkbox" checked={colorOn} onChange={(e) => setColorMode(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={colorOn && !stageOn}
+              onChange={(e) => {
+                setColorMode(e.target.checked);
+                if (e.target.checked) setColorStage(false);
+              }}
+            />
             Colorear por condición
+          </label>
+          <label
+            className="cmv-check"
+            style={{ width: 'auto', marginTop: 4, opacity: viewerStages ? 1 : 0.5 }}
+            title={viewerStages ? '' : 'Defina más de una etapa en «7. Etapas de vaciado»'}
+          >
+            <input
+              type="checkbox"
+              checked={stageOn}
+              disabled={!viewerStages}
+              onChange={(e) => {
+                setColorStage(e.target.checked);
+                if (e.target.checked) setColorMode(false);
+              }}
+            />
+            Colorear por etapa
           </label>
           <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
             <input type="checkbox" checked={showTC} onChange={(e) => setShowTC(e.target.checked)} />
@@ -355,7 +413,19 @@ export function ViewerPanel(props: ViewerPanelProps) {
         </div>
       )}
 
-      {colorOn && (
+      {stageOn && viewerStages && (
+        <div className="cmv-conds" data-testid="stage-legend">
+          <strong>Etapas de vaciado</strong>
+          {viewerStages.stages.map((st) => (
+            <div key={st.name + st.placementTimeH} style={{ opacity: snap && st.placementTimeH > snap.timeH + 1e-9 ? 0.45 : 1 }}>
+              <i style={{ background: st.color }} />
+              {st.name} · {fmtT(st.placementTimeH)} h
+            </div>
+          ))}
+        </div>
+      )}
+
+      {colorOn && !stageOn && (
         <div className="cmv-conds">
           <strong>Condición de cara</strong>
           {CONDITION_LEGEND.map((c) => (

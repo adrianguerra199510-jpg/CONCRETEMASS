@@ -28,6 +28,45 @@ export interface ChartSeries {
   scale?: string;
 }
 
+/** Línea vertical punteada de colocación de una etapa (t en h). */
+export interface TimeMark {
+  t: number;
+  label: string;
+}
+
+/** Plugin uPlot (hook draw): líneas verticales punteadas con la hora de colocación de cada etapa. */
+export function stageMarksPlugin(marks: TimeMark[]): uPlot.Plugin {
+  return {
+    hooks: {
+      draw: (u: uPlot) => {
+        const ctx = u.ctx;
+        const { left, top, width, height } = u.bbox;
+        const k = window.devicePixelRatio || 1;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left, top, width, height);
+        ctx.clip();
+        ctx.strokeStyle = '#8a4b00';
+        ctx.fillStyle = '#8a4b00';
+        ctx.lineWidth = Math.max(1, k);
+        ctx.setLineDash([4 * k, 4 * k]);
+        ctx.font = `${10 * k}px system-ui, Arial, sans-serif`;
+        ctx.textBaseline = 'top';
+        for (const m of marks) {
+          const x = u.valToPos(m.t, 'x', true);
+          if (!(x >= left && x <= left + width)) continue;
+          ctx.beginPath();
+          ctx.moveTo(x, top);
+          ctx.lineTo(x, top + height);
+          ctx.stroke();
+          ctx.fillText(`${m.label} · ${Math.round(m.t * 10) / 10} h`, x + 3 * k, top + 3 * k);
+        }
+        ctx.restore();
+      },
+    },
+  };
+}
+
 interface Props {
   id: string;
   title: string;
@@ -39,9 +78,11 @@ interface Props {
   data: (number | null)[][];
   yRange?: [number, number];
   height?: number;
+  /** Colocación de etapas (líneas verticales punteadas). */
+  marks?: TimeMark[];
 }
 
-export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, series, data, yRange, height = 200 }: Props) {
+export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, series, data, yRange, height = 200, marks }: Props) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = host.current;
@@ -51,6 +92,7 @@ export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, 
       width,
       height,
       title,
+      plugins: marks && marks.length ? [stageMarksPlugin(marks)] : [],
       legend: { show: true },
       cursor: { drag: { x: false, y: false } },
       scales: {
@@ -84,6 +126,6 @@ export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, 
       if (registry.get(id)?.u === u) registry.delete(id);
       u.destroy();
     };
-  }, [id, title, xLabel, yLabel, y2Label, series, data, yRange, height]);
+  }, [id, title, xLabel, yLabel, y2Label, series, data, yRange, height, marks]);
   return <div ref={host} className="chart" />;
 }

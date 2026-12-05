@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CriteriaCheck, ScenarioId, ScenarioResult } from '../../shared/types';
 import { ResultCharts } from '../charts/ResultCharts';
 import { exportChartImages } from '../charts/UPlotChart';
 import { drawLineChart } from '../report/chartCanvas';
 import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { buildReportHtml, exportReportPdf } from '../report/report';
+import { placementNote, stageColor, stageMarks } from '../stageUi';
 import { useStore } from '../store';
+import { OptimizerResults } from './OptimizerResults';
 import { RepresentativityNotice } from './RepresentativityNotice';
 
 const NAMES: Record<ScenarioId, string> = {
@@ -49,6 +51,43 @@ function Card({ r }: { r: ScenarioResult }) {
   );
 }
 
+/** Tabla de picos por etapa (solo si hay más de una etapa). */
+function StagePeaks({ sin, con }: { sin?: ScenarioResult; con?: ScenarioResult }) {
+  const ref = sin ?? con;
+  if (!ref || !ref.stagePeaks || ref.stagePeaks.length < 2) return null;
+  return (
+    <>
+      <h3>Picos por etapa de vaciado</h3>
+      <table className="stage-peaks" data-testid="stage-peaks">
+        <thead>
+          <tr>
+            <th>Etapa</th>
+            {sin && <th>Sin (°C · h)</th>}
+            {con && <th>Con (°C · h)</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {ref.stagePeaks.map((sp, i) => {
+            const a = sin?.stagePeaks?.find((x) => x.stage === sp.stage);
+            const b = con?.stagePeaks?.find((x) => x.stage === sp.stage);
+            const cell = (x?: { temperature: number; timeH: number }) => (x ? `${x.temperature.toFixed(1)} · ${x.timeH.toFixed(0)}` : '—');
+            return (
+              <tr key={sp.stage}>
+                <td>
+                  <span className="stage-dot" style={{ background: stageColor(i) }} />
+                  {sp.name}
+                </td>
+                {sin && <td>{cell(a)}</td>}
+                {con && <td>{cell(b)}</td>}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
 export function ResultsPanel() {
   const { state, dispatch } = useStore();
   const { results, project, visibleScenario, snapshotIndex } = state;
@@ -58,6 +97,8 @@ export function ResultsPanel() {
   const nSnap = vis?.snapshots.length ?? 0;
   const [playing, setPlaying] = useState(false);
   const [busy, setBusy] = useState(false);
+  const stages = state.previewStages;
+  const marks = useMemo(() => stageMarks(stages), [stages]);
 
   useEffect(() => {
     if (!playing || nSnap === 0) return;
@@ -70,6 +111,7 @@ export function ResultsPanel() {
   if (!sin && !con) {
     return (
       <div>
+        <OptimizerResults />
         <h2>Resultados</h2>
         <p className="hint">Ejecute un análisis para ver resultados.</p>
       </div>
@@ -93,10 +135,10 @@ export function ResultsPanel() {
         if (!b) continue;
         images[`termocuplas-${sc}`] = drawLineChart({
           title: `Temperatura predicha en termocuplas (${SCENARIO_LABEL[sc]})`,
-          xLabel: 'Tiempo (h)', yLabel: 'Temperatura (°C)', x: b.x, series: b.series, width: 1000, height: 430,
+          xLabel: 'Tiempo (h)', yLabel: 'Temperatura (°C)', x: b.x, series: b.series, width: 1000, height: 430, marks,
         }).toDataURL('image/png');
       }
-      await exportReportPdf(buildReportHtml(project, results, images), project.name);
+      await exportReportPdf(buildReportHtml(project, results, images, state.opt.result), project.name);
     } finally {
       setBusy(false);
     }
@@ -104,6 +146,7 @@ export function ResultsPanel() {
 
   return (
     <div>
+      <OptimizerResults />
       <h2>Resultados</h2>
       {state.stale && <p className="msg-warn">Los datos de entrada cambiaron: los resultados están desactualizados.</p>}
       <RepresentativityNotice />
@@ -139,6 +182,7 @@ export function ResultsPanel() {
           </table>
         </>
       )}
+      <StagePeaks sin={sin} con={con} />
       <h3>Visor 3D</h3>
       <div className="viewer-controls">
         <label>
@@ -169,9 +213,14 @@ export function ResultsPanel() {
             <span>t = {vis.snapshots[Math.min(snapshotIndex, nSnap - 1)].timeH.toFixed(1)} h</span>
           </div>
         )}
+        {vis && nSnap > 0 && (() => {
+          const i = Math.min(snapshotIndex, nSnap - 1);
+          const note = placementNote(stages, i > 0 ? vis.snapshots[i - 1].timeH : null, vis.snapshots[i].timeH);
+          return note ? <div className="place-note" data-testid="place-note">{note}</div> : null;
+        })()}
       </div>
       <h3>Gráficas</h3>
-      <ResultCharts project={project} results={results} visibleScenario={visibleScenario} />
+      <ResultCharts project={project} results={results} visibleScenario={visibleScenario} marks={marks} />
       <button className="btn big primary" disabled={busy} onClick={() => void report()}>
         {busy ? 'Generando…' : 'Generar reporte PDF'}
       </button>

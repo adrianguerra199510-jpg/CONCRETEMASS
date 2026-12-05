@@ -87,6 +87,7 @@ function makeResult(): ScenarioResult {
     peak: { temperature: 65, timeH: 36, cell: [4, 3, 1.25] },
     maxDifferential: { value: 0, timeH: 0 },
     checks: [],
+    stagePeaks: [],
     sensorSeries: [],
     calcLog: [],
   };

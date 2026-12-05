@@ -1,10 +1,13 @@
 /** Reporte HTML autocontenido (A4, español) con memoria de cálculo en KaTeX. */
 import katex from 'katex';
 import katexCss from 'katex/dist/katex.min.css?inline';
-import type { CalcEntry, FaceBC, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
+import type { CalcEntry, FaceBC, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
 import { ADJUST_NOTE } from '../sensorAdjust';
 import { buildElevationSvg, buildPlanSvg } from './plans';
+import { buildStageElevationSvg } from './stageSvg';
+import { GOVERNING_LABELS, MODE_LABELS, buildScatterSvg, countCandidates, describeCandidate } from '../optimizerUi';
+import { STAGE_MODE_LABELS, effectiveStages } from '../stageUi';
 import { FACE_KIND_LABELS, FORMWORK_LABELS, fmtHours } from '../faceUi';
 import { ROLE_COLORS, ROLE_LABELS, concreteBBox, sensorColor, sensorPeak, totalThermocouples } from '../sensorUi';
 
@@ -177,6 +180,7 @@ function instrumentationHtml(
   p: ProjectInput,
   results: Partial<Record<ScenarioId, ScenarioResult>>,
   chartImages: Record<string, string>,
+  n = 4,
 ): string {
   const sensors = p.sensors ?? [];
   const box = concreteBBox(p.bodies);
@@ -216,8 +220,8 @@ function instrumentationHtml(
   const perScenario = scenarios.map((sc) => tcFig(`termocuplas-${sc}`, SCENARIO_NAMES[sc])).join('');
   const chart = perScenario || tcFig('termocuplas', 'escenario mostrado en pantalla');
   return `
-<h2 class="pagebreak">4. Plan de instrumentación con termocuplas</h2>
-<h3>4.1 Criterio de ubicación</h3>
+<h2 class="pagebreak">${n}. Plan de instrumentación con termocuplas</h2>
+<h3>${n}.1 Criterio de ubicación</h3>
 <p>La instrumentación sigue el criterio de ACI 207.1R y de las especificaciones de concreto masivo de los DOT (FDOT, TxDOT): se mide el punto más caliente (núcleo)
 y las superficies más frías cercanas para verificar el diferencial de temperatura, con redundancia de ${ss.redundancy} termocupla(s) por punto.</p>
 <ul class="lim">
@@ -228,17 +232,123 @@ y las superficies más frías cercanas para verificar el diferencial de temperat
 ${sensors.some((x) => x.description.includes(ADJUST_NOTE)) ? '<li><b>Ubicación ajustada al pico simulado:</b> los sensores de núcleo (y sus superficies derivadas) se movieron a la celda más caliente del escenario simulado (con enfriamiento si existe); su descripción lo indica en la tabla.</li>' : ''}
 <li>Coordenadas redondeadas al milímetro; la T predicha se interpola trilinealmente de la malla en la posición del sensor.</li>
 </ul>
-<h3>4.2 Ubicación y medidas</h3>
+<h3>${n}.2 Ubicación y medidas</h3>
 <p>Total: <b>${total}</b> termocuplas en ${sensors.length} puntos. Coordenadas del modelo (X, Y, Z con Z hacia arriba) y medidas de obra referidas al bloque de concreto
 (${m2(box.max[0] - box.min[0])} × ${m2(box.max[1] - box.min[1])} × ${m2(box.max[2] - box.min[2])} m). Todas las cotas en m.</p>
 <table class="grid tc"><tr><th>Etiqueta</th><th>Rol</th><th>Set</th><th>Cant.</th><th>X</th><th>Y</th><th>Z</th><th>Desde cara −X</th><th>Desde cara −Y</th><th>Altura sobre fondo</th><th>Prof. bajo cara superior</th><th>Descripción</th></tr>${rows}</table>
-<h3>4.3 Planos de ubicación</h3>
+<h3>${n}.3 Planos de ubicación</h3>
 <figure class="plan">${buildPlanSvg(sensors, box)}<figcaption>Figura: planta de ubicación de termocuplas con cotas desde las caras −X y −Y.</figcaption></figure>
 <figure class="plan">${buildElevationSvg(sensors, box)}<figcaption>Figura: elevación de ubicación de termocuplas con cotas desde el fondo (derecha del punto) y desde la cara superior (p, izquierda).</figcaption></figure>
-${scenarios.length ? `<h3>4.4 Temperatura predicha en las termocuplas</h3>${chart}
+${scenarios.length ? `<h3>${n}.4 Temperatura predicha en las termocuplas</h3>${chart}
 <table class="grid"><tr><th rowspan="2">Curva / TC</th><th rowspan="2">Rol</th>${peakHead}</tr><tr>${peakSub}</tr>${peakRows}</table>
-<h3>4.5 Verificación de representatividad</h3>${rep || '<p>Sin verificación en la memoria de cálculo.</p>'}` : ''}`;
+<h3>${n}.5 Verificación de representatividad</h3>${rep || '<p>Sin verificación en la memoria de cálculo.</p>'}` : ''}`;
 }
+
+const fmtMoney = (v: number) => v.toLocaleString('es', { maximumFractionDigits: 0 });
+
+/** Sección "Etapas de vaciado": tabla de etapas, picos por etapa y elevación SVG con capas acotadas. */
+function stagesHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, n: number): string {
+  const eff = effectiveStages(p);
+  if (p.stages.mode === 'unico' || eff.length < 2) return '';
+  const box = concreteBBox(p.bodies);
+  const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
+  const capas = p.stages.mode === 'capas';
+  const bodyName = (id: string) => p.bodies.find((b) => b.id === id)?.name ?? id;
+  const peakCell = (sc: ScenarioId, i: number) => {
+    const pk = results[sc]!.stagePeaks?.find((x) => x.stage === i);
+    return pk ? `<td>${num(pk.temperature, 3)}</td><td>${num(pk.timeH, 3)}</td>` : '<td>—</td><td>—</td>';
+  };
+  const rows = eff
+    .map((s, i) => {
+      const where = capas
+        ? `${num(s.zMin ?? NaN)} – ${num(s.zMax ?? NaN)}`
+        : s.bodyIds && s.bodyIds.length
+          ? esc(s.bodyIds.map(bodyName).join(', '))
+          : 'cuerpos no asignados';
+      return `<tr><td>${esc(s.name)}</td><td>${where}</td><td>${num(s.placementTimeH)}</td><td>${num(s.placementTemperature)}</td>${scenarios.map((sc) => peakCell(sc, i)).join('')}</tr>`;
+    })
+    .join('');
+  const head2 = scenarios.map(() => '<th>T pico (°C)</th><th>t (h)</th>').join('');
+  const head1 = scenarios.map((sc) => `<th colspan="2">${SCENARIO_NAMES[sc]}</th>`).join('');
+  return `
+<h2 class="pagebreak">${n}. Etapas de vaciado</h2>
+<p>Modo: <b>${STAGE_MODE_LABELS[p.stages.mode]}</b>${capas ? ` (altura de capa ${num(p.stages.liftHeight)} m, intervalo ${num(p.stages.liftIntervalH)} h)` : ''}.
+Cada etapa se activa en su hora de colocación (t = 0 es el inicio del análisis) con su temperatura de colocación; antes de esa hora el concreto de la etapa no existe en el modelo.
+Las caras de una etapa en contacto con otra aún no colocada se tratan con la condición de su orientación (normalmente la cara superior de una capa queda expuesta hasta la siguiente colocación).
+El enfriamiento de cada etapa se cuenta desde su colocación.</p>
+<h3>${n}.1 Tabla de etapas</h3>
+<table class="grid stg"><tr><th rowspan="2">Etapa</th><th rowspan="2">${capas ? 'Cotas z mín – z máx (m)' : 'Cuerpos'}</th><th rowspan="2">Colocación (h)</th><th rowspan="2">T colocación (°C)</th>${head1}</tr>${scenarios.length ? `<tr>${head2}</tr>` : ''}${rows}</table>
+${box ? `<h3>${n}.2 Elevación de las etapas</h3><figure class="plan">${buildStageElevationSvg(p.stages.mode, eff, p.bodies, box)}<figcaption>Figura: elevación de las etapas de vaciado${capas ? ' con los espesores de capa' : ''} y su hora de colocación.</figcaption></figure>` : ''}`;
+}
+
+/** Sección "Optimización del sistema de enfriamiento". */
+function optimizerHtml(p: ProjectInput, r: OptimizerResult, n: number): string {
+  const o = p.optimizer;
+  const list = (a: (number | string)[]) => a.join('; ');
+  const chosen: OptimizerCandidate | null = r.best ?? r.closest;
+  const cr = p.criteria;
+  const nPass = r.candidates.filter((c) => c.pass).length;
+  const top = r.candidates.slice(0, 10);
+  const st = (c: OptimizerCandidate) => (c.pass ? '<td class="pass">CUMPLE</td>' : `<td class="fail">NO CUMPLE (${GOVERNING_LABELS[c.governing]} +${(c.violation * 100).toFixed(1)} %)</td>`);
+  const trow = (c: OptimizerCandidate, i: number) =>
+    `<tr><td>${i + 1}</td><td>${num(c.spacing)}</td><td>${num(c.flowLpm)}</td><td>${num(c.inletTemperature)}</td><td>${MODE_LABELS[c.circuitMode]}</td><td>${num(c.insulationR)}</td><td>${num(c.placementTemperature)}</td><td>${num(c.pipeLength, 4)}</td><td>${num(c.Tmax, 3)}</td><td>${num(c.dTmax, 3)}</td><td>${num(c.IcrMin, 3)}</td><td>${fmtMoney(c.cost)}</td>${st(c)}<td>${c.verified ? 'sí' : 'no'}</td></tr>`;
+  const costTex = [
+    ['C_{tub} = c_{t}\\,L', 'USD', 'Tubería instalada: longitud total L de los circuitos (m)'],
+    ['C_{ais} = c_{a}\\,A_{ais}\\quad (R_{ais}>0)', 'USD', 'Aislamiento: A_ais = área de caras de concreto con condición encofrado o expuesta (m²)'],
+    ['C_{enf} = c_{e}\\sum_{k}\\dot m_k\\,c_w\\,\\max(0,\\,T_{amb}-T_{ent})\\,(t_f-t_i)\\,\\frac{3600}{3.6\\times10^{6}}', 'USD', 'Enfriamiento del agua por debajo de la T ambiente media (kWh térmicos; c_w = 4186 J/(kg·K))'],
+    ['C_{pre} = c_{p}\\,\\max(0,\\,T_{base}-T_{col})\\,V', 'USD', 'Pre-enfriamiento del concreto, V = volumen de concreto (m³)'],
+    ['C = C_{tub}+C_{ais}+C_{enf}+C_{pre}', 'USD', 'Costo total del candidato'],
+  ]
+    .map(([f, u, d]) => `<div class="entry"><div class="entry-title">${esc(d)}</div><div class="tex">${tex(f, true)}</div><div class="res">Unidades: <b>${u}</b></div></div>`)
+    .join('');
+  const cb = chosen?.costBreakdown;
+  const why = !chosen
+    ? '<p>El optimizador no produjo candidatos.</p>'
+    : r.best
+      ? `<p><b>Justificación.</b> El diseño elegido es el de <b>menor costo</b> (USD ${fmtMoney(chosen.cost)}) entre los ${nPass} candidatos que cumplen simultáneamente los tres criterios (T máx. ≤ ${num(cr.maxTemperature)} °C, ΔT ≤ ${num(cr.maxDifferential)} °C, I<sub>cr</sub> ≥ ${num(cr.minCrackIndex)}), y fue <b>verificado con la malla y el paso de tiempo del análisis</b> (dx = ${num(p.settings.dx)} m, dt = ${num(p.settings.dtH)} h). Sin enfriamiento el vaciado alcanza T máx. = ${num(r.baseline.Tmax)} °C, ΔT = ${num(r.baseline.dTmax)} °C e I<sub>cr</sub> = ${num(r.baseline.IcrMin)}.</p>`
+      : `<p class="fail"><b>Ningún candidato cumple los tres criterios.</b> El más cercano (menor violación relativa ${num(chosen.violation * 100, 3)} %, gobierna ${GOVERNING_LABELS[chosen.governing]}) se presenta como referencia; no constituye un diseño que cumpla.</p>`;
+  return `
+<h2 class="pagebreak">${n}. Optimización del sistema de enfriamiento</h2>
+<p>Se exploró el producto cartesiano de las opciones siguientes (${countCandidates(o)} combinaciones; ${r.evaluations} evaluaciones en ${num(r.elapsedS, 3)} s). Cada candidato se evalúa solo con el escenario con enfriamiento en una malla gruesa (dx = mín(${num(o.screeningDx)} m, espaciamiento/2), dt = ${num(o.screeningDtH)} h) y los ${num(o.verifyTop)} mejores se verifican con la malla del análisis. Se usa espaciamiento vertical = espaciamiento horizontal.</p>
+<h3>${n}.1 Rango explorado</h3>
+${table([
+  ['Espaciamientos (m)', list(o.spacings)],
+  ['Caudales por circuito (L/min)', list(o.flows)],
+  ['T del agua de entrada (°C)', list(o.inletTemperatures)],
+  ['Circuitos', o.circuitModes.map((m) => MODE_LABELS[m]).join('; ')],
+  ['Aislamiento adicional R (m²K/W)', list(o.insulationOptions)],
+  ['T de colocación (°C)', list(o.placementTemperatures)],
+  ['Criterios', `T máx. ≤ ${num(cr.maxTemperature)} °C; ΔT ≤ ${num(cr.maxDifferential)} °C; I<sub>cr</sub> ≥ ${num(cr.minCrackIndex)}`],
+])}
+<h3>${n}.2 Modelo de costos</h3>
+<p>Costos unitarios: tubería c<sub>t</sub> = ${num(o.costs.pipePerM)} USD/m; aislamiento c<sub>a</sub> = ${num(o.costs.insulationPerM2)} USD/m²; enfriamiento del agua c<sub>e</sub> = ${num(o.costs.chillingPerKWh)} USD/kWh; pre-enfriamiento c<sub>p</sub> = ${num(o.costs.precoolingPerDegM3)} USD/(°C·m³). Valores supuestos: deben reemplazarse por precios del proyecto.</p>
+${costTex}
+<h3>${n}.3 Mejores candidatos (top ${top.length} de ${r.candidates.length})</h3>
+<table class="grid opt"><tr><th>#</th><th>s (m)</th><th>Q (L/min)</th><th>T<sub>ent</sub> (°C)</th><th>Circuitos</th><th>R<sub>ais</sub></th><th>T<sub>col</sub> (°C)</th><th>L (m)</th><th>T máx (°C)</th><th>ΔT (°C)</th><th>I<sub>cr</sub></th><th>Costo (USD)</th><th>Estado</th><th>Verif.</th></tr>${top.map(trow).join('')}</table>
+<figure class="plan scatter">${buildScatterSvg(r.candidates, r.best ?? r.closest, cr.maxTemperature, 560, 300)}<figcaption>Figura: longitud de tubería frente a T máx. de todos los candidatos (verde cumple, rojo no cumple, estrella = diseño elegido).</figcaption></figure>
+<h3>${n}.4 Diseño elegido</h3>
+${
+  chosen
+    ? `${table([
+        ['Diseño', esc(describeCandidate(chosen))],
+        ['Tubería', `${num(chosen.pipeLength, 4)} m en ${chosen.nCircuits} circuito(s)`],
+        ['T máx.', `${num(chosen.Tmax)} °C (límite ${num(cr.maxTemperature)} °C) — ${chosen.Tmax <= cr.maxTemperature ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['ΔT máx.', `${num(chosen.dTmax)} °C (límite ${num(cr.maxDifferential)} °C) — ${chosen.dTmax <= cr.maxDifferential ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['I<sub>cr</sub> mín.', `${num(chosen.IcrMin)} (mínimo ${num(cr.minCrackIndex)}) — ${chosen.IcrMin >= cr.minCrackIndex ? 'CUMPLE' : 'NO CUMPLE'}`],
+        ['Costo', `USD ${fmtMoney(chosen.cost)} (tubería ${fmtMoney(cb!.pipe)}; aislamiento ${fmtMoney(cb!.insulation)}; enfriar agua ${fmtMoney(cb!.chilling)}; pre-enfriamiento ${fmtMoney(cb!.precooling)})`],
+        ['Verificación', chosen.verified ? 'con la malla del análisis' : 'solo cribado (malla gruesa)'],
+      ])}`
+    : ''
+}
+${why}
+<h3>${n}.5 Recomendaciones</h3>
+${r.recommendations.length ? `<ul class="lim">${r.recommendations.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '<p>Sin recomendaciones.</p>'}`;
+}
+
+const STAGE_LIMITATION =
+'Etapas de vaciado: cada etapa se activa en su hora de colocación con su temperatura de colocación; no se modela el calor de la junta fría ni la interacción térmica con encofrados trepantes, y el esfuerzo se evalúa con la misma simplificación del concreto monolítico.';
+const OPT_LIMITATION =
+'Optimizador: el cribado usa una malla y un paso de tiempo gruesos y solo verifica con la malla del análisis a los mejores candidatos; los costos unitarios son supuestos del usuario y el costo no incluye mano de obra, equipos de bombeo ni plazos.';
 
 const LIMITATIONS = [
   'Modelo térmico 3D de volúmenes finitos en malla regular de celdas cúbicas (dx); la geometría se aproxima por voxelización, por lo que las superficies inclinadas o curvas quedan escalonadas y los resultados dependen del tamaño de celda.',
@@ -260,11 +370,13 @@ h1 { font-size: 26pt; color: #1f3a5f; margin: 0 0 6pt; }
 h2 { font-size: 15pt; color: #1f3a5f; border-bottom: 2px solid #1f3a5f; padding-bottom: 2pt; margin-top: 18pt; page-break-after: avoid; }
 h3 { font-size: 12pt; color: #2b5d9b; margin: 12pt 0 4pt; page-break-after: avoid; }
 table.tc { font-size: 8.5pt; }
+table.opt, table.stg { font-size: 8.5pt; }
 table.tc td:first-child { white-space: nowrap; }
 .dot { display: inline-block; width: 8pt; height: 8pt; border-radius: 50%; margin-right: 4pt; border: 1px solid #555; vertical-align: -1pt; }
 td.desc { font-size: 8pt; color: #52606d; }
 figure.plan { page-break-inside: avoid; }
 figure.plan svg { max-width: 100%; height: auto; }
+figure.scatter svg { max-width: 520pt; }
 h4 { font-size: 10.5pt; margin: 10pt 0 3pt; color: #1f3a5f; border-left: 3px solid #2b5d9b; padding-left: 5pt; page-break-after: avoid; }
 .cover { text-align: left; padding-top: 70mm; page-break-after: always; }
 .cover .sub { font-size: 14pt; color: #52606d; }
@@ -293,13 +405,20 @@ export function buildReportHtml(
   input: ProjectInput,
   results: Partial<Record<ScenarioId, ScenarioResult>>,
   chartImages: Record<string, string> = {},
+  optimizer: OptimizerResult | null = null,
 ): string {
   const date = new Date().toLocaleDateString('es', { year: 'numeric', month: 'long', day: 'numeric' });
   const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
   const memory = scenarios
     .map((s, i) => `<h3>2.${i + 1} ${SCENARIO_NAMES[s]}</h3>${memoryHtml(results[s]!)}`)
     .join('');
-  const instr = instrumentationHtml(input, results, chartImages);
+  let next = 4;
+  const stg = stagesHtml(input, results, next);
+  if (stg) next++;
+  const instr = instrumentationHtml(input, results, chartImages, next);
+  if (instr) next++;
+  const opt = optimizer ? optimizerHtml(input, optimizer, next) : '';
+  if (opt) next++;
   const figures = Object.entries(chartImages)
     .filter(([id]) => !(id.startsWith('termocuplas') && instr))
     .map(
@@ -322,9 +441,11 @@ ${memory || '<p>Sin resultados calculados.</p>'}
 <div class="pagebreak"></div>
 ${resultsHtml(input, results)}
 ${figures ? `<h3>Gráficas</h3>${figures}` : ''}
+${stg}
 ${instr}
-<h2>${instr ? '5' : '4'}. Hipótesis y limitaciones</h2>
-<ul class="lim">${LIMITATIONS.map((l) => `<li>${l}</li>`).join('')}</ul>
+${opt}
+<h2>${next}. Hipótesis y limitaciones</h2>
+<ul class="lim">${[...LIMITATIONS.slice(0, -1), ...(stg ? [STAGE_LIMITATION] : []), ...(opt ? [OPT_LIMITATION] : []), LIMITATIONS[LIMITATIONS.length - 1]].map((l) => `<li>${l}</li>`).join('')}</ul>
 </body></html>`;
 }
 

@@ -6,6 +6,7 @@ import { voxelize } from '../core/voxelize';
 import { generatePipeLayout } from '../core/pipeLayout';
 import { runScenario } from '../core/analysis';
 import { placeSensors } from '../core/sensors';
+import { assignStages } from '../core/stages';
 
 function post(msg: WorkerMessageExt, transfer: Transferable[] = []): void {
   (self as unknown as { postMessage(m: unknown, o: { transfer: Transferable[] }): void }).postMessage(msg, {
@@ -17,6 +18,8 @@ function run(input: ProjectInput, scenarios: ScenarioId[]): void {
   const bodies = input.bodies.filter((b) => b.selected);
   if (bodies.length === 0) throw new Error('No hay elementos de concreto seleccionados.');
   const grid = voxelize(bodies, input.settings.dx, input.soil);
+  // Etapas de vaciado (§3.9): llena grid.stageOf antes del trazado y de las termocuplas (circuitos y sensores por etapa).
+  assignStages(grid, bodies, input);
   const circuits = input.cooling.enabled ? generatePipeLayout(grid, input.cooling.layout) : [];
   // Termocuplas: con ubicación automática se recalculan con la misma malla y los mismos circuitos del análisis.
   let sensors: Sensor[] | undefined;

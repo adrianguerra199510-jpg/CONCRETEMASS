@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import type { ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { UPlotChart } from './UPlotChart';
-import type { ChartSeries } from './UPlotChart';
+import type { ChartSeries, TimeMark } from './UPlotChart';
 
 type Results = Partial<Record<ScenarioId, ScenarioResult>>;
 type Col = (number | null)[];
@@ -12,7 +12,7 @@ const CON = '#d62728';
 const clean = (a: number[]): Col => a.map((v) => (Number.isFinite(v) ? v : null));
 const limit = (n: number, v: number): Col => new Array(n).fill(v);
 
-export function ResultCharts({ project, results, visibleScenario }: { project: ProjectInput; results: Results; visibleScenario?: ScenarioId }) {
+export function ResultCharts({ project, results, visibleScenario, marks }: { project: ProjectInput; results: Results; visibleScenario?: ScenarioId; marks?: TimeMark[] }) {
   const sin = results.sinEnfriamiento;
   const con = results.conEnfriamiento;
   const ref = sin ?? con;
@@ -77,9 +77,9 @@ export function ResultCharts({ project, results, visibleScenario }: { project: P
   const { t, temps, diff, ci, water } = built;
   return (
     <div className="charts">
-      <UPlotChart id="temperaturas" title="Temperaturas" yLabel="°C" series={temps.s} data={[t, ...temps.d]} />
-      <UPlotChart id="diferencial" title="Diferencial núcleo–superficie" yLabel="°C" series={diff.s} data={[t, ...diff.d]} />
-      <UPlotChart id="fisuracion" title="Índice de fisuración (máx. mostrado 6)" yLabel="I_cr" series={ci.s} data={[t, ...ci.d]} />
+      <UPlotChart id="temperaturas" title="Temperaturas" yLabel="°C" series={temps.s} data={[t, ...temps.d]} marks={marks} />
+      <UPlotChart id="diferencial" title="Diferencial núcleo–superficie" yLabel="°C" series={diff.s} data={[t, ...diff.d]} marks={marks} />
+      <UPlotChart id="fisuracion" title="Índice de fisuración (máx. mostrado 6)" yLabel="I_cr" series={ci.s} data={[t, ...ci.d]} marks={marks} />
       {tc && tcResult && (
         <UPlotChart
           id="termocuplas"
@@ -88,9 +88,10 @@ export function ResultCharts({ project, results, visibleScenario }: { project: P
           series={tc.s}
           data={[tc.t, ...tc.d]}
           height={260}
+          marks={marks}
         />
       )}
-      {water && <UPlotChart id="agua" title="Agua de enfriamiento" yLabel="°C" y2Label="kW" series={water.s} data={[t, ...water.d]} />}
+      {water && <UPlotChart id="agua" title="Agua de enfriamiento" yLabel="°C" y2Label="kW" series={water.s} data={[t, ...water.d]} marks={marks} />}
     </div>
   );
 }

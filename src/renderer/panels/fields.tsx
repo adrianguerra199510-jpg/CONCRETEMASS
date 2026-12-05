@@ -81,6 +81,66 @@ export function NumField({
   );
 }
 
+interface ListFieldProps {
+  label: string;
+  unit?: string;
+  values: number[];
+  onChange: (v: number[]) => void;
+  min?: number;
+  minExclusive?: boolean;
+  max?: number;
+  title?: string;
+}
+
+const sameList = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+
+/** Parsea "0.75, 1.0, 1.25" (separadores: coma, punto y coma o espacios; el decimal es el punto). */
+export function parseNumberList(t: string): number[] {
+  return t
+    .split(/[,;\s]+/)
+    .filter((x) => x !== '')
+    .map((x) => Number(x));
+}
+
+/** Editor de lista de números separados por comas, con validación (al menos un valor, todos finitos y en rango). */
+export function ListField({ label, unit, values, onChange, min = 0, minExclusive, max, title }: ListFieldProps) {
+  const [text, setText] = useState(values.join(', '));
+  useEffect(() => {
+    if (!sameList(parseNumberList(text), values)) setText(values.join(', '));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [values]);
+  const list = parseNumberList(text);
+  let msg: string | null = null;
+  if (list.length === 0) msg = 'Ingrese al menos un valor';
+  else if (list.some((v) => !Number.isFinite(v))) msg = 'Solo números separados por comas';
+  else if (list.some((v) => v < min || (minExclusive && v <= min))) msg = `Cada valor debe ser ${minExclusive ? '>' : '≥'} ${min}`;
+  else if (max !== undefined && list.some((v) => v > max)) msg = `Cada valor debe ser ≤ ${max}`;
+  else if (new Set(list).size !== list.length) msg = 'Hay valores repetidos';
+  return (
+    <label className="listfield" title={title}>
+      <span className="field-label">
+        {label} {unit && <small className="field-unit">({unit})</small>} <small className="field-unit">· {list.filter(Number.isFinite).length} valor(es)</small>
+      </span>
+      <input
+        className={msg ? 'invalid' : ''}
+        type="text"
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+          const l = parseNumberList(e.target.value);
+          const ok =
+            l.length > 0 &&
+            l.every((v) => Number.isFinite(v) && v >= min && !(minExclusive && v <= min) && (max === undefined || v <= max)) &&
+            new Set(l).size === l.length;
+          if (ok) onChange(l);
+        }}
+        onBlur={() => setText(values.join(', '))}
+      />
+      {msg && <span className="field-error">{msg}</span>}
+    </label>
+  );
+}
+
 export function SelectField<T extends string>({
   label,
   value,

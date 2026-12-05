@@ -9,6 +9,11 @@ import type {
   FaceBC,
   FaceId,
   MixDesign,
+  OptimizerCandidate,
+  OptimizerResult,
+  OptimizerSettings,
+  PourStage,
+  StageSettings,
   PipeCircuit,
   PipeLayoutParams,
   PipeSpec,
@@ -23,6 +28,8 @@ import { createDefaultProject, defaultFaces } from './defaults';
 import { deserializeProject, serializeProject } from './projectIO';
 import { runAnalysis } from './analysisClient';
 import type { RunHandle } from './analysisClient';
+import { applyCandidateToProject } from './optimizerUi';
+import { runOptimizer } from './optimizerClient';
 
 export type PickMode = 'none' | 'inlet' | 'outlet';
 
@@ -41,7 +48,27 @@ export interface AppState {
   previewLength: number; // m
   /** Se incrementa para forzar la reubicación automática de termocuplas. */
   sensorNonce: number;
+  /** Etapas efectivas (assignStages) de la vista previa, ordenadas por colocación. */
+  previewStages: PourStage[];
+  /** Optimizador del enfriamiento: último resultado (no se guarda en el proyecto). */
+  opt: OptState;
 }
+
+export interface OptState {
+  running: boolean;
+  done: number;
+  total: number;
+  /** Último candidato evaluado (progreso). */
+  last: OptimizerCandidate | null;
+  result: OptimizerResult | null;
+  error: string | null;
+  /** id del candidato aplicado al proyecto (null si ninguno). */
+  appliedId: string | null;
+  /** true si el proyecto cambió después de calcular el resultado. */
+  stale: boolean;
+}
+
+export const initialOptState = (): OptState => ({ running: false, done: 0, total: 0, last: null, result: null, error: null, appliedId: null, stale: false });
 
 export type Action =
   | { type: 'project/replace'; project: ProjectInput }
@@ -56,7 +83,13 @@ export type Action =
   | { type: 'sensors/relocate' }
   | { type: 'run/finish' }
   | { type: 'run/error'; message: string }
-  | { type: 'preview/set'; circuits: PipeCircuit[]; length: number };
+  | { type: 'preview/set'; circuits: PipeCircuit[]; length: number; stages?: PourStage[] }
+  | { type: 'opt/start' }
+  | { type: 'opt/progress'; done: number; total: number; last?: OptimizerCandidate }
+  | { type: 'opt/result'; result: OptimizerResult }
+  | { type: 'opt/error'; message: string }
+  | { type: 'opt/cancel' }
+  | { type: 'opt/apply'; candidate: OptimizerCandidate };
 
 export function initialState(project: ProjectInput = createDefaultProject()): AppState {
   return {
@@ -72,6 +105,8 @@ export function initialState(project: ProjectInput = createDefaultProject()): Ap
     previewCircuits: [],
     previewLength: 0,
     sensorNonce: 0,
+    previewStages: [],
+    opt: initialOptState(),
   };
 }
 
@@ -90,7 +125,12 @@ export function reducer(s: AppState, a: Action): AppState {
     case 'project/replace':
       return { ...initialState(a.project) };
     case 'project/update':
-      return { ...s, project: a.fn(s.project), stale: Object.keys(s.results).length > 0 ? true : s.stale };
+      return {
+        ...s,
+        project: a.fn(s.project),
+        stale: Object.keys(s.results).length > 0 ? true : s.stale,
+        opt: s.opt.result && !s.opt.stale ? { ...s.opt, stale: true } : s.opt,
+      };
     case 'view/scenario':
       return { ...s, visibleScenario: a.scenario, snapshotIndex: peakIndex(s.results[a.scenario]) };
     case 'view/snapshot':
@@ -128,7 +168,25 @@ export function reducer(s: AppState, a: Action): AppState {
     case 'run/error':
       return { ...s, running: false, error: a.message };
     case 'preview/set':
-      return { ...s, previewCircuits: a.circuits, previewLength: a.length };
+      return { ...s, previewCircuits: a.circuits, previewLength: a.length, previewStages: a.stages ?? s.previewStages };
+    case 'opt/start':
+      return { ...s, opt: { ...initialOptState(), running: true } };
+    case 'opt/progress':
+      return { ...s, opt: { ...s.opt, done: a.done, total: a.total, last: a.last ?? s.opt.last } };
+    case 'opt/result':
+      return { ...s, opt: { ...s.opt, running: false, result: a.result, done: a.result.evaluations, error: null, stale: false, appliedId: null } };
+    case 'opt/error':
+      return { ...s, opt: { ...s.opt, running: false, error: a.message } };
+    case 'opt/cancel':
+      return { ...s, opt: { ...s.opt, running: false } };
+    case 'opt/apply':
+      // Escribe el diseño en el proyecto (marca los resultados del análisis como desactualizados).
+      return {
+        ...s,
+        project: applyCandidateToProject(s.project, a.candidate),
+        stale: Object.keys(s.results).length > 0 ? true : s.stale,
+        opt: { ...s.opt, appliedId: a.candidate.id },
+      };
   }
 }
 
@@ -192,6 +250,8 @@ export function useProjectActions() {
           sensors: p.sensors.map((x) => (x.id === id ? { ...x, ...c, auto: false } : x)),
           sensorSettings: { ...p.sensorSettings, autoPlace: false },
         })),
+      patchStages: (c: Partial<StageSettings>) => update((p) => ({ ...p, stages: { ...p.stages, ...c } })),
+      patchOptimizer: (c: Partial<OptimizerSettings>) => update((p) => ({ ...p, optimizer: { ...p.optimizer, ...c } })),
       patchCriteria: (c: Partial<Criteria>) => update((p) => ({ ...p, criteria: { ...p.criteria, ...c } })),
     };
   }, [dispatch]);
@@ -218,6 +278,27 @@ export function useRunAnalysis() {
     handle.current?.cancel();
     handle.current = null;
     dispatch({ type: 'run/finish' });
+  }, [dispatch]);
+  return { run, cancel };
+}
+
+/** Ejecuta el optimizador (pool de workers) y despacha progreso/resultado. */
+export function useRunOptimizer() {
+  const { state, dispatch } = useStore();
+  const handle = useRef<{ cancel(): void } | null>(null);
+  const run = useCallback(() => {
+    handle.current?.cancel();
+    dispatch({ type: 'opt/start' });
+    handle.current = runOptimizer(state.project, {
+      onProgress: (done, total, last) => dispatch({ type: 'opt/progress', done, total, last }),
+      onResult: (result) => dispatch({ type: 'opt/result', result }),
+      onError: (message) => dispatch({ type: 'opt/error', message }),
+    });
+  }, [state.project, dispatch]);
+  const cancel = useCallback(() => {
+    handle.current?.cancel();
+    handle.current = null;
+    dispatch({ type: 'opt/cancel' });
   }, [dispatch]);
   return { run, cancel };
 }

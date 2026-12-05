@@ -1,5 +1,5 @@
-import type { CalcEntry, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
-import { makeFaceBC } from '../defaults';
+import type { CalcEntry, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
+import { defaultOptimizerSettings, defaultStageSettings, makeFaceBC } from '../defaults';
 
 export function syntheticProject(): ProjectInput {
   const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]);
@@ -29,6 +29,8 @@ export function syntheticProject(): ProjectInput {
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
     sensors: [],
     sensorSettings: { autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true },
+    stages: defaultStageSettings(),
+    optimizer: defaultOptimizerSettings(),
   };
 }
 
@@ -75,7 +77,51 @@ export function syntheticResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento')
       { id: 'maxDifferential', label: 'Diferencial', value: 8, limit: 19, pass: true, atTimeH: 1 },
       { id: 'crackIndex', label: 'Índice de fisuración', value: 1.8, limit: 1.45, pass: true, atTimeH: 1 },
     ],
+    stagePeaks: [{ stage: 0, name: 'Vaciado único', temperature: 35, timeH: 1 }],
     sensorSeries: syntheticSensors().map((sn, i) => ({ sensorId: sn.id, temperature: [25, 30 + i, 28 + i] })),
     calcLog,
+  };
+}
+
+/** Proyecto sintético con 3 capas de 0.5 m (bbox 1×1×1: [0,0.5), [0.5,1) y una más fina), cada 48 h. */
+export function stagedProject(): ProjectInput {
+  const p = syntheticProject();
+  p.stages = {
+    mode: 'capas',
+    liftHeight: 0.5,
+    liftIntervalH: 48,
+    stages: [
+      { id: 'capa-1', name: 'Capa 1', placementTimeH: 0, placementTemperature: 25, zMin: 0, zMax: 0.5 },
+      { id: 'capa-2', name: 'Capa 2', placementTimeH: 48, placementTemperature: 25, zMin: 0.5, zMax: 1 },
+    ],
+  };
+  return p;
+}
+
+export function stagedResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento'): ScenarioResult {
+  const r = syntheticResult(scenario);
+  r.stagePeaks = [
+    { stage: 0, name: 'Capa 1', temperature: 51.2, timeH: 40 },
+    { stage: 1, name: 'Capa 2', temperature: 47.8, timeH: 90 },
+  ];
+  return r;
+}
+
+
+export function syntheticOptimizer(withBest = true): OptimizerResult {
+  const mk = (i: number, over: Partial<OptimizerCandidate>): OptimizerCandidate => ({
+    id: `c${i}`, spacing: 1, flowLpm: 25, inletTemperature: 18, circuitMode: 'perLayer', insulationR: 0, placementTemperature: 25,
+    pipeLength: 100 + 10 * i, nCircuits: 2, Tmax: 66 - i, dTmax: 15, IcrMin: 1.6, pass: true, governing: 'maxTemperature', violation: -0.05,
+    cost: 1000 + 100 * i, costBreakdown: { pipe: 400, insulation: 0, chilling: 100, precooling: 0 }, verified: i < 3, ...over,
+  });
+  const candidates = Array.from({ length: 12 }, (_, i) => mk(i, i >= 8 ? { pass: false, Tmax: 75 - i, violation: 0.07, governing: 'maxDifferential' } : {}));
+  return {
+    candidates,
+    best: withBest ? candidates[0] : null,
+    closest: withBest ? null : candidates[8],
+    baseline: { Tmax: 72, dTmax: 21, IcrMin: 1.2 },
+    evaluations: 15,
+    elapsedS: 42,
+    recommendations: ['Aumentar el aislamiento de superficie.', 'Reducir la T de colocación.'],
   };
 }

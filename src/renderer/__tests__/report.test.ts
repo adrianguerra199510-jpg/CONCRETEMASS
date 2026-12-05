@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import katex from 'katex';
 import { buildReportHtml } from '../report/report';
-import { syntheticProject, syntheticResult, withSensors } from './fixtures';
+import { stagedProject, stagedResult, syntheticOptimizer, syntheticProject, syntheticResult, withSensors } from './fixtures';
+import { applyCandidate } from '../../core/optimizer';
+import { applyCandidateToProject } from '../optimizerUi';
 
 describe('buildReportHtml', () => {
   const html = buildReportHtml(
@@ -56,6 +58,73 @@ describe('buildReportHtml', () => {
       expect(h).toContain('L = 1.00 m');
       expect(h).toContain('B = 1.00 m');
       expect(h).toContain('H = 1.00 m');
+    });
+  });
+  it('sin etapas ni optimizador no incluye esas secciones', () => {
+    expect(html).not.toContain('Etapas de vaciado');
+    expect(html).not.toContain('Optimización del sistema de enfriamiento');
+  });
+  describe('con etapas de vaciado', () => {
+    const h = buildReportHtml(stagedProject(), { sinEnfriamiento: stagedResult('sinEnfriamiento'), conEnfriamiento: stagedResult('conEnfriamiento') });
+    it('contiene la sección, la tabla y la elevación SVG con capas acotadas y horas', () => {
+      expect(h).toContain('4. Etapas de vaciado');
+      expect(h).toContain('5. Hipótesis y limitaciones');
+      expect(h).toContain('Tabla de etapas');
+      expect(h).toContain('Elevación de etapas de vaciado');
+      expect((h.match(/<svg /g) ?? []).length).toBe(1);
+      expect(h).toContain('Capa 1 · e = 0.50 m');
+      expect(h).toContain('Capa 2 · e = 0.50 m');
+      expect(h).toContain('t = 48 h');
+      expect(h).toContain('51.2'); // pico de la capa 1
+    });
+    it('numeración coherente con termocuplas', () => {
+      const h2 = buildReportHtml(withSensors(stagedProject()), { sinEnfriamiento: stagedResult('sinEnfriamiento') });
+      expect(h2).toContain('4. Etapas de vaciado');
+      expect(h2).toContain('5. Plan de instrumentación con termocuplas');
+      expect(h2).toContain('5.1 Criterio de ubicación');
+      expect(h2).toContain('6. Hipótesis y limitaciones');
+    });
+  });
+  describe('con optimizador', () => {
+    const r = syntheticOptimizer();
+    const h = buildReportHtml(syntheticProject(), { sinEnfriamiento: syntheticResult('sinEnfriamiento') }, {}, r);
+    it('contiene la sección, el rango, las fórmulas de costo y la tabla top 10', () => {
+      expect(h).toContain('4. Optimización del sistema de enfriamiento');
+      expect(h).toContain('Rango explorado');
+      expect(h).toContain('Modelo de costos');
+      expect(h).toContain('class="katex');
+      expect(h).toContain('annotation encoding="application/x-tex">C_{enf}');
+      const t = h.slice(h.indexOf('<table class="grid opt">'), h.indexOf('</table>', h.indexOf('<table class="grid opt">')));
+      expect((t.match(/<tr><td>\d+<\/td>/g) ?? []).length).toBe(10);
+      expect(t).toContain('CUMPLE');
+    });
+    it('incluye diseño elegido, justificación, recomendaciones y dispersión', () => {
+      expect(h).toContain('Diseño elegido');
+      expect(h).toContain('menor costo');
+      expect(h).toContain('Aumentar el aislamiento de superficie.');
+      expect((h.match(/<svg /g) ?? []).length).toBe(1);
+      expect(h).toContain('5. Hipótesis y limitaciones');
+    });
+    it('sin candidato que cumpla presenta el más cercano', () => {
+      const h2 = buildReportHtml(syntheticProject(), {}, {}, syntheticOptimizer(false));
+      expect(h2).toContain('Ningún candidato cumple');
+    });
+  });
+  describe('aplicar candidato', () => {
+    it('coincide con core/optimizer.applyCandidate (insulación, T colocación y etapas)', () => {
+      const p = stagedProject();
+      p.cooling.enabled = false;
+      const c = { ...syntheticOptimizer().candidates[0], insulationR: 0.5, placementTemperature: 20, spacing: 0.75, flowLpm: 40, inletTemperature: 12, circuitMode: 'series' as const };
+      const a = applyCandidateToProject(p, c);
+      const b = applyCandidate(p, c);
+      expect(a.cooling).toEqual(b.cooling);
+      expect(a.faces).toEqual(b.faces);
+      expect(a.stages).toEqual(b.stages);
+      expect(a.placementTemperature).toBe(20);
+      expect(a.stages.stages.map((s) => s.placementTemperature)).toEqual([20, 20]);
+      expect(a.cooling.enabled).toBe(true);
+      const top = a.faces.find((f) => f.face === '+z')!;
+      expect(top).toMatchObject({ insulationR: 0.6, insulationRemovalH: Infinity });
     });
   });
 });

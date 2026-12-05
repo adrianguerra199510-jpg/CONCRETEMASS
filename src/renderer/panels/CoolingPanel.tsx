@@ -3,6 +3,7 @@ import type { FaceId } from '../../shared/types';
 import { voxelize } from '../../core/voxelize';
 import { generatePipeLayout } from '../../core/pipeLayout';
 import { placeSensors } from '../../core/sensors';
+import { assignStages } from '../../core/stages';
 import { FACE_IDS, FACE_LABELS } from '../defaults';
 import { useProjectActions, useStore } from '../store';
 import { CheckField, NumField, SelectField, Section } from './fields';
@@ -16,20 +17,22 @@ const faceOptions = FACE_IDS.map((f) => ({ value: f, label: FACE_LABELS[f] }));
  */
 export function usePipePreview() {
   const { state, dispatch } = useStore();
-  const { bodies, soil, settings, cooling, faces, sensorSettings } = state.project;
-  const key = JSON.stringify([soil, settings.dx, cooling.enabled, cooling.layout, faces, sensorSettings, state.sensorNonce]);
+  const { bodies, soil, settings, cooling, faces, sensorSettings, stages, placementTemperature } = state.project;
+  const key = JSON.stringify([soil, settings.dx, cooling.enabled, cooling.layout, faces, sensorSettings, state.sensorNonce, stages, placementTemperature]);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       const sel = bodies.filter((b) => b.selected);
       if (sel.length === 0 || !(settings.dx > 0)) {
-        dispatch({ type: 'preview/set', circuits: [], length: 0 });
+        dispatch({ type: 'preview/set', circuits: [], length: 0, stages: [] });
         if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: [] });
         return;
       }
       try {
         const grid = voxelize(sel, settings.dx, soil);
+        // Etapas efectivas (llena grid.stageOf): el trazado y las termocuplas de la vista previa son por etapa, como en el análisis.
+        const eff = assignStages(grid, sel, state.project);
         const circuits = cooling.enabled ? generatePipeLayout(grid, cooling.layout) : [];
         let length = 0;
         for (const c of circuits)
@@ -38,10 +41,10 @@ export function usePipePreview() {
             const b = c.points[i];
             length += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
           }
-        dispatch({ type: 'preview/set', circuits, length });
+        dispatch({ type: 'preview/set', circuits, length, stages: eff });
         if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: placeSensors(grid, faces, circuits, sensorSettings) });
       } catch {
-        dispatch({ type: 'preview/set', circuits: [], length: 0 });
+        dispatch({ type: 'preview/set', circuits: [], length: 0, stages: [] });
       }
     }, 300);
     return () => window.clearTimeout(timer.current);

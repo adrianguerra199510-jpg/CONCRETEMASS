@@ -42,4 +42,47 @@ describe('serialización de proyecto', () => {
     expect(q.sensors).toEqual([]);
     expect(q.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
   });
+  describe('versión 3 (etapas y optimizador)', () => {
+    it('escribe version 3', () => {
+      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(3);
+    });
+    it('migra proyectos v2 sin stages/optimizer con los valores por defecto de §5', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      delete p.stages;
+      delete p.optimizer;
+      const json = serializeProject(p as never).replace('"version":3', '"version":2');
+      const q = deserializeProject(json);
+      expect(q.stages).toEqual({ mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 });
+      expect(q.optimizer.spacings).toEqual([0.75, 1, 1.25]);
+      expect(q.optimizer.flows).toEqual([15, 25, 40]);
+      expect(q.optimizer.inletTemperatures).toEqual([12, 18, 24]);
+      expect(q.optimizer.circuitModes).toEqual(['perLayer']);
+      expect(q.optimizer.insulationOptions).toEqual([0, 0.5]);
+      expect(q.optimizer.placementTemperatures).toEqual([25, 20]);
+      expect(q.optimizer.costs).toEqual({ pipePerM: 4, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
+      expect(q.optimizer).toMatchObject({ screeningDx: 0.375, screeningDtH: 1, verifyTop: 3 });
+    });
+    it('ida y vuelta conserva etapas y optimizador editados', () => {
+      const p = syntheticProject();
+      p.stages = {
+        mode: 'capas', liftHeight: 0.5, liftIntervalH: 48,
+        stages: [
+          { id: 's1', name: 'Capa 1', placementTimeH: 0, placementTemperature: 25, zMin: 0, zMax: 0.5 },
+          { id: 's2', name: 'Capa 2', placementTimeH: 48, placementTemperature: 22, zMin: 0.5, zMax: 1 },
+        ],
+      };
+      p.optimizer = { ...p.optimizer, spacings: [0.9], flows: [30, 35] };
+      const q = deserializeProject(serializeProject(p));
+      expect(q.stages).toEqual(p.stages);
+      expect(q.optimizer).toEqual(p.optimizer);
+    });
+    it('completa campos faltantes de un optimizador parcial', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      p.optimizer = { spacings: [1], costs: { pipePerM: 9 } };
+      const q = deserializeProject(serializeProject(p as never));
+      expect(q.optimizer.spacings).toEqual([1]);
+      expect(q.optimizer.costs).toEqual({ pipePerM: 9, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
+      expect(q.optimizer.flows).toEqual([15, 25, 40]);
+    });
+  });
 });

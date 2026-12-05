@@ -5,7 +5,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, Sensor, Vec3, VoxelGrid } from '../../shared/types';
-import { CELL_AIR, CELL_SOIL } from '../../shared/types';
+import { CELL_AIR, CELL_SOIL, NO_STAGE } from '../../shared/types';
+import { sliceLoops, triangulateLoops } from './capSlice';
 import { temperatureColor } from './colormap';
 import { conditionColor } from '../faceUi';
 import { ROLE_COLORS } from '../sensorUi';
@@ -18,6 +19,49 @@ const AXES: Axis[] = ['x', 'y', 'z'];
 const AX_IDX: Record<Axis, number> = { x: 0, y: 1, z: 2 };
 const CAP_RES = 256; // px del lado mayor de la textura de la tapa
 const PIPE_BLUE = new THREE.Color(0x2f80ed);
+
+/** Etapa de vaciado para el visor (orden = índice de etapa de la malla). */
+export interface ViewerStage {
+  name: string;
+  placementTimeH: number;
+  /** Color CSS al colorear por etapa. */
+  color: string;
+  /** Modo capas: rango de cotas [zMin, zMax) del modelo (m). */
+  zMin?: number;
+  zMax?: number;
+  /** Modo elementos: ids de los cuerpos de la etapa. */
+  bodyIds?: string[];
+  /** Modo elementos: etapa que recibe los cuerpos no listados. */
+  implicit?: boolean;
+}
+export interface ViewerStages {
+  mode: 'capas' | 'elementos';
+  stages: ViewerStage[];
+}
+
+interface BodyRec {
+  id: string;
+  selected: boolean;
+  geo: THREE.BufferGeometry;
+  edgesGeo: THREE.BufferGeometry;
+  mesh: THREE.Mesh;
+  lines: THREE.LineSegments;
+  bbox: BBox;
+  positions: Float32Array;
+  indices: Uint32Array;
+}
+
+interface StageRec {
+  stage: number;
+  meshes: THREE.Mesh[];
+  outlines: THREE.LineSegments[];
+  caps: { mesh: THREE.Mesh; nbr: number }[];
+  mat: THREE.MeshStandardMaterial;
+  capMat: THREE.MeshStandardMaterial;
+  planes: THREE.Plane[];
+  /** Geometrías propias (tapas y cajas de contorno) a liberar. */
+  owned: (THREE.Mesh | THREE.LineSegments)[];
+}
 
 interface SectionState {
   enabled: boolean;
@@ -63,6 +107,7 @@ export class ThermalViewer {
   private matUnsel: THREE.MeshStandardMaterial;
   private edgeSel: THREE.LineBasicMaterial;
   private edgeUnsel: THREE.LineBasicMaterial;
+  private edgeGhost: THREE.LineBasicMaterial;
   private opacity = 1;
   private bbox: BBox = { min: [0, 0, 0], max: [1, 1, 1] };
   private hasBodies = false;
@@ -71,6 +116,16 @@ export class ThermalViewer {
   private waterTemps: Float32Array[] | null = null;
   private waterRange: [number, number] = [0, 1];
   private inletOutlet: { inlet: FaceId; outlet: FaceId; bbox: BBox } | null = null;
+
+  // Etapas de vaciado
+  private stageGroup = new THREE.Group();
+  private stageCfg: ViewerStages | null = null;
+  private stageTime: number | null = null;
+  private colorByStage = false;
+  private bodyRecs: BodyRec[] = [];
+  private stageRecs: StageRec[] = [];
+  private placed: boolean[] = [];
+  private activeSection: THREE.Plane[] = [];
 
   // Condiciones de cara, resaltado y termocuplas
   private bodyGeos: { geo: THREE.BufferGeometry; selected: boolean }[] = [];
@@ -178,10 +233,12 @@ export class ThermalViewer {
     this.matUnsel.color.set(0xe6e7ea);
     this.edgeSel = new THREE.LineBasicMaterial({ color: 0x4a4f57, transparent: true });
     this.edgeUnsel = new THREE.LineBasicMaterial({ color: 0x8a8f98, transparent: true });
+    this.edgeGhost = new THREE.LineBasicMaterial({ color: 0x6b7480, transparent: true, opacity: 0.4, depthWrite: false });
 
     this.concreteGroup.renderOrder = 1;
     this.sensorGroup.renderOrder = 11;
-    this.scene.add(this.concreteGroup, this.pipeGroup, this.arrowGroup, this.capGroup, this.sensorGroup);
+    this.stageGroup.renderOrder = 1;
+    this.scene.add(this.concreteGroup, this.stageGroup, this.pipeGroup, this.arrowGroup, this.capGroup, this.sensorGroup);
 
     this.buildGizmo();
     this.applyOpacity();
@@ -211,6 +268,7 @@ export class ThermalViewer {
       });
     }
     this.bodyGeos = [];
+    this.bodyRecs = [];
     const bb = new THREE.Box3();
     for (const b of bodies) {
       const g = new THREE.BufferGeometry();
@@ -227,6 +285,7 @@ export class ThermalViewer {
       const lines = new THREE.LineSegments(edges, b.selected ? this.edgeSel : this.edgeUnsel);
       lines.renderOrder = 1;
       this.concreteGroup.add(mesh, lines);
+      this.bodyRecs.push({ id: b.id, selected: b.selected, geo: flat, edgesGeo: edges, mesh, lines, bbox: b.bbox, positions: b.positions, indices: b.indices });
       bb.expandByPoint(new THREE.Vector3(...b.bbox.min));
       bb.expandByPoint(new THREE.Vector3(...b.bbox.max));
     }
@@ -244,6 +303,7 @@ export class ThermalViewer {
     this.recolorBodies();
     this.rebuildSensors();
     this.rebuildHighlight();
+    this.rebuildStages();
     this.fitToModel(had);
     this.markDirty();
   }
@@ -258,6 +318,28 @@ export class ThermalViewer {
   /** Tiñe los triángulos del concreto según la condición de su orientación dominante. */
   setColorByCondition(on: boolean): void {
     this.colorByCondition = on;
+    this.recolorBodies();
+    this.markDirty();
+  }
+
+  /**
+   * Etapas de vaciado (null = vaciado único). Con más de una etapa, el concreto se dibuja por etapa:
+   * capas = cuerpo recortado con dos planos de clipping por capa (+ tapas); elementos = cuerpo completo según su etapa.
+   */
+  setStages(cfg: ViewerStages | null): void {
+    this.stageCfg = cfg;
+    this.rebuildStages();
+  }
+
+  /** Instante del snapshot (h): las etapas aún no colocadas solo muestran su contorno tenue. null = todo visible. */
+  setStageTime(timeH: number | null): void {
+    this.stageTime = timeH;
+    this.updateStageVisibility();
+  }
+
+  /** Colorea el concreto por etapa (prioridad sobre el color por condición). */
+  setColorByStage(on: boolean): void {
+    this.colorByStage = on;
     this.recolorBodies();
     this.markDirty();
   }
@@ -293,7 +375,7 @@ export class ThermalViewer {
   }
 
   private recolorBodies() {
-    const on = this.colorByCondition && !!this.faceBCs;
+    const on = this.colorByCondition && !!this.faceBCs && !this.colorByStage;
     this.matSel.color.set(on ? 0xffffff : 0xd2d4d8);
     this.matSel.emissive.set(on ? 0x505050 : 0x000000); // aclara las caras en sombra para distinguir los colores
     const tmp = new THREE.Color();
@@ -314,6 +396,156 @@ export class ThermalViewer {
       col.needsUpdate = true;
     }
     this.matSel.needsUpdate = true;
+    this.styleStageMats();
+  }
+
+  // ───────────────────────────── Etapas de vaciado ─────────────────────────────
+
+  private clearStageObjs() {
+    for (const r of this.stageRecs) {
+      for (const o of r.owned) o.geometry.dispose();
+      r.mat.dispose();
+      r.capMat.dispose();
+    }
+    this.stageGroup.clear();
+    this.stageRecs = [];
+  }
+
+  private rebuildStages() {
+    this.clearStageObjs();
+    const cfg = this.stageCfg;
+    const staged = !!cfg && cfg.stages.length > 1 && this.bodyRecs.some((b) => b.selected);
+    for (const b of this.bodyRecs) {
+      if (!b.selected) continue;
+      b.mesh.visible = !staged;
+      b.lines.visible = !staged;
+    }
+    if (staged && cfg) {
+      const bz0 = this.bbox.min[2];
+      const bz1 = this.bbox.max[2];
+      cfg.stages.forEach((st, si) => {
+        const mat = this.matSel.clone();
+        const capMat = this.matSel.clone();
+        mat.side = THREE.DoubleSide;
+        capMat.side = THREE.DoubleSide;
+        const rec: StageRec = { stage: si, meshes: [], outlines: [], caps: [], mat, capMat, planes: [], owned: [] };
+        if (cfg.mode === 'capas') {
+          const lo = (st.zMin ?? bz0 - 1) <= bz0 + 1e-6 ? bz0 - 1 : (st.zMin as number);
+          const hi = (st.zMax ?? bz1 + 1) >= bz1 - 1e-6 ? bz1 + 1 : (st.zMax as number);
+          rec.planes = [new THREE.Plane(new THREE.Vector3(0, 0, 1), -lo), new THREE.Plane(new THREE.Vector3(0, 0, -1), hi)];
+          const nbrOf = (side: 'bottom' | 'top'): number =>
+            cfg.stages.findIndex((o, k) => k !== si && (side === 'top' ? Math.abs((o.zMin ?? NaN) - (st.zMax ?? NaN)) < 1e-6 : Math.abs((o.zMax ?? NaN) - (st.zMin ?? NaN)) < 1e-6));
+          for (const b of this.bodyRecs) {
+            if (!b.selected) continue;
+            const zl = Math.max(st.zMin ?? -Infinity, b.bbox.min[2]);
+            const zh = Math.min(st.zMax ?? Infinity, b.bbox.max[2]);
+            if (zh - zl < 1e-6) continue;
+            const m = new THREE.Mesh(b.geo, mat);
+            m.renderOrder = 1;
+            rec.meshes.push(m);
+            // contorno: caja del cuerpo recortada a la capa
+            const sz = [b.bbox.max[0] - b.bbox.min[0], b.bbox.max[1] - b.bbox.min[1], zh - zl];
+            const box = new THREE.EdgesGeometry(new THREE.BoxGeometry(sz[0], sz[1], sz[2]));
+            const ln = new THREE.LineSegments(box, this.edgeSel);
+            ln.position.set((b.bbox.min[0] + b.bbox.max[0]) / 2, (b.bbox.min[1] + b.bbox.max[1]) / 2, (zl + zh) / 2);
+            ln.renderOrder = 1;
+            rec.outlines.push(ln);
+            rec.owned.push(ln);
+            // tapas en los planos interiores de la capa
+            for (const [side, c, interior] of [
+              ['bottom', zl, zl > b.bbox.min[2] + 1e-6],
+              ['top', zh, zh < b.bbox.max[2] - 1e-6],
+            ] as const) {
+              if (!interior) continue;
+              const tri = triangulateLoops(sliceLoops(b.positions, b.indices, c), c);
+              if (!tri.indices.length) continue;
+              const g = new THREE.BufferGeometry();
+              g.setAttribute('position', new THREE.BufferAttribute(tri.positions, 3));
+              const nrm = new Float32Array(tri.positions.length);
+              const col = new Float32Array(tri.positions.length).fill(1);
+              for (let i = 2; i < nrm.length; i += 3) nrm[i] = 1;
+              g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+              g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+              g.setIndex(tri.indices);
+              const cm = new THREE.Mesh(g, capMat);
+              cm.renderOrder = 1;
+              rec.caps.push({ mesh: cm, nbr: nbrOf(side) });
+              rec.owned.push(cm);
+            }
+          }
+        } else {
+          const implicitIdx = cfg.stages.findIndex((x) => x.implicit);
+          for (const b of this.bodyRecs) {
+            if (!b.selected) continue;
+            const listed = cfg.stages.findIndex((x) => x.bodyIds?.includes(b.id));
+            const mine = listed >= 0 ? listed : implicitIdx >= 0 ? implicitIdx : 0;
+            if (mine !== si) continue;
+            const m = new THREE.Mesh(b.geo, mat);
+            m.renderOrder = 1;
+            rec.meshes.push(m);
+            const ln = new THREE.LineSegments(b.edgesGeo, this.edgeSel);
+            ln.renderOrder = 1;
+            rec.outlines.push(ln);
+          }
+        }
+        this.stageGroup.add(...rec.meshes, ...rec.outlines, ...rec.caps.map((c) => c.mesh));
+        this.stageRecs.push(rec);
+      });
+    }
+    this.applyOpacity();
+    this.styleStageMats();
+    this.applyStageClips();
+    this.updateStageVisibility();
+    this.markDirty();
+  }
+
+  /** Color de las etapas: por etapa (prioridad), por condición (vértices) o gris concreto. */
+  private styleStageMats() {
+    const cfg = this.stageCfg;
+    const condOn = this.colorByCondition && !!this.faceBCs && !this.colorByStage;
+    for (const r of this.stageRecs) {
+      const sc = this.colorByStage && cfg ? new THREE.Color(cfg.stages[r.stage].color) : null;
+      for (const m of [r.mat, r.capMat]) {
+        m.color.set(sc ?? (condOn ? 0xffffff : 0xd2d4d8));
+        m.emissive.set(sc ? 0x303030 : condOn ? 0x505050 : 0x000000);
+        m.needsUpdate = true;
+      }
+    }
+  }
+
+  /** Visibilidad por tiempo: colocada = malla + contorno sólido; no colocada = solo contorno tenue (ARQUITECTURA §4.2). */
+  private updateStageVisibility() {
+    const cfg = this.stageCfg;
+    const t = this.stageTime;
+    this.placed = cfg ? cfg.stages.map((s) => t === null || s.placementTimeH <= t + 1e-9) : [];
+    for (const r of this.stageRecs) {
+      const pl = this.placed[r.stage];
+      for (const m of r.meshes) m.visible = pl;
+      for (const l of r.outlines) l.material = pl ? this.edgeSel : this.edgeGhost;
+      // La tapa de una capa solo se ve si la capa vecina (al otro lado del plano) aún no está colocada
+      for (const c of r.caps) c.mesh.visible = pl && c.nbr >= 0 && !this.placed[c.nbr];
+    }
+    // Tuberías de etapas aún no colocadas: ocultas
+    for (const p of this.pipes) {
+      const stage = this.circuits[(p.mesh.userData as { circuitIndex: number }).circuitIndex]?.stage;
+      p.mesh.visible = stage === undefined || this.placed.length === 0 || this.placed[stage] !== false;
+    }
+    for (const a of AXES) this.capDirty[a] = true;
+    this.markDirty();
+  }
+
+  private setClip(m: THREE.Material, planes: THREE.Plane[]) {
+    const prev = m.clippingPlanes?.length ?? 0;
+    m.clippingPlanes = planes.length ? planes : null;
+    if (prev !== planes.length) m.needsUpdate = true;
+  }
+
+  private applyStageClips() {
+    for (const r of this.stageRecs) {
+      this.setClip(r.mat, [...r.planes, ...this.activeSection]);
+      this.setClip(r.capMat, this.activeSection);
+    }
+    this.setClip(this.edgeGhost, this.activeSection);
   }
 
   private rebuildHighlight() {
@@ -381,6 +613,7 @@ export class ThermalViewer {
   setWireframe(on: boolean): void {
     this.matSel.wireframe = on;
     this.matUnsel.wireframe = on;
+    for (const r of this.stageRecs) r.mat.wireframe = on;
     this.markDirty();
   }
 
@@ -487,6 +720,8 @@ export class ThermalViewer {
     disposeTree(this.scene);
     disposeTree(this.gizmoScene);
     for (const a of AXES) this.caps[a]?.tex?.dispose();
+    this.clearStageObjs();
+    this.edgeGhost.dispose();
     this.matSel.dispose();
     this.matUnsel.dispose();
     this.highlightMesh = null;
@@ -676,6 +911,15 @@ export class ThermalViewer {
     }
     this.edgeSel.opacity = Math.max(0.35, o);
     this.edgeUnsel.opacity = Math.max(0.2, o * 0.5);
+    for (const r of this.stageRecs) {
+      for (const m of [r.mat, r.capMat]) {
+        m.opacity = o;
+        m.transparent = transparent;
+        m.depthWrite = !transparent;
+        m.wireframe = this.matSel.wireframe;
+        m.needsUpdate = true;
+      }
+    }
   }
 
   // ───────────────────────────── Tuberías ─────────────────────────────
@@ -719,6 +963,7 @@ export class ThermalViewer {
       (mesh.userData as { circuitIndex: number }).circuitIndex = this.circuits.indexOf(c);
     }
     this.recolorPipes();
+    this.updateStageVisibility();
   }
 
   private recolorPipes() {
@@ -814,12 +1059,10 @@ export class ThermalViewer {
         byAxis[a] = pl;
       }
     }
-    const setClip = (m: THREE.Material, planes: THREE.Plane[]) => {
-      const prev = m.clippingPlanes?.length ?? 0;
-      m.clippingPlanes = planes.length ? planes : null;
-      if (prev !== planes.length) m.needsUpdate = true;
-    };
+    const setClip = (m: THREE.Material, planes: THREE.Plane[]) => this.setClip(m, planes);
+    this.activeSection = active;
     for (const m of [this.matSel, this.matUnsel, this.edgeSel, this.edgeUnsel]) setClip(m, active);
+    this.applyStageClips();
     for (const a of AXES) {
       const s = this.sections[a];
       const cap = this.caps[a];
@@ -980,6 +1223,11 @@ export class ThermalViewer {
     const m0 = mask[idx0];
     if (m0 === CELL_AIR) return { kind: 0, t: NaN };
     const kind = m0 === CELL_SOIL ? 2 : 1;
+    // Celdas de etapas aún no colocadas en el instante del snapshot: no son concreto
+    if (kind === 1 && g.stageOf && this.placed.length > 1) {
+      const st = g.stageOf[idx0];
+      if (st !== NO_STAGE && st < this.placed.length && !this.placed[st]) return { kind: 0, t: NaN };
+    }
     const T = this.field;
     if (!T) return { kind, t: NaN };
     const gx = fx - 0.5;
@@ -1089,8 +1337,9 @@ export class ThermalViewer {
     const meshes: THREE.Mesh[] = [];
     this.concreteGroup.traverse((o) => {
       const m = o as THREE.Mesh;
-      if (m.isMesh && m.material === this.matSel) meshes.push(m);
+      if (m.isMesh && m.material === this.matSel && m.visible) meshes.push(m);
     });
+    for (const r of this.stageRecs) for (const m of r.meshes) if (m.visible) meshes.push(m);
     const hit = this.raycaster.intersectObjects(meshes, false)[0];
     if (!hit || !hit.face) return;
     const n = hit.face.normal.clone();

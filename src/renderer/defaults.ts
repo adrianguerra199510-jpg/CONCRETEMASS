@@ -1,5 +1,5 @@
 /** Proyecto por defecto (docs/ARQUITECTURA.md §5) y presets de mezcla. */
-import type { FaceBC, FaceId, MixDesign, ProjectInput, SensorSettings } from '../shared/types';
+import type { FaceBC, FaceId, MixDesign, OptimizerSettings, ProjectInput, SensorSettings, StageSettings } from '../shared/types';
 import { FORMWORK_PRESETS } from '../shared/types';
 import { makeBox } from '../core/box';
 
@@ -71,6 +71,27 @@ export const DEFAULT_SENSOR_SETTINGS: SensorSettings = {
   includeBottom: true,
   includeWater: true,
 };
+
+/** Etapas de vaciado por defecto (§5): vaciado único; generador de capas de 1.25 m cada 72 h. */
+export function defaultStageSettings(): StageSettings {
+  return { mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 };
+}
+
+/** Optimizador por defecto (§5). Costos unitarios en $ (supuestos de partida; ajustar a precios del proyecto). */
+export function defaultOptimizerSettings(): OptimizerSettings {
+  return {
+    spacings: [0.75, 1.0, 1.25],
+    flows: [15, 25, 40],
+    inletTemperatures: [12, 18, 24],
+    circuitModes: ['perLayer'],
+    insulationOptions: [0, 0.5],
+    placementTemperatures: [25, 20],
+    costs: { pipePerM: 4, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 },
+    screeningDx: 0.375,
+    screeningDtH: 1.0,
+    verifyTop: 3,
+  };
+}
 
 /** FaceBC completo con valores por defecto (sin aislamiento, sin retiro, T de contacto = 22 °C). */
 export function makeFaceBC(face: FaceId, over: Partial<FaceBC> = {}): FaceBC {
@@ -150,5 +171,7 @@ export function createDefaultProject(): ProjectInput {
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
     sensors: [],
     sensorSettings: { ...DEFAULT_SENSOR_SETTINGS },
+    stages: defaultStageSettings(),
+    optimizer: defaultOptimizerSettings(),
   };
 }
