@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { importIfc } from '../../ifc/importIfc';
 import { CELL_CONCRETE, type ConcreteBody, type PipeCircuit, type PipeLayoutParams, type SoilProps, type Vec3, type VoxelGrid } from '../../shared/types';
 import { makeBox } from '../box';
-import { concreteDistance, generatePipeLayout, validatePipeLayout } from '../pipeLayout';
+import { concreteDistance, generatePipeLayout, generatePipeLayoutDetailed, validatePipeLayout } from '../pipeLayout';
 import { placeSensors } from '../sensors';
 import { makeHollowBox, makePrism, makeTruncatedPyramid, meshVolume } from '../shapes';
 import { assignStages, makeLiftStages } from '../stages';
@@ -97,9 +97,10 @@ describe('generatePipeLayout sobre la máscara', () => {
       expect(pts[0][0]).toBeCloseTo(-0.5, 9); // 0.5 m fuera de la cara real −x
       expect(pts[pts.length - 1][0]).toBeCloseTo(8.5, 9);
       const inner = pts.filter((p) => cellAt(g, p) === CELL_CONCRETE); // el rodeo de salida (par 2 ptos) queda fuera
-      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].filter((y) => Math.abs(y - Math.round(y - 0.5) - 0.5) < 1e-6).sort((p, q) => p - q); // líneas (la conexión interior a la salida va en el centro del hueco entre líneas)
-      expect(ys.length).toBe(6);
-      for (let i = 1; i < ys.length; i++) expect(ys[i] - ys[i - 1]).toBeCloseTo(1.0, 9);
+      // entrada -x / salida +x (caras opuestas): nº impar de líneas, espaciamiento reducido 5/6 para terminar del lado de la salida
+      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].sort((p, q) => p - q);
+      expect(ys.length).toBe(7);
+      for (let i = 1; i < ys.length; i++) expect(ys[i] - ys[i - 1]).toBeCloseTo(5 / 6, 5);
       for (const p of inner) { expect(p[0]).toBeGreaterThanOrEqual(0.5 - 1e-9); expect(p[0]).toBeLessThanOrEqual(7.5 + 1e-9); }
     }
     expect(cs[1].points[1][2] - cs[0].points[1][2]).toBeCloseTo(1.0, 9);
@@ -218,11 +219,10 @@ describe('generatePipeLayout sobre la máscara', () => {
     expect(new Set(s[0].points.slice(1, -1).map((p) => +p[2].toFixed(6))).size).toBe(2);
     const z = generatePipeLayout(g, { ...params, inletFace: '+z' });
     expectValid(g, z);
-    for (const c of z) {
-      expect(c.points[0][2]).toBeCloseTo(3.0, 9);
-      expect(c.points[0][0]).toBeCloseTo(c.points[1][0], 9);
-      expect(c.points[0][1]).toBeCloseTo(c.points[1][1], 9);
-    }
+    const top = z[z.length - 1]; // las capas inferiores no pueden subir sin cruzar: salen por otra cara
+    expect(top.points[0][2]).toBeCloseTo(3.0, 9);
+    expect(top.points[0][0]).toBeCloseTo(top.points[1][0], 9);
+    expect(top.points[0][1]).toBeCloseTo(top.points[1][1], 9);
     const y = generatePipeLayout(g, { ...params, runAxis: 'y', inletFace: '-y', outletFace: '+y' });
     expectValid(g, y);
     expect(y[0].points[0][1]).toBeCloseTo(-0.5, 9);
@@ -244,6 +244,23 @@ describe('generatePipeLayout sobre la máscara', () => {
     expect(Math.min(...Array.from(d).filter((v) => v > 0))).toBeCloseTo(dx, 9);
     expect(Math.max(...d)).toBeCloseTo(4 * dx, 9);
   });
+});
+
+describe('entradas/salidas en distintas caras y ejes (sin cruces, despeje dmin)', () => {
+  const g = grid([makeBox('Z', [8, 6, 2.5])]);
+  const faces = ['-x', '+x', '-y', '+y'] as const;
+  for (const runAxis of ['x', 'y'] as const)
+    for (const inletFace of faces)
+      for (const outletFace of faces)
+        for (const circuitMode of ['perLayer', 'series'] as const)
+          it(`runAxis ${runAxis}, ${inletFace} -> ${outletFace}, ${circuitMode}`, () => {
+            const q = { ...params, runAxis, inletFace, outletFace, circuitMode };
+            const r = generatePipeLayoutDetailed(g, q);
+            expectValid(g, r.circuits, q);
+            // entrada y salida ambas sobre el eje de apilado: el barrido las deja en lados opuestos (perLayer) o según la paridad del nº de capas (series); si no coinciden, se avisa y se desplaza, nunca se cruza
+            const bAxis = runAxis === 'x' ? 'y' : 'x';
+            if (inletFace[1] !== bAxis || outletFace[1] !== bAxis || (circuitMode === 'perLayer' && inletFace !== outletFace)) expect(r.warnings).toEqual([]);
+          });
 });
 
 describe('placeSensors en formas no rectangulares', () => {

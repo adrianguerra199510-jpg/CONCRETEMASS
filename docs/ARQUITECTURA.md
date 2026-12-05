@@ -49,20 +49,28 @@ Algoritmo (válido para cualquier forma; unidades SI; recubrimiento según ACI 2
 2. **Capas**: cotas z cada `layerSpacing` centradas en el rango z factible (si no cabe más de una, una al centro; si la región es
    vacía, 0 circuitos y la UI avisa). En cada capa, líneas paralelas a `runAxis` cada `spacing`, centradas en el rango factible del
    eje perpendicular de ESA capa. En cada línea, cada intervalo factible contiguo de longitud ≥ 2·dx es un tramo (varios por línea si hay huecos).
-3. **Serpentín**: tramos ordenados por línea (sentido alternado). Entre tramos de líneas adyacentes: retorno ortogonal directo a una
-   coordenada común (se recortan ambos extremos) si el segmento queda en la región; si no, BFS 4-conexo en la rejilla 2D factible
-   (reconstrucción con preferencia de seguir recto, polilínea ortogonal con colineales fusionados), evitando los tramos con margen
-   ~spacing/2 (si no hay camino con margen se relaja). Sin camino ⇒ circuito nuevo (ids consecutivos).
-4. **series**: capas consecutivas unidas por subida vertical (columna factible + camino 2D en la capa destino, o BFS 3D); si no hay, circuito nuevo.
-5. **Stubs**: el primer punto es el extremo del tramo del lado de `inletFace` (el último, el de `outletFace`). El stub es UN segmento recto
-   en la dirección de la normal que atraviesa el concreto y termina `stubLength` fuera de la superficie real (primera celda del
-   exterior conectado con el borde de la malla; los huecos internos no cuentan como exterior). Si choca con otra tubería (< spacing/2 o 0.5 m)
-   se desplaza el punto de salida a lo largo del tramo. Si el tramo termina en el lado opuesto a la cara de salida (paridad), se conecta POR DENTRO de la región
-   (BFS 2D en la capa, evitando tramos) hasta la celda libre más cercana a la cara y desde ahí sale el stub recto; nunca se rodea por fuera.
-   Fuera del concreto solo existen los dos stubs rectos (≤ stubLength cada uno).
+3. **Planificación del sentido y del nº de líneas** (el serpentín empieza del lado de la entrada y termina del lado de la salida, sin remiendos):
+   (a) con entrada o salida sobre el eje perpendicular a los tramos (eje de apilado), las líneas se barren desde la cara de entrada hacia la de salida
+   (en series, el sentido de la primera capa depende de la paridad del nº de capas); (b) con entrada y salida sobre el eje de los tramos, el nº de líneas
+   de la capa se ajusta a la paridad requerida (impar si las caras son opuestas, par si es la misma, y en series solo en la última capa) cambiando el
+   espaciamiento efectivo: se prefiere reducirlo (n+1 líneas, espaciamiento R/n) y nunca se aumenta más de 10 % (n−1 líneas); p. ej. zapata 8×6 con
+   cover 0.5 y spacing 1: 6 líneas → 7 líneas a 0.833 m; (c) con caras adyacentes se combinan (a) y (b).
+4. **Serpentín**: tramos ordenados por línea (sentido alternado). Despeje mínimo entre ejes no adyacentes dmin = max(0.5·spacing, 3·D_o, 0.15 m).
+   Entre líneas adyacentes: retorno ortogonal directo a una coordenada común (se recortan ambos extremos) si queda en la región y a ≥ dmin de los demás
+   tramos; si no, BFS 4-conexo con restricción DURA de despeje (celdas a < dmin de cualquier tramo prohibidas, salvo partida/llegada). Si un tramo no es
+   alcanzable, se prueba con los siguientes y el saltado forma un circuito aparte; sin camino, circuito nuevo. En series, las capas se unen con una columna
+   vertical (y camino 2D en la capa destino) solo si es libre de cruces; si no, circuito nuevo.
+5. **Stubs**: el primer punto es el extremo del tramo del lado de `inletFace` (el último, el de `outletFace`). El stub es UN segmento recto en la dirección
+   de la normal que atraviesa el concreto y termina `stubLength` fuera de la superficie real (primera celda del exterior conectado con el borde de la malla;
+   los huecos internos no cuentan como exterior). Debe quedar a ≥ dmin de toda otra tubería (misma u otras capas); si no, se desplaza el punto de salida a lo
+   largo del tramo extremo; si aun así choca, sale por la cara libre más cercana (aviso: «La salida del circuito N se desplazó a la cara X para evitar cruces»,
+   en `generatePipeLayoutDetailed(...).warnings`, mostrado en CoolingPanel); si ninguna cara está libre se recorta el extremo del circuito hasta un vértice con
+   salida libre. Si el tramo termina en el lado opuesto a la cara de salida y no hubo planificación posible (formas irregulares), se conecta por dentro con BFS
+   de despeje duro hasta la celda libre más cercana a la cara. Nunca se rodea por fuera del concreto.
    **Convención**: el primer y el último segmento de cada circuito son stubs; el validador solo omite esos dos.
 6. `validatePipeLayout(grid, circuits, params)` muestrea los segmentos internos cada dx/4 y verifica concreto con d ≥ cover (distancia a la
-   superficie ≥ cover − dx/2); devuelve `{ ok, violations[{circuitId, point, distance}] }`. CoolingPanel muestra un aviso si hay violaciones o 0 circuitos.
+   superficie ≥ cover − dx/2) (`kind: 'cover'`) y el despeje ≥ dmin entre ejes de segmentos no adyacentes de cualquier circuito, incluidos los stubs
+   (`kind: 'clearance'`; se admiten consecutivos y los separados por un codo más corto que dmin); devuelve `{ ok, violations[{circuitId, point, distance, kind}] }`. CoolingPanel muestra un aviso si hay violaciones o 0 circuitos.
 7. **Formas paramétricas** (`shapes.ts`): `makeTruncatedPyramid`, `makePrism` (ear clipping, polígono simple), `makeHollowBox` (superficie interior con
    normales hacia el hueco; la paridad de voxelize lo deja vacío); mallas cerradas orientadas. La UI las ofrece en «Crear bloque paramétrico».
 

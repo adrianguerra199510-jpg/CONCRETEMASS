@@ -17,7 +17,7 @@ import {
 } from '../shared/types';
 import { defaultStressSettings } from './mechanical';
 import { runScenario } from './analysis';
-import { generatePipeLayout } from './pipeLayout';
+import { generatePipeLayoutDetailed } from './pipeLayout';
 import { assignStages } from './stages';
 import { voxelize } from './voxelize';
 
@@ -228,7 +228,7 @@ export function evaluateCandidate(input: ProjectInput, spec: CandidateSpec, mode
   const bodies = selectedBodies(run);
   const grid = voxelize(bodies, run.settings.dx, run.soil);
   assignStages(grid, bodies, run);
-  const circuits = generatePipeLayout(grid, run.cooling.layout);
+  const circuits = generatePipeLayoutDetailed(grid, run.cooling.layout, { outerDiameter: run.cooling.pipe.outerDiameter }).circuits;
   const res = runScenario(run, grid, circuits, 'conEnfriamiento');
   const vals = valuesOf(res);
   const { insulationArea, volume } = surfaceAndVolume(grid, run.faces);

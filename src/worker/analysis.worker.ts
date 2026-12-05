@@ -3,7 +3,7 @@
 import type { ProjectInput, ScenarioId, ScenarioResult, Sensor, WorkerRequest } from '../shared/types';
 import type { WorkerMessageExt } from '../renderer/analysisClient';
 import { voxelize } from '../core/voxelize';
-import { generatePipeLayout } from '../core/pipeLayout';
+import { generatePipeLayoutDetailed } from '../core/pipeLayout';
 import { runScenario } from '../core/analysis';
 import { placeSensors } from '../core/sensors';
 import { assignStages } from '../core/stages';
@@ -20,7 +20,7 @@ function run(input: ProjectInput, scenarios: ScenarioId[]): void {
   const grid = voxelize(bodies, input.settings.dx, input.soil);
   // Etapas de vaciado (§3.9): llena grid.stageOf antes del trazado y de las termocuplas (circuitos y sensores por etapa).
   assignStages(grid, bodies, input);
-  const circuits = input.cooling.enabled ? generatePipeLayout(grid, input.cooling.layout) : [];
+  const circuits = input.cooling.enabled ? generatePipeLayoutDetailed(grid, input.cooling.layout, { outerDiameter: input.cooling.pipe.outerDiameter }).circuits : [];
   // Termocuplas: con ubicación automática se recalculan con la misma malla y los mismos circuitos del análisis.
   let sensors: Sensor[] | undefined;
   let runInput = input;

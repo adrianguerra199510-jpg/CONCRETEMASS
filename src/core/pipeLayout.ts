@@ -140,7 +140,7 @@ function bfsPath(
   return path.reverse();
 }
 
-/** Elimina duplicados consecutivos y puntos colineales intermedios (misma dirección). */
+/** Elimina duplicados consecutivos, puntos colineales intermedios y retrocesos sobre la misma recta. */
 function simplify(pts: Vec3[]): Vec3[] {
   const out: Vec3[] = [];
   for (const p of pts) {
@@ -151,7 +151,7 @@ function simplify(pts: Vec3[]): Vec3[] {
       const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [p[0] - b[0], p[1] - b[1], p[2] - b[2]];
       const cx = u[1] * v[2] - u[2] * v[1], cy = u[2] * v[0] - u[0] * v[2], cz = u[0] * v[1] - u[1] * v[0];
       const dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-      if (Math.abs(cx) < 1e-12 && Math.abs(cy) < 1e-12 && Math.abs(cz) < 1e-12 && dot > 0) out.pop();
+      if (Math.abs(cx) < 1e-12 && Math.abs(cy) < 1e-12 && Math.abs(cz) < 1e-12 && (dot > 0 || dot < 0)) out.pop(); // colineales (también retrocesos): se sustituye por el segmento directo
       else break;
     }
     out.push(p);
@@ -184,6 +184,9 @@ interface Env {
   a: 0 | 1;
   b: 0 | 1;
   ext: Uint8Array;
+  /** Despeje mínimo entre ejes de tuberías no adyacentes, m. */
+  dmin: number;
+  warnings: string[];
 }
 
 /** Circuitos (polilíneas internas, sin stubs) de la región factible de una etapa (o de todo el concreto si stage = undefined). */
@@ -191,6 +194,7 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   const { grid, p, a, b } = env;
   const { nx, ny, nz, dx, origin: org } = grid;
   const dist = concreteDistance(grid, stage);
+  void 0;
   // Región factible: distancia centro-a-centro d a cualquier no-concreto ≥ cover, es decir, distancia a la superficie
   // d − dx/2 ≥ cover − dx/2 (tolerancia de discretización de dx/2). Los extremos de cada rango se refinan por interpolación
   // (ver `ends`), de modo que en caras alineadas con la malla el recubrimiento es exactamente cover. ACI 207.1R.
@@ -243,6 +247,8 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     return lo <= hi ? [lo, hi] : [(lo + hi) / 2, (lo + hi) / 2];
   };
 
+  const inAx = axisIdx(p.inletFace), outAx = axisIdx(p.outletFace);
+
   // Rango z factible y capas.
   let kmin = nz, kmax = -1;
   let cLo: number[] = [0, 0, 0], cHi: number[] = [0, 0, 0];
@@ -256,7 +262,8 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
   if (kmax < 0) return [];
   const zs = centered(...ends(cLo, cHi, 2), p.layerSpacing);
 
-  const buildLayer = (z: number): Layer | null => {
+  const defaultOdd: boolean | null = inAx === a && outAx === a ? faceSign(p.inletFace) !== faceSign(p.outletFace) : null;
+  const buildLayer = (z: number, wantOdd: boolean | null = defaultOdd): Layer | null => {
     const k = cellOf(z, 2);
     let jlo = nb, jhi = -1;
     let eLo: number[] = [0, 0, k], eHi: number[] = [0, 0, k];
@@ -268,7 +275,26 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
           break;
         }
     if (jhi < 0) return null;
-    const ys = centered(...ends(eLo, eHi, b), p.spacing);
+    const [yLo, yHi] = ends(eLo, eHi, b);
+    let ys = centered(yLo, yHi, p.spacing);
+    // Planificación de paridad: con entrada y salida sobre el eje de los tramos, el serpentín debe terminar del lado de la salida:
+    // nº de líneas impar si están en caras opuestas, par si están en la misma. Se ajusta el nº de líneas modificando el
+    // espaciamiento (preferentemente reduciéndolo; nunca aumentándolo más de 10 %).
+    if (wantOdd !== null && yHi - yLo > EPS) {
+      const n = ys.length;
+      if ((n % 2 === 1) !== wantOdd) {
+        const R = yHi - yLo;
+        const cands: number[] = [];
+        if (R / n >= dmin - EPS) cands.push(n + 1); // espaciamiento R/n < actual
+        if (n >= 3 && R / (n - 2) <= 1.1 * p.spacing + EPS) cands.push(n - 1);
+        if (n === 2 && wantOdd) cands.push(1);
+        cands.sort((x, y) => Math.abs(R / (x - 1 || 1) - p.spacing) - Math.abs(R / (y - 1 || 1) - p.spacing));
+        if (cands.length) {
+          const m = cands[0];
+          ys = m === 1 ? [(yLo + yHi) / 2] : Array.from({ length: m }, (_, i) => yLo + (i * R) / (m - 1));
+        }
+      }
+    }
     const lines: Layer['lines'] = [];
     for (const y of ys) {
       const jb = cellOf(y, b);
@@ -290,43 +316,56 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     return lines.length ? { z, k, lines, occ: new Map() } : null;
   };
 
-  /** Celdas ocupadas (por tramos de la capa, con margen de r celdas en el eje de apilado). */
-  const occupancy = (layer: Layer, r: number): Uint8Array => {
-    let o = layer.occ.get(r);
-    if (o) return o;
-    o = new Uint8Array(na * nb);
-    for (const ln of layer.lines)
-      for (const t of ln.tramos)
-        for (let ia = cellOf(t.u, a); ia <= cellOf(t.v, a); ia++)
-          for (let ib = Math.max(0, ln.jb - r); ib <= Math.min(nb - 1, ln.jb + r); ib++) o[ia + na * ib] = 1;
-    layer.occ.set(r, o);
-    return o;
+  const dmin = env.dmin;
+  /** Distancia (m) entre el punto (ca, cb) de la capa y el tramo (intervalo [lo,hi] en a, línea y). */
+  const distTo = (ca: number, cb: number, lo: number, hi: number, y: number) => Math.hypot(Math.max(0, lo - ca, ca - hi), cb - y);
+  /** Cajas (a0,a1,y) de todos los tramos de la capa con sus extremos actuales. */
+  const tramoBoxes = (layer: Layer, skip: Tramo[] = []) => {
+    const out: { lo: number; hi: number; y: number }[] = [];
+    for (const ln of layer.lines) for (const t of ln.tramos) if (!skip.includes(t)) out.push({ lo: Math.min(t.ent, t.ext), hi: Math.max(t.ent, t.ext), y: t.y });
+    return out;
   };
 
-  const rTier = Math.max(0, Math.ceil(p.spacing / (2 * dx)) - 1);
-
-  /** Camino 2D en la capa (celdas factibles, evitando tramos con margen); puntos intermedios (sin extremos). */
-  const route2d = (layer: Layer, from: Vec3, to: Vec3): Vec3[] | null => {
+  /**
+   * Camino 2D en la capa por celdas factibles con despeje DURO dmin respecto a todos los tramos de la capa (se exceptúan las
+   * celdas de partida y llegada y, de los tramos propio y de destino, solo el tramo a menos de dmin+dx del extremo).
+   * Devuelve los puntos intermedios (sin extremos) o null.
+   */
+  const route2d = (layer: Layer, from: Vec3, to: Vec3, own?: Tramo, goal?: Tramo): Vec3[] | null => {
     const k = layer.k;
     const sa = cellOf(from[a], a), sb = cellOf(from[b], b), ga = cellOf(to[a], a), gb = cellOf(to[b], b);
-    for (const r of [rTier, 0, -1]) {
-      const occ = r >= 0 ? occupancy(layer, r) : null;
-      const free = r + 1;
-      const allowed = (i: number, j: number, kk: number) => {
-        const ia = a === 0 ? i : j, ib = a === 0 ? j : i;
-        if (!feas(ia, ib, kk)) return false;
-        if (!occ || !occ[ia + na * ib]) return true;
-        return (Math.abs(ia - sa) <= free && Math.abs(ib - sb) <= free) || (Math.abs(ia - ga) <= free && Math.abs(ib - gb) <= free);
-      };
-      const toIJ = (ia: number, ib: number): [number, number, number] => (a === 0 ? [ia, ib, k] : [ib, ia, k]);
-      const path = bfsPath(nx, ny, nz, allowed, toIJ(sa, sb), toIJ(ga, gb), false);
-      if (!path) continue;
-      const pts: Vec3[] = [from];
-      for (const c of path) pts.push([org[0] + (c[0] + 0.5) * dx, org[1] + (c[1] + 0.5) * dx, layer.z]);
-      pts.push(to);
-      return joinOrtho(pts);
-    }
-    return null;
+    const boxes = tramoBoxes(layer, [own, goal].filter((t): t is Tramo => !!t));
+    const trimmed = (t: Tramo | undefined, pt: Vec3) => {
+      if (!t) return;
+      let lo = Math.min(t.ent, t.ext), hi = Math.max(t.ent, t.ext);
+      const m = dmin + dx;
+      if (pt[a] >= (lo + hi) / 2) hi = Math.min(hi, pt[a] - m); else lo = Math.max(lo, pt[a] + m);
+      if (lo <= hi) boxes.push({ lo, hi, y: t.y });
+    };
+    trimmed(own, from);
+    trimmed(goal, to);
+    const memo = new Map<number, boolean>();
+    const allowed = (i: number, j: number, kk: number) => {
+      const ia = a === 0 ? i : j, ib = a === 0 ? j : i;
+      if (!feas(ia, ib, kk)) return false;
+      if ((ia === sa && ib === sb) || (ia === ga && ib === gb)) return true;
+      const key = ia + na * ib;
+      let ok = memo.get(key);
+      if (ok === undefined) {
+        const ca = center(ia, a), cb = center(ib, b);
+        ok = boxes.every((bx) => distTo(ca, cb, bx.lo, bx.hi, bx.y) >= dmin - EPS);
+        memo.set(key, ok);
+      }
+      return ok;
+    };
+    const toIJ = (ia: number, ib: number): [number, number, number] => (a === 0 ? [ia, ib, k] : [ib, ia, k]);
+    const path = bfsPath(nx, ny, nz, allowed, toIJ(sa, sb), toIJ(ga, gb), false);
+    if (!path) return null;
+    // Se parte de los puntos reales (no de los centros de las celdas de partida y llegada) para evitar zigzags dentro de la celda.
+    const pts: Vec3[] = [from];
+    for (const c of path.slice(1, -1)) pts.push([org[0] + (c[0] + 0.5) * dx, org[1] + (c[1] + 0.5) * dx, layer.z]);
+    pts.push(to);
+    return joinOrtho(pts);
   };
 
   /** Une una lista de puntos con esquinas ortogonales y devuelve solo los intermedios simplificados. */
@@ -337,24 +376,21 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     return s.slice(1, s.length - 1);
   };
 
-  /** Subida entre capas: columna recta, columna + camino 2D en la capa destino, o BFS 3D. Puntos intermedios. */
-  const route3d = (from: Vec3, to: Vec3, dest: Layer): Vec3[] | null => {
-    if (segFeasible(from, [from[0], from[1], to[2]])) {
-      const top: Vec3 = [from[0], from[1], to[2]];
-      if (Math.abs(top[a] - to[a]) < EPS && Math.abs(top[b] - to[b]) < EPS) return [];
-      const r2 = route2d(dest, top, to);
-      if (r2) return joinOrtho([from, top, ...r2, to]);
-    }
-    const toC = (q: Vec3): [number, number, number] => { const c: [number, number, number] = [0, 0, 0]; c[a] = cellOf(q[a], a); c[b] = cellOf(q[b], b); c[2] = cellOf(q[2], 2); return c; };
-    const s = toC(from), g = toC(to);
-    const path = bfsPath(nx, ny, nz, (i, j, k) => F[i + nx * (j + ny * k)] === 1, [s[0], s[1], s[2]] as [number, number, number], [g[0], g[1], g[2]] as [number, number, number], true);
-    if (!path) return null;
-    const pts: Vec3[] = [from, ...path.map((c) => [org[0] + (c[0] + 0.5) * dx, org[1] + (c[1] + 0.5) * dx, org[2] + (c[2] + 0.5) * dx] as Vec3), to];
-    return joinOrtho(pts);
+  /**
+   * Subida entre capas: columna recta en (a, y) del extremo de salida hasta la cota de la capa destino y, si hace falta, camino 2D
+   * en esa capa (despeje duro). Sin camino libre de cruces devuelve null (circuito nuevo). Puntos intermedios.
+   */
+  const route3d = (from: Vec3, to: Vec3, dest: Layer, goal: Tramo): Vec3[] | null => {
+    const top: Vec3 = [from[0], from[1], to[2]];
+    if (!segFeasible(from, top)) return null;
+    if (Math.abs(top[a] - to[a]) < EPS && Math.abs(top[b] - to[b]) < EPS) return [];
+    const boxes = tramoBoxes(dest, [goal]);
+    if (!boxes.every((bx) => distTo(top[a], top[b], bx.lo, bx.hi, bx.y) >= dmin - EPS)) return null;
+    const r2 = route2d(dest, top, to, undefined, goal);
+    return r2 ? joinOrtho([from, top, ...r2, to]) : null;
   };
 
   // Orden de líneas y lado de inicio de una capa según las caras de entrada/salida.
-  const inAx = axisIdx(p.inletFace), outAx = axisIdx(p.outletFace);
   const firstLayerRule = (n: number): { ascending: boolean; startHi: boolean } => {
     let ascending = true;
     if (inAx === b) ascending = faceSign(p.inletFace) < 0;
@@ -393,19 +429,24 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
    */
   const connect = (pr: Item, it: Item): Vec3[] | null => {
     const z = it.layer.z;
-    if (pr.layer !== it.layer) return route3d(exitPt(pr), entryPt(it), it.layer);
+    if (pr.layer !== it.layer) return route3d(exitPt(pr), entryPt(it), it.layer, it.t);
     if (pr.t.jb !== it.t.jb && pr.enterHi !== it.enterHi) {
       // Retorno ortogonal directo a una coordenada común dentro de ambos intervalos.
       const hi = !pr.enterHi; // lado de salida
       const c = hi ? Math.min(pr.t.ext, it.t.ent) : Math.max(pr.t.ext, it.t.ent);
       const okLen = (hi ? c - pr.t.ent : pr.t.ent - c) >= dx - EPS && (hi ? c - it.t.ext : it.t.ext - c) >= dx - EPS;
-      if (okLen && segFeasible(mk(c, pr.t.y, z), mk(c, it.t.y, z))) {
+      const retA = mk(c, pr.t.y, z), retB = mk(c, it.t.y, z);
+      const retClear = tramoBoxes(it.layer, [pr.t, it.t]).every((bx) => {
+        const ya = Math.min(pr.t.y, it.t.y), yb = Math.max(pr.t.y, it.t.y);
+        return Math.hypot(Math.max(0, bx.lo - c, c - bx.hi), Math.max(0, ya - bx.y, bx.y - yb)) >= dmin - EPS;
+      });
+      if (okLen && retClear && segFeasible(retA, retB)) {
         pr.t.ext = c;
         it.t.ent = c;
         return [];
       }
     }
-    return route2d(it.layer, exitPt(pr), entryPt(it));
+    return route2d(it.layer, exitPt(pr), entryPt(it), pr.t, it.t);
   };
 
   /**
@@ -418,7 +459,7 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     if (outAx !== a) return;
     const sg = faceSign(p.outletFace);
     const exitHi = !last.enterHi;
-    if (exitHi === sg > 0) return;
+    if (exitHi === (sg > 0)) return;
     const layer = last.layer;
     const from = exitPt(last);
     // Dominio de los tramos de la capa: el destino se recorta a él (recubrimiento exacto en caras alineadas con la malla).
@@ -427,61 +468,95 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
       bMin = Math.min(bMin, ln.y); bMax = Math.max(bMax, ln.y);
       for (const t of ln.tramos) { aMin = Math.min(aMin, t.u); aMax = Math.max(aMax, t.v); }
     }
-    for (const r of [rTier, 0]) {
-      const occ = occupancy(layer, r);
-      let best: [number, number] | null = null;
-      for (let ib = 0; ib < nb; ib++)
-        for (let ia = 0; ia < na; ia++) {
-          if (!feas(ia, ib, layer.k) || occ[ia + na * ib]) continue;
-          if (center(ia, a) - dx / 2 > aMax || center(ia, a) + dx / 2 < aMin || center(ib, b) - dx / 2 > bMax || center(ib, b) + dx / 2 < bMin) continue;
-          if (!best || sg * (ia - best[0]) > 0 || (ia === best[0] && Math.abs(center(ib, b) - from[b]) < Math.abs(center(best[1], b) - from[b]))) best = [ia, ib];
-        }
-      if (!best) continue;
-      const target = mk(Math.min(aMax, Math.max(aMin, center(best[0], a))), Math.min(bMax, Math.max(bMin, center(best[1], b))), layer.z);
-      const mid = route2d(layer, from, target);
-      if (mid) {
-        // Los centros de celda pueden exceder el dominio refinado: se recortan (el trazado sigue ortogonal y en las mismas celdas).
-        const cl = (q: Vec3): Vec3 => { const o: Vec3 = [q[0], q[1], q[2]]; o[a] = Math.min(aMax, Math.max(aMin, q[a])); o[b] = Math.min(bMax, Math.max(bMin, q[b])); return o; };
-        cur.push(...mid.map(cl), target);
-        return;
+    const boxes = tramoBoxes(layer, [last.t]);
+    {
+      let lo = Math.min(last.t.ent, last.t.ext), hi = Math.max(last.t.ent, last.t.ext);
+      const m = dmin + dx;
+      if (from[a] >= (lo + hi) / 2) hi = Math.min(hi, from[a] - m); else lo = Math.max(lo, from[a] + m);
+      if (lo <= hi) boxes.push({ lo, hi, y: last.t.y });
+    }
+    let best: [number, number] | null = null;
+    for (let ib = 0; ib < nb; ib++)
+      for (let ia = 0; ia < na; ia++) {
+        if (!feas(ia, ib, layer.k)) continue;
+        if (center(ia, a) - dx / 2 > aMax || center(ia, a) + dx / 2 < aMin || center(ib, b) - dx / 2 > bMax || center(ib, b) + dx / 2 < bMin) continue;
+        const ca = center(ia, a), cb = center(ib, b);
+        if (!boxes.every((bx) => distTo(ca, cb, bx.lo, bx.hi, bx.y) >= dmin - EPS)) continue;
+        if (!best || sg * (ia - best[0]) > 0 || (ia === best[0] && Math.abs(cb - from[b]) < Math.abs(center(best[1], b) - from[b]))) best = [ia, ib];
       }
+    if (!best) return;
+    const target = mk(Math.min(aMax, Math.max(aMin, center(best[0], a))), Math.min(bMax, Math.max(bMin, center(best[1], b))), layer.z);
+    const mid = route2d(layer, from, target, last.t);
+    if (mid) {
+      // Los centros de celda pueden exceder el dominio refinado: se recortan (el trazado sigue ortogonal y en las mismas celdas).
+      const cl = (q: Vec3): Vec3 => { const o: Vec3 = [q[0], q[1], q[2]]; o[a] = Math.min(aMax, Math.max(aMin, q[a])); o[b] = Math.min(bMax, Math.max(bMin, q[b])); return o; };
+      cur.push(...mid.map(cl), target);
     }
   };
 
-  /** Recorre una secuencia generando circuitos (nuevo circuito donde no hay camino). */
-  const build = (seq: Item[], cur: Vec3[], out: Vec3[][], extend = true): Vec3[] => {
+  /**
+   * Recorre una secuencia generando circuitos. Si un tramo no es alcanzable con despeje, se prueba con los siguientes y el
+   * tramo saltado queda en `skipped` (se tratará como circuito aparte); si ninguno es alcanzable, circuito nuevo.
+   */
+  const build = (seq: Item[], cur: Vec3[], out: Vec3[][], extend = true): { cur: Vec3[]; skipped: Item[]; last: Item | null } => {
+    const pending = seq.slice();
+    const skipped: Item[] = [];
     let prev: Item | null = null;
-    for (const it of seq) {
+    while (pending.length) {
+      const it = pending.shift()!;
+      let use = it;
       if (prev) {
-        const mid = connect(prev, it);
+        let mid = connect(prev, it);
+        if (mid === null) {
+          let found = -1;
+          let fm: Vec3[] | null = null;
+          for (let q = 0; q < pending.length; q++) {
+            fm = connect(prev, pending[q]);
+            if (fm) { found = q; break; }
+          }
+          if (found >= 0) {
+            skipped.push(it, ...pending.splice(0, found));
+            use = pending.shift()!;
+            mid = fm;
+          }
+        }
         if (mid === null) {
           finish(cur, prev);
           out.push(cur);
           cur = [];
-        } else {
-          cur.push(exitPt(prev), ...mid);
-        }
+        } else cur.push(exitPt(prev), ...mid);
       }
-      cur.push(entryPt(it));
-      prev = it;
+      cur.push(entryPt(use));
+      prev = use;
     }
     if (prev) { if (extend) finish(cur, prev); else cur.push(exitPt(prev)); }
-    return cur;
+    return { cur, skipped, last: prev };
+  };
+  /** Procesa tramos saltados como circuitos independientes hasta agotarlos. */
+  const drain = (rest: Item[], out: Vec3[][]) => {
+    while (rest.length) {
+      const r = build(rest, [], out, true);
+      if (r.cur.length) out.push(r.cur);
+      if (r.skipped.length >= rest.length) break;
+      rest = r.skipped;
+    }
   };
 
   const layers: Layer[] = [];
   for (const z of zs) {
-    const l = buildLayer(z);
+    const l = buildLayer(z, p.circuitMode === 'perLayer' ? defaultOdd : null);
     if (l) layers.push(l);
   }
   const result: Vec3[][] = [];
   if (!layers.length) return result;
+  const leftovers: Item[][] = [];
 
   if (p.circuitMode === 'perLayer') {
     for (const layer of layers) {
       const { ascending, startHi } = firstLayerRule(layer.lines.length);
-      const cur = build(sequence(layer, ascending, startHi), [], result);
-      if (cur.length) result.push(cur);
+      const r = build(sequence(layer, ascending, startHi), [], result);
+      if (r.cur.length) result.push(r.cur);
+      if (r.skipped.length) leftovers.push(r.skipped);
     }
   } else {
     // Orden de capas: arrancar en la capa más cercana a la cara de entrada (o terminar en la de salida) si es ±z.
@@ -489,9 +564,20 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     if ((inAx === 2 && faceSign(p.inletFace) > 0) || (inAx !== 2 && outAx === 2 && faceSign(p.outletFace) < 0)) ordered = layers.slice().reverse();
     let cur: Vec3[] = [];
     let prevLast: Item | null = null;
-    for (const layer of ordered) {
+    for (let li = 0; li < ordered.length; li++) {
+      let layer = ordered[li];
+      if (li === ordered.length - 1 && outAx === a) {
+        // Última capa: nº de líneas con la paridad que hace terminar el serpentín del lado de la salida.
+        const S = prevLast ? !prevLast.enterHi : inAx === a ? faceSign(p.inletFace) > 0 : null;
+        if (S !== null) layer = buildLayer(layer.z, faceSign(p.outletFace) > 0 !== S) ?? layer;
+      }
       let ascending: boolean, startHi: boolean;
-      if (!prevLast) ({ ascending, startHi } = firstLayerRule(layer.lines.length));
+      if (!prevLast) {
+        ({ ascending, startHi } = firstLayerRule(layer.lines.length));
+        // Salida sobre el eje de apilado: cada capa recorre las líneas en sentido contrario a la anterior, así que el sentido de
+        // la primera depende de la paridad del número de capas para que la última termine del lado de la salida.
+        if (inAx !== b && outAx === b) ascending = faceSign(p.outletFace) > 0 === (ordered.length % 2 === 1);
+      }
       else {
         // La nueva capa arranca en el lado y la línea más cercanos al final de la anterior.
         startHi = !prevLast.enterHi;
@@ -507,9 +593,11 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
           cur = [];
         } else cur.push(exitPt(prevLast), ...mid);
       }
-      cur = build(seq, cur, result, false);
+      const r = build(seq, cur, result, false);
+      cur = r.cur;
+      if (r.skipped.length) leftovers.push(r.skipped);
       // build() ya agregó el punto de salida del último tramo; se retira para que la conexión siguiente lo agregue.
-      prevLast = seq[seq.length - 1];
+      prevLast = r.last;
       cur.pop();
     }
     if (prevLast) {
@@ -517,6 +605,7 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
       result.push(cur);
     }
   }
+  for (const l of leftovers) drain(l, result);
   return result.map(simplify).filter((c) => c.length >= 2);
 }
 
@@ -540,16 +629,15 @@ function boxGap(a: { lo: Vec3; hi: Vec3 }, b: { lo: Vec3; hi: Vec3 }): number {
 }
 
 /** Stubs de entrada y salida (un segmento recto cada uno) sobre las polilíneas internas de todos los circuitos. */
-function addStubs(env: Env, inner: Vec3[][]): Vec3[][] {
-  const { grid, p, ext } = env;
+function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci: number; start: boolean; face: string }[] } {
+  const { grid, p, ext, dmin } = env;
   const { nx, ny, nz, dx, origin: org } = grid;
-  const bb = concreteBBox(grid);
   const segs: Seg[] = [];
   inner.forEach((pts, ci) => {
     for (let q = 1; q < pts.length; q++) segs.push({ ...segBox(pts[q - 1], pts[q]), circuit: ci });
   });
 
-  /** Coordenada de la superficie real por donde un rayo desde `from` sale al exterior, y longitud recorrida dentro. */
+  /** Coordenada de la superficie real por donde un rayo desde `from` sale al exterior. */
   const rayExit = (from: Vec3, axis: number, sign: number): number => {
     const dims = [nx, ny, nz];
     const c = [0, 1, 2].map((ax) => Math.min(dims[ax] - 1, Math.max(0, Math.floor((from[ax] - org[ax]) / dx + 1e-9))));
@@ -560,101 +648,141 @@ function addStubs(env: Env, inner: Vec3[][]): Vec3[][] {
       if (c[axis] >= dims[axis]) return org[axis] + dims[axis] * dx;
     }
   };
-  const clearance = Math.min(p.spacing / 2, 0.5);
+  /** true si el segmento a0-a1 queda a ≥ dmin de todas las demás tuberías (se omite el segmento propio). */
   const clear = (a0: Vec3, a1: Vec3, ci: number, ownSeg: [Vec3, Vec3]): boolean => {
     const bx = segBox(a0, a1);
     const own = segBox(ownSeg[0], ownSeg[1]);
     for (const s of segs) {
       if (s.circuit === ci && s.lo.every((v, i) => Math.abs(v - own.lo[i]) < EPS) && s.hi.every((v, i) => Math.abs(v - own.hi[i]) < EPS)) continue;
-      if (boxGap(bx, s) < clearance - EPS) return false;
+      if (boxGap(bx, s) < dmin - EPS) return false;
     }
     return true;
   };
 
-  const stubFor = (pts: Vec3[], ci: number, atStart: boolean, face: FaceId): void => {
-    const axis = axisIdx(face), sign = faceSign(face);
-    const e = atStart ? 0 : pts.length - 1;
-    const nb = atStart ? 1 : pts.length - 2;
-    const P0 = pts[e], P1 = pts[nb];
-    const len = Math.hypot(P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2]);
-    const dir: Vec3 = [(P1[0] - P0[0]) / len, (P1[1] - P0[1]) / len, (P1[2] - P0[2]) / len]; // desde el extremo hacia dentro
-    const dn = dir[axis] * sign; // > 0: el tramo avanza hacia la cara (el stub retrocedería sobre el tramo)
-    const stubEnd = (anchor: Vec3, ax: number, sg: number): Vec3 => {
-      const q: Vec3 = [anchor[0], anchor[1], anchor[2]];
-      q[ax] = rayExit(anchor, ax, sg) + sg * p.stubLength;
-      return q;
-    };
-    let best: { anchor: Vec3; end: Vec3; t: number } | null = null;
-    if (dn <= 1e-9) {
-      // Desplazamiento lateral del punto de salida a lo largo del último/primer tramo (dentro del tramo).
-      for (let t = 0; t < len - EPS && !best; t += dx) {
-        const anchor: Vec3 = [P0[0] + dir[0] * t, P0[1] + dir[1] * t, P0[2] + dir[2] * t];
-        const end = stubEnd(anchor, axis, sign);
-        if (clear(anchor, end, ci, [P0, P1])) best = { anchor, end, t };
+  const moved: { ci: number; start: boolean; face: string }[] = [];
+  /**
+   * Coloca el stub de un extremo. Si el extremo no tiene salida libre (ni por la cara pedida ni por otra), se recorta la
+   * polilínea desde ese extremo hasta el primer vértice con salida libre. false si el circuito queda sin tramos.
+   */
+  const stubFor = (pts: Vec3[], ci: number, atStart: boolean, face: FaceId): boolean => {
+    for (;;) {
+      if (pts.length < 2) return false;
+      const e = atStart ? 0 : pts.length - 1;
+      const nb = atStart ? 1 : pts.length - 2;
+      const P0 = pts[e], P1 = pts[nb];
+      const len = Math.hypot(P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2]);
+      const dir: Vec3 = [(P1[0] - P0[0]) / len, (P1[1] - P0[1]) / len, (P1[2] - P0[2]) / len]; // desde el extremo hacia dentro
+      const stubEnd = (anchor: Vec3, ax: number, sg: number): Vec3 => {
+        const q: Vec3 = [anchor[0], anchor[1], anchor[2]];
+        q[ax] = rayExit(anchor, ax, sg) + sg * p.stubLength;
+        return q;
+      };
+      // Intenta la dirección (ax, sg): no puede retroceder sobre el propio tramo ni pasar a < dmin de otras tuberías; con `slide`
+      // desplaza el punto de salida a lo largo del tramo extremo.
+      const attempt = (ax: number, sg: number, slide: boolean): { anchor: Vec3; end: Vec3; t: number } | null => {
+        if (dir[ax] * sg > 1e-9) return null;
+        for (let t = 0; t < (slide ? len - EPS : EPS); t += dx) {
+          const anchor: Vec3 = [P0[0] + dir[0] * t, P0[1] + dir[1] * t, P0[2] + dir[2] * t];
+          const end = stubEnd(anchor, ax, sg);
+          if (clear(anchor, end, ci, [P0, P1])) return { anchor, end, t };
+        }
+        return null;
+      };
+      const pa = axisIdx(face), ps = faceSign(face);
+      let best = attempt(pa, ps, true);
+      let movedFace = '';
+      if (!best) {
+        // La cara pedida no es accesible sin cruzar otras tuberías: sale por la cara libre más cercana al extremo.
+        const alts: { ax: number; sg: number; l: number }[] = [];
+        for (let ax = 0; ax < 3; ax++)
+          for (const sg of [-1, 1]) if (!(ax === pa && sg === ps)) alts.push({ ax, sg, l: Math.abs(rayExit(P0, ax, sg) - P0[ax]) });
+        alts.sort((x, y) => x.l - y.l);
+        for (const al of alts) {
+          const r = attempt(al.ax, al.sg, false);
+          if (r) { best = r; movedFace = (al.sg > 0 ? '+' : '−') + 'xyz'[al.ax]; break; }
+        }
       }
-      if (!best) best = { anchor: P0, end: stubEnd(P0, axis, sign), t: 0 };
-    } else {
-      // Último recurso (no hubo conexión interior): acometida recta por el costado, un solo segmento.
-      const other = [0, 1].find((ax) => ax !== axis && Math.abs(dir[ax]) < 0.5) ?? (axis === 0 ? 1 : 0);
-      const mean = pts.reduce((sum, q) => sum + q[other], 0) / pts.length;
-      const sg = P0[other] >= mean ? 1 : -1;
-      best = { anchor: P0, end: stubEnd(P0, other, sg), t: 0 };
+      if (!best) {
+        if (atStart) pts.shift(); else pts.pop();
+        continue;
+      }
+      if (movedFace) moved.push({ ci, start: atStart, face: movedFace });
+      if (atStart) pts.splice(0, 1, best.end, ...(best.t > 0 ? [best.anchor] : [P0]));
+      else pts.splice(pts.length - 1, 1, ...(best.t > 0 ? [best.anchor] : [P0]), best.end);
+      segs.push({ ...segBox(best.anchor, best.end), circuit: ci });
+      return true;
     }
-    const rest = best.t > 0 ? [best.anchor] : [];
-    if (atStart) pts.splice(0, 1, best.end, ...(best.t > 0 ? rest : [P0]));
-    else pts.splice(pts.length - 1, 1, ...(best.t > 0 ? rest : [P0]), best.end);
   };
 
-  return inner.map((pts, ci) => {
+  const circuits: Vec3[][] = [];
+  const remap = new Map<number, number>();
+  inner.forEach((pts, ci) => {
     const c = pts.map((q) => [...q] as Vec3);
-    stubFor(c, ci, true, p.inletFace);
-    stubFor(c, ci, false, p.outletFace);
-    return c;
+    if (stubFor(c, ci, true, p.inletFace) && stubFor(c, ci, false, p.outletFace) && c.length >= 4) { remap.set(ci, circuits.length); circuits.push(c); }
   });
+  return { circuits, moved: moved.filter((m) => remap.has(m.ci)).map((m) => ({ ...m, ci: remap.get(m.ci)! })) };
+}
+
+export interface PipeLayoutResult { circuits: PipeCircuit[]; warnings: string[]; }
+
+/**
+ * Igual que generatePipeLayout, pero devuelve también avisos (entradas/salidas desplazadas a otra cara para evitar cruces).
+ * `opts.outerDiameter` (m) entra en el despeje mínimo dmin = max(0.5·spacing, 3·D_o, 0.15 m).
+ */
+export function generatePipeLayoutDetailed(grid: VoxelGrid, params: PipeLayoutParams, opts: { outerDiameter?: number } = {}): PipeLayoutResult {
+  if (!(grid.nx > 0)) return { circuits: [], warnings: [] };
+  const present = presentStages(grid);
+  const staged = present.length > 1;
+  const a: 0 | 1 = params.runAxis === 'x' ? 0 : 1;
+  const env: Env = { grid, p: params, a, b: a === 0 ? 1 : 0, ext: exteriorMask(grid), dmin: clearanceMin(params, opts.outerDiameter), warnings: [] };
+  const regions: (number | undefined)[] = staged ? present : [undefined];
+  const out: PipeCircuit[] = [];
+  const warnings: string[] = [];
+  for (const s of regions) {
+    const stage = s !== undefined ? s : present.length === 1 ? present[0] : 0;
+    const inner = layoutRegion(env, s);
+    const { circuits: withStubs, moved } = addStubs(env, inner);
+    const ids = withStubs.map((_, n) => (staged ? `E${stage + 1}-C${n + 1}` : `C${n + 1}`));
+    withStubs.forEach((points, n) => out.push({ id: ids[n], points, stage }));
+    for (const m of moved)
+      warnings.push(`${m.start ? 'La entrada' : 'La salida'} del circuito ${ids[m.ci]} se desplazó a la cara ${m.face} para evitar cruces`);
+  }
+  return { circuits: out, warnings };
+}
+
+/** Despeje mínimo entre ejes de tuberías no adyacentes, m: max(0.5·spacing, 3·D_o, 0.15). */
+export function clearanceMin(params: Pick<PipeLayoutParams, 'spacing'>, outerDiameter = 0): number {
+  return Math.max(0.5 * (params.spacing ?? 0), 3 * outerDiameter, 0.15);
 }
 
 /**
  * Trazado en serpentín sobre la máscara (ver cabecera). Por etapa cuando grid.stageOf tiene más de una etapa con concreto
  * (ids E{s+1}-C{n}, circuit.stage = s); si no, ids C{n} y stage = etapa única (0 por defecto).
  */
-export const generatePipeLayout: PipeLayoutFn = (grid: VoxelGrid, params: PipeLayoutParams): PipeCircuit[] => {
-  if (!(grid.nx > 0)) return [];
-  const present = presentStages(grid);
-  const staged = present.length > 1;
-  const a: 0 | 1 = params.runAxis === 'x' ? 0 : 1;
-  const env: Env = { grid, p: params, a, b: a === 0 ? 1 : 0, ext: exteriorMask(grid) };
-  const regions: (number | undefined)[] = staged ? present : [undefined];
-  const out: PipeCircuit[] = [];
-  for (const s of regions) {
-    const stage = s !== undefined ? s : present.length === 1 ? present[0] : 0;
-    const inner = layoutRegion(env, s);
-    const withStubs = addStubs(env, inner);
-    withStubs.forEach((points, n) => out.push({ id: staged ? `E${stage + 1}-C${n + 1}` : `C${n + 1}`, points, stage }));
-  }
-  return out;
-};
+export const generatePipeLayout: PipeLayoutFn = (grid: VoxelGrid, params: PipeLayoutParams): PipeCircuit[] =>
+  generatePipeLayoutDetailed(grid, params).circuits;
 
-export interface PipeViolation { circuitId: string; point: Vec3; distance: number; }
+export interface PipeViolation { circuitId: string; point: Vec3; distance: number; kind?: 'cover' | 'clearance'; }
 
 /**
- * Verifica que cada segmento interno (todos salvo el primero y el último = stubs) está dentro del concreto (de la etapa del
- * circuito) con recubrimiento ≥ cover − dx/2 (tolerancia de discretización). Muestrea cada dx/4. `distance` es la distancia
- * estimada a la superficie, m (distancia al centro del no-concreto más cercano − dx/2).
+ * Verifica (1) recubrimiento: cada segmento interno (todos salvo el primero y el último = stubs) está dentro del concreto (de la
+ * etapa del circuito) con d ≥ cover (distancia a la superficie ≥ cover − dx/2), muestreando cada dx/4; y (2) despeje: la distancia
+ * entre ejes de segmentos no adyacentes, de cualquier circuito y capa, incluidos los stubs, es ≥ dmin = max(0.5·spacing, 3·D_o, 0.15 m),
+ * salvo segmentos consecutivos (comparten vértice) o separados por un segmento más corto que dmin (codo). `distance` en m.
  */
 export function validatePipeLayout(
-  grid: VoxelGrid, circuits: PipeCircuit[], params: Pick<PipeLayoutParams, 'cover'>,
+  grid: VoxelGrid, circuits: PipeCircuit[], params: Pick<PipeLayoutParams, 'cover'> & { spacing?: number; outerDiameter?: number },
 ): { ok: boolean; violations: PipeViolation[] } {
   const { nx, ny, nz, dx, origin: org } = grid;
   const staged = presentStages(grid).length > 1;
   const cache = new Map<number | undefined, Float64Array>();
   const violations: PipeViolation[] = [];
+  const push = (v: PipeViolation) => { if (violations.length < 200) violations.push(v); };
   for (const c of circuits) {
     const key = staged ? c.stage ?? 0 : undefined;
     let dist = cache.get(key);
     if (!dist) { dist = concreteDistance(grid, key); cache.set(key, dist); }
-    // Stubs: solo el primer y el último segmento.
-    const q0 = 1, q1 = c.points.length - 2;
-    for (let q = q0 + 1; q <= q1; q++) {
+    for (let q = 2; q < c.points.length - 1; q++) {
       const p0 = c.points[q - 1], p1 = c.points[q];
       const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
       const n = Math.max(1, Math.ceil(len / (dx / 4)));
@@ -664,13 +792,30 @@ export function validatePipeLayout(
         const i = Math.floor((pt[0] - org[0]) / dx + 1e-9), j = Math.floor((pt[1] - org[1]) / dx + 1e-9), k = Math.floor((pt[2] - org[2]) / dx + 1e-9);
         const inside = i >= 0 && j >= 0 && k >= 0 && i < nx && j < ny && k < nz;
         const d = inside ? dist[i + nx * (j + ny * k)] : 0;
-        const surf = d > 0 ? d - dx / 2 : -dx / 2;
         // d ≥ cover  ⇔  distancia a la superficie ≥ cover − dx/2
-        if (!(d > 0) || d < params.cover - EPS) {
-          if (violations.length < 200) violations.push({ circuitId: c.id, point: pt, distance: surf });
-        }
+        if (!(d > 0) || d < params.cover - EPS) push({ circuitId: c.id, point: pt, distance: d > 0 ? d - dx / 2 : -dx / 2, kind: 'cover' });
       }
     }
   }
+  // Despeje entre segmentos.
+  const dmin = clearanceMin({ spacing: params.spacing ?? 0 }, params.outerDiameter);
+  const all: { ci: number; idx: number; len: number; box: { lo: Vec3; hi: Vec3 } }[] = [];
+  circuits.forEach((c, ci) => {
+    for (let q = 1; q < c.points.length; q++) {
+      const p0 = c.points[q - 1], p1 = c.points[q];
+      all.push({ ci, idx: q - 1, len: Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]), box: segBox(p0, p1) });
+    }
+  });
+  for (let i = 0; i < all.length; i++)
+    for (let j = i + 1; j < all.length; j++) {
+      const A = all[i], B = all[j];
+      if (A.ci === B.ci) {
+        const gap = B.idx - A.idx;
+        if (gap <= 1) continue;
+        if (gap === 2 && all[i + 1].len < dmin) continue; // codo corto
+      }
+      const g = boxGap(A.box, B.box);
+      if (g < dmin - 1e-9) push({ circuitId: circuits[A.ci].id, point: A.box.lo, distance: g, kind: 'clearance' });
+    }
   return { ok: violations.length === 0, violations };
 }

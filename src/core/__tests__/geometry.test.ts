@@ -121,10 +121,11 @@ describe('generatePipeLayout', () => {
         expect(d.filter(Boolean).length).toBe(1);
       }
       // espaciamiento entre tramos (y distintos de los internos)
-      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].filter((y) => Math.abs(y - Math.round(y - 0.5) - 0.5) < 1e-6).sort((p, q) => p - q); // sin la conexión interior a la salida (centro del hueco)
-      expect(ys.length).toBe(6);
-      for (let i = 1; i < ys.length; i++) expect(ys[i] - ys[i - 1]).toBeCloseTo(1.0, 9);
-      expect((ys[0] - 0.5 + (bb.max[1] - 0.5 - ys[5])) ).toBeCloseTo(0, 9); // centrado
+      // paridad: entrada -x y salida +x en caras opuestas => nº impar de líneas (7), espaciamiento reducido 5/6 (ARQUITECTURA 3.1b)
+      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].sort((p, q) => p - q);
+      expect(ys.length).toBe(7);
+      for (let i = 1; i < ys.length; i++) expect(ys[i] - ys[i - 1]).toBeCloseTo(5 / 6, 5);
+      expect((ys[0] - 0.5 + (bb.max[1] - 0.5 - ys[6]))).toBeCloseTo(0, 9); // centrado
     }
     const zs = cs.map((c) => c.points[1][2]);
     expect(zs[1] - zs[0]).toBeCloseTo(1.0, 9);
@@ -148,12 +149,12 @@ describe('generatePipeLayout', () => {
 
   it('inlet +z produce stub vertical', () => {
     const cs = generatePipeLayout(grid, { ...params, inletFace: '+z' });
-    for (const c of cs) {
-      const [s, p] = c.points;
-      expect(s[0]).toBeCloseTo(p[0], 9);
-      expect(s[1]).toBeCloseTo(p[1], 9);
-      expect(s[2]).toBeCloseTo(bb.max[2] + 0.5, 9);
-    }
+    // la capa superior sale por la cara +z; las inferiores no pueden subir sin cruzar la capa de arriba y salen por otra cara
+    const top = cs[cs.length - 1];
+    const [s, p] = top.points;
+    expect(s[0]).toBeCloseTo(p[0], 9);
+    expect(s[1]).toBeCloseTo(p[1], 9);
+    expect(s[2]).toBeCloseTo(bb.max[2] + 0.5, 9);
   });
 
   it('runAxis y con inlet -y', () => {

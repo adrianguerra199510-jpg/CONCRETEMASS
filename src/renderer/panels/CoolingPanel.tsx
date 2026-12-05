@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { FaceId } from '../../shared/types';
 import { voxelize } from '../../core/voxelize';
-import { generatePipeLayout, validatePipeLayout } from '../../core/pipeLayout';
+import { generatePipeLayoutDetailed, validatePipeLayout } from '../../core/pipeLayout';
 import { placeSensors } from '../../core/sensors';
 import { assignStages } from '../../core/stages';
 import { FACE_IDS, FACE_LABELS } from '../defaults';
@@ -40,7 +40,8 @@ export function usePipePreview() {
         const grid = voxelize(sel, settings.dx, soil);
         // Etapas efectivas (llena grid.stageOf): el trazado y las termocuplas de la vista previa son por etapa, como en el análisis.
         const eff = assignStages(grid, sel, state.project);
-        const circuits = cooling.enabled ? generatePipeLayout(grid, cooling.layout) : [];
+        const lay = cooling.enabled ? generatePipeLayoutDetailed(grid, cooling.layout, { outerDiameter: cooling.pipe.outerDiameter }) : { circuits: [], warnings: [] as string[] };
+        const circuits = lay.circuits;
         let length = 0;
         for (const c of circuits)
           for (let i = 1; i < c.points.length; i++) {
@@ -49,8 +50,8 @@ export function usePipePreview() {
             length += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
           }
         dispatch({ type: 'preview/set', circuits, length, stages: eff });
-        const viol = cooling.enabled && circuits.length ? validatePipeLayout(grid, circuits, cooling.layout).violations.length : 0;
-        setPipeWarning(!cooling.enabled ? null : !circuits.length ? 'No hay región del concreto con el recubrimiento indicado: reduzca el recubrimiento o el espaciamiento.' : viol ? `Aviso: ${viol} puntos del trazado quedan a menos del recubrimiento respecto a una superficie.` : null);
+        const viol = cooling.enabled && circuits.length ? validatePipeLayout(grid, circuits, { ...cooling.layout, outerDiameter: cooling.pipe.outerDiameter }).violations.length : 0;
+        setPipeWarning(!cooling.enabled ? null : !circuits.length ? 'No hay región del concreto con el recubrimiento indicado: reduzca el recubrimiento o el espaciamiento.' : viol ? `Aviso: ${viol} puntos del trazado quedan a menos del recubrimiento o del despeje mínimo entre tuberías.` : lay.warnings.length ? lay.warnings.slice(0, 3).join(' ') : null);
         if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: placeSensors(grid, faces, circuits, sensorSettings) });
       } catch {
         dispatch({ type: 'preview/set', circuits: [], length: 0, stages: [] });
