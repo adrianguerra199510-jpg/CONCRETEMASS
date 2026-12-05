@@ -1,0 +1,279 @@
+/**
+ * CONCRETEMASS — Contrato compartido entre módulos.
+ * Escrito por el líder. Los módulos deben implementar exactamente estas firmas.
+ *
+ * Convenciones:
+ *  - Unidades SI internas: m, s, kg, J, W, °C (temperaturas en °C; convertir a K solo en Arrhenius).
+ *  - En la UI el tiempo se muestra en horas; en el solver el paso se maneja en segundos.
+ *  - Sistema de coordenadas del MODELO: Z hacia arriba (como IFC). El visor configura camera.up = (0,0,1).
+ */
+
+// ───────────────────────────── Geometría ─────────────────────────────
+
+export type Vec3 = [number, number, number];
+
+export interface BBox {
+  min: Vec3;
+  max: Vec3;
+}
+
+/** Superficie triangulada cerrada de un elemento de concreto, coordenadas del modelo (m, Z arriba). */
+export interface ConcreteBody {
+  id: string;
+  name: string;
+  /** Origen: 'ifc' (importado) o 'box' (paramétrico). */
+  source: 'ifc' | 'box';
+  /** Tipo IFC si aplica, p.ej. 'IFCFOOTING'. */
+  ifcType?: string;
+  positions: Float32Array; // xyz por vértice
+  indices: Uint32Array; // tríos de índices
+  bbox: BBox;
+  /** Si se incluye en el análisis térmico. */
+  selected: boolean;
+}
+
+/** Caras del bounding box del volumen analizado. */
+export type FaceId = '-x' | '+x' | '-y' | '+y' | '-z' | '+z';
+
+/** Valores del arreglo VoxelGrid.mask */
+export const CELL_AIR = 0;
+export const CELL_CONCRETE = 1;
+export const CELL_SOIL = 2;
+
+/** Malla de volúmenes finitos regular (celdas cúbicas de lado dx). Índice lineal: i + nx*(j + ny*k). */
+export interface VoxelGrid {
+  origin: Vec3; // esquina mínima de la celda (0,0,0)
+  dx: number; // m
+  nx: number;
+  ny: number;
+  nz: number;
+  mask: Uint8Array; // CELL_AIR | CELL_CONCRETE | CELL_SOIL
+  /** Número de celdas de suelo añadidas debajo del concreto (0 si no hay suelo). */
+  soilLayers: number;
+}
+
+// ───────────────────────────── Materiales ─────────────────────────────
+
+/** Mezcla de concreto y parámetros de hidratación (Schindler & Folliard 2005). */
+export interface MixDesign {
+  name: string;
+  cement: number; // kg/m³
+  slag: number; // kg/m³ escoria
+  flyAsh: number; // kg/m³ ceniza volante
+  flyAshCaO: number; // fracción 0–1 de CaO en la ceniza
+  water: number; // kg/m³
+  /** Calor total del cemento Portland, J/kg (≈ 4.6e5 tipo I). */
+  Hcem: number;
+  /** Parámetros de la curva de hidratación. Si autoAlphaU=true, αu se calcula con Mills. */
+  tau: number; // h
+  beta: number; // –
+  alphaU: number; // –
+  autoAlphaU: boolean;
+  Ea: number; // J/mol energía de activación
+  density: number; // kg/m³ (≈2400)
+  specificHeat: number; // J/(kg·K) (≈950)
+  conductivity: number; // W/(m·K) (≈2.0)
+  /** Coeficiente de dilatación térmica, 1/K (≈10e-6). */
+  alphaThermal: number;
+  /** Resistencia a compresión a 28 d, MPa (para ft y E en el tiempo). */
+  fc28: number;
+}
+
+export interface SoilProps {
+  enabled: boolean;
+  depth: number; // m de suelo modelado bajo el concreto
+  density: number;
+  specificHeat: number;
+  conductivity: number;
+  /** Temperatura constante en el fondo del dominio de suelo, °C. */
+  deepTemperature: number;
+}
+
+// ───────────────────────────── Contornos y clima ─────────────────────────────
+
+export interface Climate {
+  /** Temperatura ambiente media diaria, °C. */
+  ambientMean: number;
+  /** Amplitud de la oscilación diaria (±), °C. Senoidal: máximo a las 15:00, mínimo a las 03:00. */
+  ambientAmplitude: number;
+  wind: number; // m/s
+  /** Irradiancia solar pico al mediodía sobre superficie horizontal, W/m². 0 = sin sol. */
+  solarPeak: number;
+  /** Absortividad solar de la superficie (≈0.65 concreto). */
+  solarAbsorptivity: number;
+  /** Hora del día del vaciado (0–24). t=0 del análisis corresponde a esta hora. */
+  placementHour: number;
+}
+
+/** Condición en una cara del volumen (aplica a todas las caras expuestas con esa orientación). */
+export interface FaceBC {
+  face: FaceId;
+  type: 'ambient' | 'adiabatic';
+  /** Resistencia térmica de encofrado + aislamiento, m²K/W (0 = expuesto). */
+  formworkR: number;
+  /** Hora de retiro del encofrado/aislamiento (después pasa a R=0). Infinity = nunca. */
+  formworkRemovalH: number;
+}
+
+// ───────────────────────────── Enfriamiento ─────────────────────────────
+
+export interface PipeSpec {
+  innerDiameter: number; // m
+  outerDiameter: number; // m
+  pipeConductivity: number; // W/(m·K) (HDPE≈0.4, acero≈45)
+}
+
+export interface CoolingDesign {
+  enabled: boolean;
+  pipe: PipeSpec;
+  /** Caudal por circuito, L/min. */
+  flowLpm: number;
+  /** Temperatura de entrada del agua, °C. */
+  inletTemperature: number;
+  startH: number; // h de inicio del enfriamiento
+  endH: number; // h de fin
+  /** Invertir sentido del flujo cada N horas (0 = nunca). */
+  reverseEveryH: number;
+  layout: PipeLayoutParams;
+}
+
+/** Parámetros del generador de trazado en serpentín. */
+export interface PipeLayoutParams {
+  /** Espaciamiento horizontal entre tramos, m. */
+  spacing: number;
+  /** Espaciamiento vertical entre capas de tuberías, m. */
+  layerSpacing: number;
+  /** Recubrimiento mínimo a las caras del concreto, m. */
+  cover: number;
+  /** Dirección de los tramos largos del serpentín. */
+  runAxis: 'x' | 'y';
+  inletFace: FaceId;
+  outletFace: FaceId;
+  /** 'perLayer': un circuito por capa (todos con el mismo caudal y T entrada). 'series': un solo circuito que recorre todas las capas. */
+  circuitMode: 'perLayer' | 'series';
+  /** Longitud de los tramos que salen del concreto hasta el manifold, m. */
+  stubLength: number;
+}
+
+/** Un circuito de tubería: polilínea ordenada desde la entrada hasta la salida. */
+export interface PipeCircuit {
+  id: string;
+  points: Vec3[];
+}
+
+// ───────────────────────────── Análisis ─────────────────────────────
+
+export interface AnalysisSettings {
+  durationH: number; // horas totales (≈ 168–336)
+  dtH: number; // paso de tiempo, h (≈0.5)
+  dx: number; // tamaño de celda, m (≈0.1–0.25)
+  /** Guardar campo completo cada N horas (para visor y slider de tiempo). */
+  snapshotEveryH: number;
+}
+
+export interface Criteria {
+  maxTemperature: number; // °C (ACI 301: 70)
+  maxDifferential: number; // °C (ACI 301: 19)
+  minCrackIndex: number; // – (JCI: 1.45 prevención)
+}
+
+export interface ProjectInput {
+  name: string;
+  bodies: ConcreteBody[];
+  mix: MixDesign;
+  placementTemperature: number; // °C
+  soil: SoilProps;
+  climate: Climate;
+  faces: FaceBC[]; // 6 entradas, una por FaceId
+  cooling: CoolingDesign;
+  settings: AnalysisSettings;
+  criteria: Criteria;
+}
+
+export type ScenarioId = 'sinEnfriamiento' | 'conEnfriamiento';
+
+/** Campo de temperaturas de todas las celdas en un instante (°C, NaN en aire). */
+export interface Snapshot {
+  timeH: number;
+  temperature: Float32Array; // longitud nx*ny*nz
+  /** Temperatura del agua en cada vértice de cada circuito (vacío si no hay enfriamiento). */
+  waterTemperature: Float32Array[];
+}
+
+/** Series temporales resumidas (una muestra por paso de tiempo). */
+export interface TimeSeries {
+  timeH: number[];
+  maxConcrete: number[]; // °C máxima en el concreto
+  /** Temperatura promedio de las celdas de concreto expuestas a la superficie. */
+  surfaceMean: number[];
+  /** Diferencial máximo núcleo–superficie: Tmax(concreto) − min(T superficie). */
+  differential: number[];
+  ambient: number[];
+  /** Calor removido por las tuberías, W (0 sin enfriamiento). */
+  pipeHeatRemoval: number[];
+  /** T de salida del agua promedio de circuitos, °C (NaN sin enfriamiento). */
+  waterOutlet: number[];
+  /** Índice de fisuración mínimo en el tiempo (ft/σ). */
+  crackIndex: number[];
+}
+
+export interface CriteriaCheck {
+  id: 'maxTemperature' | 'maxDifferential' | 'crackIndex';
+  label: string;
+  value: number;
+  limit: number;
+  pass: boolean;
+  atTimeH: number;
+}
+
+export interface ScenarioResult {
+  scenario: ScenarioId;
+  grid: VoxelGrid;
+  circuits: PipeCircuit[];
+  series: TimeSeries;
+  snapshots: Snapshot[];
+  peak: { temperature: number; timeH: number; cell: Vec3 };
+  maxDifferential: { value: number; timeH: number };
+  checks: CriteriaCheck[];
+  /** Valores intermedios para el reporte (ΔTad, αu, Hu, Re, hi, R', etc.). */
+  calcLog: CalcEntry[];
+}
+
+/** Una línea de memoria de cálculo: fórmula (LaTeX), sustitución, resultado. */
+export interface CalcEntry {
+  section: string; // 'Hidratación', 'Contornos', 'Tuberías', 'Criterios', ...
+  title: string;
+  formulaTex: string;
+  substitutionTex: string;
+  result: number;
+  unit: string;
+  reference: string; // p.ej. 'Schindler & Folliard (2005)'
+  pass?: boolean;
+}
+
+/** Mensajes del worker de análisis → UI. */
+export type WorkerMessage =
+  | { type: 'progress'; scenario: ScenarioId; fraction: number; timeH: number }
+  | { type: 'result'; result: ScenarioResult }
+  | { type: 'error'; message: string };
+
+/** Mensajes UI → worker. */
+export type WorkerRequest = { type: 'run'; input: ProjectInput; scenarios: ScenarioId[] };
+
+// ───────────────────────────── API de módulos (firmas obligatorias) ─────────────────────────────
+// src/core/voxelize.ts
+export type VoxelizeFn = (bodies: ConcreteBody[], dx: number, soil: SoilProps) => VoxelGrid;
+// src/core/pipeLayout.ts
+export type PipeLayoutFn = (grid: VoxelGrid, params: PipeLayoutParams) => PipeCircuit[];
+// src/core/analysis.ts
+export type RunScenarioFn = (
+  input: ProjectInput,
+  grid: VoxelGrid,
+  circuits: PipeCircuit[],
+  scenario: ScenarioId,
+  onProgress?: (fraction: number, timeH: number) => void,
+) => ScenarioResult;
+// src/ifc/importIfc.ts
+export type ImportIfcFn = (data: Uint8Array, wasmPath: string) => Promise<ConcreteBody[]>;
+// src/core/box.ts
+export type MakeBoxFn = (name: string, size: Vec3, origin?: Vec3) => ConcreteBody;

@@ -1,0 +1,130 @@
+# CONCRETEMASS — Arquitectura y especificación técnica (MVP)
+
+Contrato de tipos: `src/shared/types.ts` (no modificar sin aprobación del líder).
+
+## 1. Módulos y archivos
+
+| Módulo | Archivos | Depende de |
+|---|---|---|
+| Núcleo de cálculo (puro TS, sin DOM) | `src/core/hydration.ts`, `boundary.ts`, `pipes.ts`, `thermal.ts`, `criteria.ts`, `analysis.ts` | types |
+| Geometría | `src/core/box.ts`, `voxelize.ts`, `pipeLayout.ts`, `src/ifc/importIfc.ts`, `samples/zapata.ifc` | types, web-ifc |
+| Visor 3D | `src/renderer/viewer/ThermalViewer.ts`, `colormap.ts`, `ViewerPanel.tsx`, `viewer.css` | types, three |
+| UI / flujo | `src/renderer/App.tsx`, `store.ts`, `defaults.ts`, `panels/*.tsx`, `src/worker/analysis.worker.ts`, `src/renderer/report/report.ts`, `charts/*.tsx` | todo lo anterior |
+
+Toda la UI está en español.
+
+## 2. Flujo del usuario
+1. **Geometría**: importar IFC (se listan los elementos; el usuario marca cuáles son el vaciado) o crear un bloque paramétrico.
+2. **Mezcla**, **ambiente y contornos** (6 caras: encofrado R, retiro), **suelo**.
+3. **Análisis previo sin enfriamiento** → T máx, diferencial, índice de fisuración, cumple / no cumple.
+4. **Enfriamiento**: tubería, caudal, T de agua, horario, inversión de flujo, trazado (espaciamiento, capas, recubrimiento, eje), **cara de entrada y de salida elegidas haciendo clic en el visor**. Vista previa inmediata del trazado.
+5. **Análisis con enfriamiento** → comparación lado a lado.
+6. **Reporte** HTML + KaTeX → PDF.
+
+## 3. Método numérico
+
+### 3.1 Discretización
+Volúmenes finitos en malla regular de celdas cúbicas `dx` (VoxelGrid). Se deja **1 celda de aire de margen** alrededor del concreto/suelo. Incógnita: T por celda activa (concreto o suelo). Aire = no activo.
+
+Ecuación: ρc ∂T/∂t = ∇·(k∇T) + q̇
+
+Euler implícito (θ = 1), paso `dtH`. Por celda P:
+
+(ρc V/Δt + Σ G_nb + Σ G_bc + G_pipe) T_P − Σ G_nb T_nb = ρc V/Δt T_P^old + Q̇_hid V + Σ G_bc T_amb + q_sol A + G_pipe T_w,in
+
+- Conductancia entre celdas activas: G = A·k_h/dx, con k_h = 2k₁k₂/(k₁+k₂), A = dx².
+- Sistema SPD → **PCG con precondicionador Jacobi, sin matriz** (stencil de 7 puntos), tol relativa 1e-8, máx 1000 iter.
+
+### 3.2 Hidratación (Schindler & Folliard 2005)
+- Edad equivalente (Arrhenius, Freiesleben Hansen–Pedersen): Δt_e = exp[(E_a/R)(1/T_r − 1/T)]·Δt, T_r = 296.15 K, R = 8.314 J/(mol·K), T en K. Se usa T = (T^old + T^new)/2 con **una corrección de Picard** por paso (resolver, recalcular fuente, resolver de nuevo).
+- Grado de hidratación: α(t_e) = α_u·exp[−(τ/t_e)^β] (t_e y τ en h).
+- α_u (Mills, si autoAlphaU): α_u = 1.031·(w/cm)/(0.194 + w/cm) + 0.50·p_FA + 0.30·p_SLAG, máx 1.0. p = fracción en masa del cementante.
+- Calor total: H_u = H_cem·p_cem + 461 000·p_SLAG + 1 800 000·p_FA,CaO·p_FA (J/kg), con p_FA,CaO = flyAshCaO.
+- C_c = cement + slag + flyAsh (kg/m³).
+- Calor liberado en el paso: Q̇ = H_u·C_c·[α(t_e^new) − α(t_e^old)]/Δt (W/m³).
+- Elevación adiabática de referencia: ΔT_ad = H_u·C_c·α_u/(ρc).
+- Las celdas de suelo no generan calor.
+
+### 3.3 Contornos (caras de celdas activas que tocan aire o el borde de la malla)
+- La orientación de la cara (±x, ±y, ±z) decide qué FaceBC aplica.
+- `adiabatic` → G_bc = 0.
+- `ambient` → G_bc = A / (1/h + R_f), con R_f = formworkR mientras t < formworkRemovalH y 0 después.
+- h combinado convección + radiación (Jürges): h = 5.6 + 3.9v si v ≤ 5 m/s; h = 7.2·v^0.78 si v > 5. **No sumar radiación aparte** (ya está incluida).
+- T_amb(t) = mean + amp·sin(2π(hora − 9)/24), donde hora = (placementHour + t_h) mod 24 → máximo a las 15:00.
+- Sol solo en caras +z: q_sol = a·G_peak·max(0, sin(π(hora − 6)/12)) W/m², y solo si no hay encofrado (R_f = 0).
+- Suelo: celdas de suelo con propiedades SoilProps; la cara inferior del dominio de suelo tiene T fija = deepTemperature (G = A·k/(dx/2)). Las caras laterales del suelo que tocan el borde de la malla son adiabáticas; las caras superiores del suelo que tocan aire usan la BC de '+z'.
+- La T inicial del suelo es deepTemperature y la del concreto es placementTemperature.
+
+### 3.4 Tuberías de enfriamiento (solo en el escenario `conEnfriamiento` y entre startH y endH)
+Agua: ρ_w = 998 kg/m³, c_w = 4186 J/(kg·K), μ = 1.0e-3 Pa·s, k_w = 0.60 W/(m·K), Pr = c_w·μ/k_w.
+- ṁ = ρ_w·Q (Q = flowLpm/60000 m³/s). Re = 4ṁ/(π·D_i·μ).
+- Nu: si Re < 2300 → 3.66 (laminar); si 2300 ≤ Re < 10 000 → Gnielinski con f = (0.79·ln Re − 1.64)^−2, Nu = (f/8)(Re − 1000)Pr / [1 + 12.7·(f/8)^0.5·(Pr^(2/3) − 1)]; si Re ≥ 10 000 → Dittus-Boelter 0.023·Re^0.8·Pr^0.4.
+- h_i = Nu·k_w/D_i.
+- Resistencia por metro: R' = 1/(h_i·π·D_i) + ln(D_o/D_i)/(2π·k_p) + ln(r_e/r_o)/(2π·k_c), con r_e = 0.208·dx (radio equivalente de Peaceman), r_o = D_o/2. Si r_e ≤ r_o, el último término es 0 y se registra una advertencia en calcLog.
+- Cada circuito se subdivide en tramos de longitud ≤ dx/2. Cada tramo se asigna a la celda que contiene su punto medio. Los tramos en celdas no activas no intercambian calor.
+- Por tramo de longitud L: NTU = L/(ṁ·c_w·R'), G_pipe = ṁ·c_w·(1 − e^(−NTU)). Se acopla **implícitamente**: G_pipe va a la diagonal y G_pipe·T_w,in al lado derecho, con T_w,in del tramo tomado del paso anterior.
+- Tras resolver, se marcha el agua a lo largo del circuito: T_w,out = T_c + (T_w,in − T_c)·e^(−NTU). El primer tramo recibe inletTemperature.
+- Inversión: si reverseEveryH > 0 y floor((t − startH)/reverseEveryH) es impar, el circuito se recorre al revés.
+- Calor removido total = Σ ṁ·c_w·(T_w,out,circuito − T_in) (W).
+
+### 3.5 Esfuerzo y fisuración (simplificado ACI 207.2R / JCI; en el reporte se declara como simplificación)
+- Edad: t_e en días, de la celda de superficie más fría.
+- f_c(t) = fc28·t/(4 + 0.85·t) (ACI 209, t en días).
+- E(t) = 4700·√f_c(t) MPa (ACI 318). E_eff = E/(1 + φ) con φ = 1.0 (fluencia a edad temprana).
+- f_t(t) = 0.33·√f_c(t) MPa (tracción directa).
+- σ_t = K_r·E_eff·α·ΔT con K_r = 0.5 y ΔT = diferencial núcleo–superficie.
+- I_cr = f_t/σ_t. Si σ_t ≤ 0, se guarda 99.
+
+### 3.6 Resultados
+- Series por paso (TimeSeries).
+- Snapshots cada snapshotEveryH, más el instante del pico.
+- Celdas de superficie: celdas de concreto con al menos una cara en BC `ambient`.
+- Diferencial = max T(concreto) − min T(superficie).
+- Criterios: T_máx ≤ maxTemperature; diferencial ≤ maxDifferential; mín I_cr ≥ minCrackIndex (evaluado solo después de t = 12 h).
+
+### 3.7 calcLog (memoria de cálculo), mínimo
+Composición (C_c, w/cm, p's), α_u, H_u, Q_∞ = H_u·C_c·α_u, ΔT_ad, T_0 + ΔT_ad, ecuación de edad equivalente, ecuación de α(t_e), h por velocidad de viento, U efectivo de cada cara, ṁ, Re, Pr, Nu y la correlación usada, h_i, cada término de R', longitud total de tubería, T_máx, diferencial, f_t, E_eff, σ_t, I_cr en el instante crítico, y cada criterio con cumple / no cumple. Cada entrada lleva fórmula LaTeX, sustitución numérica LaTeX, resultado, unidad y referencia.
+
+## 4. Visor 3D (amigable)
+Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
+
+```ts
+class ThermalViewer {
+  constructor(container: HTMLElement)
+  setBodies(bodies: ConcreteBody[]): void            // concreto gris claro, aristas marcadas
+  setConcreteOpacity(opacity: number): void          // 0.05–1; transparente → depthWrite=false, tuberías visibles
+  setCircuits(circuits: PipeCircuit[], outerDiameter: number): void // TubeGeometry, mínimo 3 cm de grosor visual
+  setWaterTemperatures(temps: Float32Array[] | null, range: [number, number]): void // color por vértice
+  setInletOutlet(inlet: FaceId, outlet: FaceId, bbox: BBox): void // flechas: entrada azul, salida roja, con etiqueta
+  setTemperatureField(grid: VoxelGrid | null, temperature: Float32Array | null, range: [number, number]): void
+  setSection(axis: 'x'|'y'|'z', enabled: boolean, position01: number, flip: boolean): void
+  setPickMode(mode: 'none'|'inlet'|'outlet', onPick: (face: FaceId) => void): void // hover resalta la cara del bbox
+  onProbe(cb: (p: { point: Vec3; temperature: number | null } | null) => void): void
+  setView(preset: 'iso'|'top'|'front'|'side'): void
+  fitToModel(): void
+  dispose(): void
+}
+```
+
+- **Secciones**: hasta 3 planos simultáneos (X, Y, Z) con clippingPlanes locales sobre el concreto. En cada plano activo se dibuja una **tapa coloreada con el campo de temperaturas** (DataTexture muestreada de la malla de vóxeles, interpolación trilineal, alfa 0 fuera del concreto). Si no hay resultados, la tapa es gris sólido.
+- **Sonda**: al pasar el mouse sobre una tapa se reporta el punto y la temperatura.
+- **Colormap**: tipo "turbo" con leyenda en °C.
+- **Interacción**: auto-ajuste de cámara, botones de vista (Iso / Planta / Frontal / Lateral), alternar alambre, ejes XYZ y escala.
+
+`ViewerPanel.tsx` props:
+```ts
+interface ViewerPanelProps {
+  bodies: ConcreteBody[];
+  circuits: PipeCircuit[];
+  pipeOuterDiameter: number;
+  inletFace: FaceId; outletFace: FaceId; showInletOutlet: boolean;
+  result: ScenarioResult | null;       // escenario mostrado
+  snapshotIndex: number;               // índice en result.snapshots
+  pickMode: 'none' | 'inlet' | 'outlet';
+  onFacePicked: (face: FaceId, mode: 'inlet' | 'outlet') => void;
+}
+```
+La barra de herramientas superpuesta del visor contiene opacidad del concreto, las 3 secciones (casilla + deslizador + invertir), las vistas, alambre y la leyenda. El rango de colores es min/max sobre todos los snapshots del resultado.
+
+## 5. Proyecto por defecto (demo)
+Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con triplay R = 0.1 retirado a las 72 h; +z expuesta con R = 0.1 (mantas). Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
