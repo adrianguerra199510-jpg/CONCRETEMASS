@@ -296,10 +296,12 @@ function buildCalcLog(
   for (const d of FACE_ORDER) {
     const bc = faces.find((b) => b.face === d);
     if (!bc) continue;
-    const U = faceU(bc, climate.wind, 0);
+    const kc = mix.conductivity;
+    const dxm = settings.dx;
+    const U = faceU(bc, climate.wind, 0, kc, dxm);
     const ad = bc.type !== 'ambient';
-    add('Contornos', `U efectivo cara ${FACE_NAME[d]}${ad ? ' (adiabática)' : ''}`, 'U = \\dfrac{1}{1/h + R_f}',
-      ad ? 'U = 0\\ (\\text{adiabática})' : `U = \\dfrac{1}{1/${t(hw)} + ${t(bc.formworkR)}}`, U, 'W/(m²·K)', 'ARQUITECTURA 3.3; ACI 207.2R');
+    add('Contornos', `U efectivo cara ${FACE_NAME[d]}${ad ? ' (adiabática)' : ''}`, 'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + R_f + \\dfrac{1}{h}}',
+      ad ? 'U = 0\\ (\\text{adiabática})' : `U = \\dfrac{1}{\\dfrac{${t(dxm)}}{2\\cdot${t(kc)}} + ${t(bc.formworkR)} + \\dfrac{1}{${t(hw)}}}`, U, 'W/(m²·K)', 'ARQUITECTURA 3.3; ACI 207.2R');
   }
 
   // ── Tuberías ──

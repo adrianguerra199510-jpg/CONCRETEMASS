@@ -44,6 +44,7 @@ export class ThermalSolver {
   readonly surface: Int32Array;
 
   private readonly input: ProjectInput;
+  private readonly mask: Uint8Array;
   private readonly kcell: Float64Array;
   private readonly gxp: Float64Array;
   private readonly gxm: Float64Array;
@@ -81,6 +82,7 @@ export class ThermalSolver {
 
   constructor(input: ProjectInput, grid: VoxelGrid) {
     this.input = input;
+    this.mask = grid.mask;
     this.grid = grid;
     const { nx, ny, nz, dx, mask } = grid;
     const n = nx * ny * nz;
@@ -200,12 +202,16 @@ export class ThermalSolver {
 
     // Contornos en t_new (Euler implícito).
     const Tamb = ambientTemperature(tNew, climate);
-    const U = [0, 0, 0, 0, 0, 0];
+    const dxc = this.grid.dx;
+    const U = [0, 0, 0, 0, 0, 0]; // concreto
+    const Us = [0, 0, 0, 0, 0, 0]; // suelo (solo la cara +z se usa)
     const qs = [0, 0, 0, 0, 0, 0];
     for (let d = 0; d < 6; d++) {
       const bc = faces.find((b) => b.face === FACE_ORDER[d]);
       if (!bc) continue;
-      U[d] = faceU(bc, climate.wind, tNew);
+      // G_bc = A/(dx/(2k) + R_f + 1/h): k de la celda (concreto o suelo), ARQUITECTURA 3.3.
+      U[d] = faceU(bc, climate.wind, tNew, this.input.mix.conductivity, dxc);
+      Us[d] = faceU(bc, climate.wind, tNew, soil.conductivity, dxc);
       // Sol solo en +z y solo sin encofrado (R_f = 0).
       if (d === 5 && U[d] > 0 && formworkResistance(bc, tNew) === 0) qs[d] = solarFlux(tNew, climate);
     }
@@ -221,9 +227,10 @@ export class ThermalSolver {
       const bits = this.bcBits[b];
       let g = 0;
       let qa = 0;
+      const Uc = this.mask[c] === CELL_SOIL ? Us : U;
       for (let d = 0; d < 6; d++) {
         if (bits & (1 << d)) {
-          g += A * U[d];
+          g += A * Uc[d];
           qa += A * qs[d];
         }
       }

@@ -57,6 +57,27 @@ function colorRange(result: ScenarioResult | null): [number, number] {
   return [lo, hi];
 }
 
+/** Rango de colores del agua (°C): min/max de las temperaturas del agua en todos los snapshots, ignorando NaN. */
+function waterRange(result: ScenarioResult | null): [number, number] | null {
+  if (!result) return null;
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const s of result.snapshots) {
+    for (const arr of s.waterTemperature ?? []) {
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  lo = Math.floor(lo);
+  hi = Math.ceil(hi);
+  if (hi <= lo) hi = lo + 1;
+  return [lo, hi];
+}
+
 const fmtT = (h: number) => (Math.abs(h - Math.round(h)) < 0.05 ? String(Math.round(h)) : h.toFixed(1));
 const GRADIENT = colormapCssGradient();
 const SECTION_LABEL: Record<Axis, string> = { x: 'Corte X', y: 'Corte Y', z: 'Corte Z' };
@@ -78,8 +99,10 @@ export function ViewerPanel(props: ViewerPanelProps) {
   });
   const [probe, setProbe] = useState<{ point: Vec3; temperature: number | null } | null>(null);
   const [ready, setReady] = useState(false);
+  const [wire, setWire] = useState(false);
 
   const range = useMemo(() => colorRange(result), [result]);
+  const wRange = useMemo(() => waterRange(result), [result]);
   const snap = result && result.snapshots.length ? result.snapshots[Math.min(Math.max(snapshotIndex, 0), result.snapshots.length - 1)] : null;
 
   // Montaje / desmontaje
@@ -115,8 +138,11 @@ export function ViewerPanel(props: ViewerPanelProps) {
     if (!v) return;
     v.setTemperatureField(result?.grid ?? null, snap?.temperature ?? null, range);
     const wt = snap && snap.waterTemperature && snap.waterTemperature.length ? snap.waterTemperature : null;
-    v.setWaterTemperatures(wt, range);
-  }, [result, snap, range, ready]);
+    v.setWaterTemperatures(wt, wRange ?? range);
+  }, [result, snap, range, wRange, ready]);
+  useEffect(() => {
+    viewerRef.current?.setWireframe(wire);
+  }, [wire, ready]);
   useEffect(() => {
     const v = viewerRef.current;
     if (!v) return;
@@ -234,24 +260,43 @@ export function ViewerPanel(props: ViewerPanelProps) {
             <button type="button" onClick={() => viewerRef.current?.fitToModel()}>
               Ajustar
             </button>
+            <button type="button" className={wire ? 'cmv-active' : ''} onClick={() => setWire((w) => !w)} title="Mostrar la malla del concreto">
+              Alambre
+            </button>
           </div>
         </div>
       )}
 
       {result && snap && (
         <div className="cmv-legend">
-          <div className="cmv-legend-title">
-            t = {fmtT(snap.timeH)} h
-            <small>Temperatura (°C)</small>
-          </div>
-          <div className="cmv-legend-body">
-            <div className="cmv-bar" style={{ background: GRADIENT }} />
-            <div className="cmv-ticks">
-              <span>{range[1]}</span>
-              <span>{Math.round((range[0] + range[1]) / 2)}</span>
-              <span>{range[0]}</span>
+          <div className="cmv-legend-col">
+            <div className="cmv-legend-title">
+              t = {fmtT(snap.timeH)} h
+              <small>Temperatura (°C)</small>
+            </div>
+            <div className="cmv-legend-body">
+              <div className="cmv-bar" style={{ background: GRADIENT }} />
+              <div className="cmv-ticks">
+                <span>{range[1]}</span>
+                <span>{Math.round((range[0] + range[1]) / 2)}</span>
+                <span>{range[0]}</span>
+              </div>
             </div>
           </div>
+          {wRange && snap.waterTemperature && snap.waterTemperature.length > 0 && (
+            <div className="cmv-legend-col cmv-legend-water">
+              <div className="cmv-legend-title">
+                <small>Agua (°C)</small>
+              </div>
+              <div className="cmv-legend-body" style={{ height: 90 }}>
+                <div className="cmv-bar" style={{ background: GRADIENT }} />
+                <div className="cmv-ticks">
+                  <span>{wRange[1]}</span>
+                  <span>{wRange[0]}</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

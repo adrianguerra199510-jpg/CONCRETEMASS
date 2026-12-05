@@ -68,6 +68,16 @@ export function initialState(project: ProjectInput = createDefaultProject()): Ap
   };
 }
 
+/** Índice del snapshot más cercano al instante del pico de temperatura. */
+function peakIndex(r: ScenarioResult | undefined): number {
+  if (!r || !r.snapshots.length) return 0;
+  let best = 0;
+  for (let i = 1; i < r.snapshots.length; i++) {
+    if (Math.abs(r.snapshots[i].timeH - r.peak.timeH) < Math.abs(r.snapshots[best].timeH - r.peak.timeH)) best = i;
+  }
+  return best;
+}
+
 export function reducer(s: AppState, a: Action): AppState {
   switch (a.type) {
     case 'project/replace':
@@ -75,7 +85,7 @@ export function reducer(s: AppState, a: Action): AppState {
     case 'project/update':
       return { ...s, project: a.fn(s.project), stale: Object.keys(s.results).length > 0 ? true : s.stale };
     case 'view/scenario':
-      return { ...s, visibleScenario: a.scenario, snapshotIndex: 0 };
+      return { ...s, visibleScenario: a.scenario, snapshotIndex: peakIndex(s.results[a.scenario]) };
     case 'view/snapshot':
       return { ...s, snapshotIndex: a.index };
     case 'pick/set':
@@ -97,7 +107,7 @@ export function reducer(s: AppState, a: Action): AppState {
         results: { ...s.results, [a.result.scenario]: a.result },
         progress: { ...s.progress, [a.result.scenario]: 1 },
         visibleScenario: a.result.scenario,
-        snapshotIndex: 0,
+        snapshotIndex: peakIndex(a.result),
         stale: false,
       };
     case 'run/finish':

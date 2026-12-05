@@ -97,10 +97,10 @@ describe('2. conducción 1D vs erf', () => {
         t += dtH;
       }
       let maxErr = 0;
-      // G_bc = A/(1/h + R_f) (spec 3.3) no incluye la media celda: con h grande impone Ts en el CENTRO de la
-      // celda superficial, por lo que z se mide desde ese centro.
-      for (let k = 0; k < N - 1; k++) {
-        const z = (N - 1 - k) * dx;
+      // G_bc = A/(dx/(2k) + R_f + 1/h) (spec 3.3) incluye la media celda: con h grande la CARA queda a Ts,
+      // y z se mide desde la cara (centro de celda k a (N-1-k+0.5)·dx).
+      for (let k = 0; k < N; k++) {
+        const z = (N - 1 - k + 0.5) * dx;
         const Tex = 20 + 20 * erf(z / (2 * Math.sqrt(a * tc * 3600)));
         maxErr = Math.max(maxErr, Math.abs(solver.T[k] - Tex));
       }

@@ -17,7 +17,8 @@ const DEFAULT_SELECTED = new Set([
  *   (x, y, z)_ifc  ->  (x, z, -y)_web-ifc
  * Se convierte a Z arriba (modelo): (x, y, z)_web = (X, Z, -Y)  =>  (X, Y, Z)_modelo = (x, -z, y)_web.
  * Es una rotación propia (det = +1), así que el sentido de los triángulos se conserva.
- * `wasmPath`: carpeta que contiene los .wasm (con '/' final), tratada como ruta absoluta/URL.
+ * `wasmPath`: carpeta que contiene los .wasm (con '/' final), URL absoluta (p.ej. new URL('./wasm/', document.baseURI).href);
+ * se usa SetWasmPath(..., absolute=true) para que web-ifc no anteponga la ruta del script.
  */
 export const importIfc: ImportIfcFn = async (data: Uint8Array, wasmPath: string): Promise<ConcreteBody[]> => {
   const api = new WebIFC.IfcAPI();

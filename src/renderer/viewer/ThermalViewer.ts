@@ -219,6 +219,13 @@ export class ThermalViewer {
     this.markDirty();
   }
 
+  /** Alambre: muestra la malla triangulada del concreto. */
+  setWireframe(on: boolean): void {
+    this.matSel.wireframe = on;
+    this.matUnsel.wireframe = on;
+    this.markDirty();
+  }
+
   setConcreteOpacity(opacity: number): void {
     this.opacity = Math.min(1, Math.max(0.05, opacity));
     this.applyOpacity();
@@ -451,7 +458,7 @@ export class ThermalViewer {
     const fov = THREE.MathUtils.degToRad(this.camera.fov);
     const aspect = Math.max(this.camera.aspect, 0.3);
     const fovEff = aspect < 1 ? 2 * Math.atan(Math.tan(fov / 2) * aspect) : fov;
-    const dist = (diag / 2 / Math.sin(fovEff / 2)) * 1.15;
+    const dist = (diag / 2 / Math.sin(fovEff / 2)) * 1.5; // margen para flechas y etiquetas de entrada/salida
     const toOff = dirUnit.clone().multiplyScalar(dist);
     const fromOff = this.camera.position.clone().sub(this.controls.target);
     if (!animate) {

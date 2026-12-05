@@ -6,7 +6,8 @@ import zapataUrl from '../../../samples/zapata.ifc?url';
 import { useProjectActions, useStore } from '../store';
 import { NumField, Section } from './fields';
 
-const WASM_PATH = './wasm/';
+// URL absoluta resuelta contra la página: válida en http(s) (vite dev/build) y bajo file:// (Electron).
+const wasmPath = () => new URL('./wasm/', document.baseURI).href;
 
 function dims(b: ConcreteBody): string {
   const d = [0, 1, 2].map((i) => (b.bbox.max[i] - b.bbox.min[i]).toFixed(2));
@@ -27,7 +28,7 @@ export function GeometryPanel() {
     setBusy(true);
     setMsg(null);
     try {
-      const list = await importIfc(await getData(), WASM_PATH);
+      const list = await importIfc(await getData(), wasmPath());
       if (list.length === 0) setMsg('El archivo no contiene elementos de concreto reconocibles.');
       act.patch({ bodies: list });
     } catch (e) {

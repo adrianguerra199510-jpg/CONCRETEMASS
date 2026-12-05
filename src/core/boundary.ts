@@ -30,13 +30,17 @@ export function formworkResistance(bc: FaceBC, tH: number): number {
   return tH < bc.formworkRemovalH ? bc.formworkR : 0;
 }
 
-/** Transmitancia U = 1/(1/h + R_f), W/(m²·K); 0 si la cara es adiabática. */
-export function faceU(bc: FaceBC, wind: number, tH: number): number {
+/**
+ * Transmitancia efectiva centro de celda -> ambiente, W/(m²·K):
+ * U = 1/(dx/(2k) + R_f + 1/h)  (media celda de conducción + encofrado + película h). ARQUITECTURA 3.3.
+ * k: conductividad de la celda, W/(m·K); dx: lado de celda, m. 0 si la cara es adiabática.
+ */
+export function faceU(bc: FaceBC, wind: number, tH: number, k: number, dx: number): number {
   if (bc.type !== 'ambient') return 0;
-  return 1 / (1 / hCombined(wind) + formworkResistance(bc, tH));
+  return 1 / (dx / (2 * k) + formworkResistance(bc, tH) + 1 / hCombined(wind));
 }
 
-/** G_bc = A/(1/h + R_f), W/K, con A en m². 0 si adiabática. */
-export function faceConductance(bc: FaceBC, wind: number, tH: number, area: number): number {
-  return area * faceU(bc, wind, tH);
+/** G_bc = A/(dx/(2k) + R_f + 1/h), W/K, con A en m². 0 si adiabática. */
+export function faceConductance(bc: FaceBC, wind: number, tH: number, area: number, k: number, dx: number): number {
+  return area * faceU(bc, wind, tH, k, dx);
 }
