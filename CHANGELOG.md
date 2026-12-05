@@ -1,8 +1,10 @@
 # Registro de cambios
 
-## Sin publicar
+## 0.1.3
 
-- Circuitos por capa (1–6): cada capa se divide en franjas, cada una con su serpentín y sus acometidas; sentido del agua alternable (circuitos vecinos, capas o damero) para contraflujo. Ids `C{capa}.{franja}` / `S{franja}`; flechas de entrada/salida por circuito en el visor, tabla de circuitos y planos de tuberías en el reporte, y variantes k / contraflujo y costo por circuito en el optimizador. Proyectos versión 6.
+- Circuitos por capa (1–6): cada capa se divide en franjas, cada una con su serpentín y sus acometidas; sentido del agua alternable (circuitos vecinos, capas o damero) para contraflujo. Ids `C{capa}.{franja}` / `S{franja}`; flechas de entrada/salida por circuito en el visor, tabla de circuitos y planos de tuberías en el reporte, y variantes k / contraflujo y costo por circuito en el optimizador. Proyectos versión 6 (migra los ids de circuito de las termocuplas de agua).
+- Visor 3D: casillas para ocultar las tuberías y las flechas de entrada/salida.
+- Esfuerzos, índice de fisuración y fisuración con color continuo en las caras y en los cortes (campo promediado a nodos), concreto opaco y corte central por defecto; opción "Ver malla de elementos" para la vista por elementos.
 
 ## 0.1.2
 
