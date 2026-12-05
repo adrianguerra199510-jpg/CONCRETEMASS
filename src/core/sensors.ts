@@ -57,7 +57,7 @@ function edt1d(f: Float64Array, n: number, v: Int32Array, z: Float64Array, out: 
 }
 
 /** EDT 3D exacta separable (cuadrado de la distancia en unidades de red) sobre un arreglo nx·ny·nz con fuentes = 0. */
-function edt3d(src: Uint8Array, nx: number, ny: number, nz: number): Float64Array {
+export function edt3d(src: Uint8Array, nx: number, ny: number, nz: number): Float64Array {
   const N = nx * ny * nz;
   const d = new Float64Array(N);
   for (let i = 0; i < N; i++) d[i] = src[i] ? 0 : INF;

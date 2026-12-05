@@ -121,7 +121,7 @@ describe('generatePipeLayout', () => {
         expect(d.filter(Boolean).length).toBe(1);
       }
       // espaciamiento entre tramos (y distintos de los internos)
-      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].sort((p, q) => p - q);
+      const ys = [...new Set(inner.map((p) => +p[1].toFixed(6)))].filter((y) => Math.abs(y - Math.round(y - 0.5) - 0.5) < 1e-6).sort((p, q) => p - q); // sin la conexión interior a la salida (centro del hueco)
       expect(ys.length).toBe(6);
       for (let i = 1; i < ys.length; i++) expect(ys[i] - ys[i - 1]).toBeCloseTo(1.0, 9);
       expect((ys[0] - 0.5 + (bb.max[1] - 0.5 - ys[5])) ).toBeCloseTo(0, 9); // centrado

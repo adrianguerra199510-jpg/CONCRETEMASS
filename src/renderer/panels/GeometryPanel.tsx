@@ -2,12 +2,22 @@ import { useState } from 'react';
 import type { ConcreteBody } from '../../shared/types';
 import { importIfc } from '../../ifc/importIfc';
 import { makeBox } from '../../core/box';
+import { makeHollowBox, makePrism, makeTruncatedPyramid } from '../../core/shapes';
 import zapataUrl from '../../../samples/zapata.ifc?url';
 import { useProjectActions, useStore } from '../store';
-import { NumField, Section } from './fields';
+import { NumField, SelectField, Section } from './fields';
 
 // URL absoluta resuelta contra la página: válida en http(s) (vite dev/build) y bajo file:// (Electron).
 const wasmPath = () => new URL('./wasm/', document.baseURI).href;
+
+type Shape = 'bloque' | 'piramide' | 'prisma' | 'hueco';
+
+/** "x,y; x,y; …" → vértices; null si hay menos de 3 o alguno no es numérico. */
+function parsePolygon(text: string): [number, number][] | null {
+  const pts = text.split(';').map((t) => t.trim()).filter(Boolean).map((t) => t.split(/[,\s]+/).map(Number));
+  if (pts.length < 3 || pts.some((p) => p.length !== 2 || p.some((v) => !Number.isFinite(v)))) return null;
+  return pts as [number, number][];
+}
 
 function dims(b: ConcreteBody): string {
   const d = [0, 1, 2].map((i) => (b.bbox.max[i] - b.bbox.min[i]).toFixed(2));
@@ -23,6 +33,32 @@ export function GeometryPanel() {
   const [L, setL] = useState(8);
   const [B, setB] = useState(6);
   const [H, setH] = useState(2.5);
+  const [shape, setShape] = useState<Shape>('bloque');
+  const [topL, setTopL] = useState(4);
+  const [topB, setTopB] = useState(3);
+  const [vL, setVL] = useState(3);
+  const [vB, setVB] = useState(3);
+  const [vH, setVH] = useState(1.5);
+  const [polyText, setPolyText] = useState('0,0; 8,0; 8,3; 3,3; 3,8; 0,8');
+  const poly = parsePolygon(polyText);
+  const shapeOk =
+    shape === 'prisma' ? poly !== null && H > 0
+    : shape === 'piramide' ? L > 0 && B > 0 && H > 0 && topL >= 0 && topB >= 0
+    : shape === 'hueco' ? L > 0 && B > 0 && H > 0 && vL > 0 && vB > 0 && vH > 0 && vL < L && vB < B && vH < H
+    : L > 0 && B > 0 && H > 0;
+  const createShape = () => {
+    try {
+      const body =
+        shape === 'prisma' ? makePrism('Prisma', poly!, H)
+        : shape === 'piramide' ? makeTruncatedPyramid('Pirámide truncada', L, B, topL, topB, H)
+        : shape === 'hueco' ? makeHollowBox('Bloque con vacío', L, B, H, vL, vB, vH)
+        : makeBox('Bloque', [L, B, H]);
+      act.patch({ bodies: [body] });
+      setMsg(null);
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const load = async (getData: () => Promise<Uint8Array>) => {
     setBusy(true);
@@ -82,22 +118,53 @@ export function GeometryPanel() {
               <span className="body-name">{b.name}</span>
             </label>
             <span className="body-meta">
-              {b.source === 'ifc' ? (b.ifcType ?? 'IFC') : 'Bloque'} · {dims(b)}
+              {b.ifcType ?? (b.source === 'ifc' ? 'IFC' : 'Bloque')} · {dims(b)}
             </span>
           </li>
         ))}
         {bodies.length === 0 && <li className="hint">Sin elementos.</li>}
       </ul>
       <h4>Crear bloque paramétrico</h4>
-      <NumField label="Largo L (x)" unit="m" value={L} onChange={setL} minExclusive />
-      <NumField label="Ancho B (y)" unit="m" value={B} onChange={setB} minExclusive />
+      <SelectField
+        label="Forma"
+        value={shape}
+        options={[
+          { value: 'bloque', label: 'Bloque' },
+          { value: 'piramide', label: 'Pirámide truncada' },
+          { value: 'prisma', label: 'Prisma (polígono en planta)' },
+          { value: 'hueco', label: 'Bloque con vacío interno' },
+        ]}
+        onChange={setShape}
+      />
+      {shape === 'prisma' ? (
+        <label className="field">
+          <span className="field-label">Vértices "x,y; x,y; …" (m)</span>
+          <input type="text" value={polyText} onChange={(e) => setPolyText(e.target.value)} />
+          {poly === null && <span className="msg-error">Polígono inválido (mín. 3 vértices numéricos).</span>}
+        </label>
+      ) : (
+        <>
+          <NumField label="Largo L (x)" unit="m" value={L} onChange={setL} minExclusive />
+          <NumField label="Ancho B (y)" unit="m" value={B} onChange={setB} minExclusive />
+        </>
+      )}
       <NumField label="Alto H (z)" unit="m" value={H} onChange={setH} minExclusive />
-      <button
-        className="btn"
-        disabled={!(L > 0 && B > 0 && H > 0)}
-        onClick={() => act.patch({ bodies: [makeBox('Bloque', [L, B, H])] })}
-      >
-        Crear bloque
+      {shape === 'piramide' && (
+        <>
+          <NumField label="Tope: largo (x)" unit="m" value={topL} onChange={setTopL} />
+          <NumField label="Tope: ancho (y)" unit="m" value={topB} onChange={setTopB} />
+        </>
+      )}
+      {shape === 'hueco' && (
+        <>
+          <NumField label="Vacío: largo (x)" unit="m" value={vL} onChange={setVL} minExclusive />
+          <NumField label="Vacío: ancho (y)" unit="m" value={vB} onChange={setVB} minExclusive />
+          <NumField label="Vacío: alto (z)" unit="m" value={vH} onChange={setVH} minExclusive />
+          <p className="hint">El vacío queda centrado en el bloque.</p>
+        </>
+      )}
+      <button className="btn" disabled={!shapeOk} onClick={createShape}>
+        Crear {shape === 'bloque' ? 'bloque' : 'forma'}
       </button>
     </Section>
   );

@@ -1,12 +1,18 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { FaceId } from '../../shared/types';
 import { voxelize } from '../../core/voxelize';
-import { generatePipeLayout } from '../../core/pipeLayout';
+import { generatePipeLayout, validatePipeLayout } from '../../core/pipeLayout';
 import { placeSensors } from '../../core/sensors';
 import { assignStages } from '../../core/stages';
 import { FACE_IDS, FACE_LABELS } from '../defaults';
 import { useProjectActions, useStore } from '../store';
 import { CheckField, NumField, SelectField, Section } from './fields';
+
+// Aviso del trazado (sin circuitos o con violaciones de recubrimiento), compartido entre el hook de vista previa y el panel.
+let pipeWarning: string | null = null;
+const warnSubs = new Set<() => void>();
+function setPipeWarning(w: string | null) { if (w !== pipeWarning) { pipeWarning = w; warnSubs.forEach((f) => f()); } }
+const usePipeWarning = () => useSyncExternalStore((f) => { warnSubs.add(f); return () => { warnSubs.delete(f); }; }, () => pipeWarning);
 
 const faceOptions = FACE_IDS.map((f) => ({ value: f, label: FACE_LABELS[f] }));
 
@@ -26,6 +32,7 @@ export function usePipePreview() {
       const sel = bodies.filter((b) => b.selected);
       if (sel.length === 0 || !(settings.dx > 0)) {
         dispatch({ type: 'preview/set', circuits: [], length: 0, stages: [] });
+        setPipeWarning(null);
         if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: [] });
         return;
       }
@@ -42,6 +49,8 @@ export function usePipePreview() {
             length += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
           }
         dispatch({ type: 'preview/set', circuits, length, stages: eff });
+        const viol = cooling.enabled && circuits.length ? validatePipeLayout(grid, circuits, cooling.layout).violations.length : 0;
+        setPipeWarning(!cooling.enabled ? null : !circuits.length ? 'No hay región del concreto con el recubrimiento indicado: reduzca el recubrimiento o el espaciamiento.' : viol ? `Aviso: ${viol} puntos del trazado quedan a menos del recubrimiento respecto a una superficie.` : null);
         if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: placeSensors(grid, faces, circuits, sensorSettings) });
       } catch {
         dispatch({ type: 'preview/set', circuits: [], length: 0, stages: [] });
@@ -58,6 +67,7 @@ export function CoolingPanel() {
   const c = state.project.cooling;
   const L = c.layout;
   const off = !c.enabled;
+  const warn = usePipeWarning();
   const pick = (mode: 'inlet' | 'outlet') =>
     dispatch({ type: 'pick/set', mode: state.pickMode === mode ? 'none' : mode });
 
@@ -121,6 +131,7 @@ export function CoolingPanel() {
         <strong>Vista previa del trazado</strong>
         <div>Longitud total de tubería: {state.previewLength.toFixed(1)} m</div>
         <div>Número de circuitos: {state.previewCircuits.length}</div>
+        {c.enabled && warn && <div className="msg-error">{warn}</div>}
       </div>
     </Section>
   );
