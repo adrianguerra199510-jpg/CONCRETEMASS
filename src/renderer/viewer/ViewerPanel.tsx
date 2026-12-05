@@ -1,0 +1,268 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { BBox, ConcreteBody, FaceId, PipeCircuit, ScenarioResult, Vec3 } from '../../shared/types';
+import { ThermalViewer } from './ThermalViewer';
+import { colormapCssGradient } from './colormap';
+import './viewer.css';
+
+export interface ViewerPanelProps {
+  bodies: ConcreteBody[];
+  circuits: PipeCircuit[];
+  pipeOuterDiameter: number;
+  inletFace: FaceId;
+  outletFace: FaceId;
+  showInletOutlet: boolean;
+  result: ScenarioResult | null; // escenario mostrado
+  snapshotIndex: number; // índice en result.snapshots
+  pickMode: 'none' | 'inlet' | 'outlet';
+  onFacePicked: (face: FaceId, mode: 'inlet' | 'outlet') => void;
+  onCancelPick?: () => void;
+}
+
+type Axis = 'x' | 'y' | 'z';
+interface Sec {
+  on: boolean;
+  pos: number;
+  flip: boolean;
+}
+
+function bodiesBBox(bodies: ConcreteBody[]): BBox {
+  const mn: Vec3 = [Infinity, Infinity, Infinity];
+  const mx: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (const b of bodies)
+    for (let i = 0; i < 3; i++) {
+      mn[i] = Math.min(mn[i], b.bbox.min[i]);
+      mx[i] = Math.max(mx[i], b.bbox.max[i]);
+    }
+  if (!bodies.length) return { min: [0, 0, 0], max: [1, 1, 1] };
+  return { min: mn, max: mx };
+}
+
+/** Rango de colores (°C): min/max sobre todos los snapshots, ignorando NaN, redondeado a enteros. */
+function colorRange(result: ScenarioResult | null): [number, number] {
+  if (!result) return [20, 60];
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const s of result.snapshots) {
+    const t = s.temperature;
+    for (let i = 0; i < t.length; i++) {
+      const v = t[i];
+      if (v < lo) lo = v; // NaN no cumple la comparación
+      if (v > hi) hi = v;
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [20, 60];
+  lo = Math.floor(lo);
+  hi = Math.ceil(hi);
+  if (hi <= lo) hi = lo + 1;
+  return [lo, hi];
+}
+
+const fmtT = (h: number) => (Math.abs(h - Math.round(h)) < 0.05 ? String(Math.round(h)) : h.toFixed(1));
+const GRADIENT = colormapCssGradient();
+const SECTION_LABEL: Record<Axis, string> = { x: 'Corte X', y: 'Corte Y', z: 'Corte Z' };
+
+export function ViewerPanel(props: ViewerPanelProps) {
+  const { bodies, circuits, pipeOuterDiameter, inletFace, outletFace, showInletOutlet, result, snapshotIndex, pickMode } =
+    props;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<ThermalViewer | null>(null);
+  const cbRef = useRef(props.onFacePicked);
+  cbRef.current = props.onFacePicked;
+
+  const [collapsed, setCollapsed] = useState(false);
+  const [opacity, setOpacity] = useState(1);
+  const [sec, setSec] = useState<Record<Axis, Sec>>({
+    x: { on: false, pos: 0.5, flip: false },
+    y: { on: false, pos: 0.5, flip: false },
+    z: { on: false, pos: 0.5, flip: false },
+  });
+  const [probe, setProbe] = useState<{ point: Vec3; temperature: number | null } | null>(null);
+  const [ready, setReady] = useState(false);
+
+  const range = useMemo(() => colorRange(result), [result]);
+  const snap = result && result.snapshots.length ? result.snapshots[Math.min(Math.max(snapshotIndex, 0), result.snapshots.length - 1)] : null;
+
+  // Montaje / desmontaje
+  useEffect(() => {
+    const v = new ThermalViewer(hostRef.current!);
+    viewerRef.current = v;
+    v.onProbe((p) => setProbe(p));
+    setReady(true);
+    return () => {
+      v.dispose();
+      viewerRef.current = null;
+      setReady(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    viewerRef.current?.setBodies(bodies);
+  }, [bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setConcreteOpacity(opacity);
+  }, [opacity, ready]);
+  useEffect(() => {
+    viewerRef.current?.setCircuits(circuits, pipeOuterDiameter);
+  }, [circuits, pipeOuterDiameter, ready]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
+    if (showInletOutlet) v.setInletOutlet(inletFace, outletFace, bodiesBBox(bodies));
+    else v.clearInletOutlet();
+  }, [inletFace, outletFace, showInletOutlet, bodies, ready]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
+    v.setTemperatureField(result?.grid ?? null, snap?.temperature ?? null, range);
+    const wt = snap && snap.waterTemperature && snap.waterTemperature.length ? snap.waterTemperature : null;
+    v.setWaterTemperatures(wt, range);
+  }, [result, snap, range, ready]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
+    for (const a of ['x', 'y', 'z'] as Axis[]) v.setSection(a, sec[a].on, sec[a].pos, sec[a].flip);
+  }, [sec, ready]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
+    v.setPickMode(pickMode, (f) => {
+      if (pickMode !== 'none') cbRef.current(f, pickMode);
+    });
+  }, [pickMode, ready]);
+  useEffect(() => {
+    if (pickMode === 'none' || !props.onCancelPick) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') props.onCancelPick?.();
+    };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+  }, [pickMode, props.onCancelPick, props]);
+
+  const setS = (a: Axis, patch: Partial<Sec>) => setSec((s) => ({ ...s, [a]: { ...s[a], ...patch } }));
+  const view = (p: 'iso' | 'top' | 'front' | 'side') => viewerRef.current?.setView(p);
+
+  return (
+    <div className="cmv-root">
+      <div className="cmv-host" ref={hostRef} />
+
+      {pickMode !== 'none' && (
+        <div className="cmv-banner">
+          <span>
+            {pickMode === 'inlet'
+              ? 'Haz clic en la cara de ENTRADA del agua'
+              : 'Haz clic en la cara de SALIDA del agua'}
+          </span>
+          {props.onCancelPick && (
+            <button type="button" onClick={props.onCancelPick}>
+              Cancelar
+            </button>
+          )}
+        </div>
+      )}
+
+      {collapsed ? (
+        <button type="button" className="cmv-expand" onClick={() => setCollapsed(false)} title="Mostrar herramientas">
+          Herramientas
+        </button>
+      ) : (
+        <div className="cmv-toolbar">
+          <div className="cmv-title">
+            <strong>Visor 3D</strong>
+            <button type="button" className="cmv-icon" onClick={() => setCollapsed(true)} title="Ocultar herramientas">
+              ×
+            </button>
+          </div>
+
+          <label className="cmv-row cmv-col">
+            <span>Transparencia del concreto</span>
+            <div className="cmv-inline">
+              <input
+                type="range"
+                min={0.05}
+                max={1}
+                step={0.01}
+                value={opacity}
+                onChange={(e) => setOpacity(parseFloat(e.target.value))}
+              />
+              <span className="cmv-val">{Math.round(opacity * 100)} %</span>
+            </div>
+          </label>
+
+          <div className="cmv-sep" />
+          {(['x', 'y', 'z'] as Axis[]).map((a) => (
+            <div className="cmv-row cmv-section" key={a}>
+              <label className="cmv-check">
+                <input type="checkbox" checked={sec[a].on} onChange={(e) => setS(a, { on: e.target.checked })} />
+                {SECTION_LABEL[a]}
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.005}
+                value={sec[a].pos}
+                disabled={!sec[a].on}
+                onChange={(e) => setS(a, { pos: parseFloat(e.target.value) })}
+                title="Posición del corte"
+              />
+              <button
+                type="button"
+                className="cmv-icon"
+                disabled={!sec[a].on}
+                onClick={() => setS(a, { flip: !sec[a].flip })}
+                title="Invertir el lado conservado"
+              >
+                ⇄
+              </button>
+            </div>
+          ))}
+
+          <div className="cmv-sep" />
+          <div className="cmv-views">
+            <button type="button" onClick={() => view('iso')}>
+              Iso
+            </button>
+            <button type="button" onClick={() => view('top')}>
+              Planta
+            </button>
+            <button type="button" onClick={() => view('front')}>
+              Frontal
+            </button>
+            <button type="button" onClick={() => view('side')}>
+              Lateral
+            </button>
+            <button type="button" onClick={() => viewerRef.current?.fitToModel()}>
+              Ajustar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {result && snap && (
+        <div className="cmv-legend">
+          <div className="cmv-legend-title">
+            t = {fmtT(snap.timeH)} h
+            <small>Temperatura (°C)</small>
+          </div>
+          <div className="cmv-legend-body">
+            <div className="cmv-bar" style={{ background: GRADIENT }} />
+            <div className="cmv-ticks">
+              <span>{range[1]}</span>
+              <span>{Math.round((range[0] + range[1]) / 2)}</span>
+              <span>{range[0]}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {probe && (
+        <div className="cmv-probe">
+          {probe.temperature !== null ? `T = ${probe.temperature.toFixed(1)} °C` : 'T = —'} en (
+          {probe.point.map((c) => c.toFixed(2)).join(', ')}) m
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default ViewerPanel;

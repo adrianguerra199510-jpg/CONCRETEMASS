@@ -1,0 +1,1062 @@
+/**
+ * Visor 3D imperativo (three.js). Sistema de coordenadas: modelo con Z arriba (m).
+ * API según docs/ARQUITECTURA.md §4.
+ */
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import type { BBox, ConcreteBody, FaceId, PipeCircuit, Vec3, VoxelGrid } from '../../shared/types';
+import { CELL_AIR, CELL_SOIL } from '../../shared/types';
+import { temperatureColor } from './colormap';
+
+type Axis = 'x' | 'y' | 'z';
+type ProbeCb = (p: { point: Vec3; temperature: number | null } | null) => void;
+const AXES: Axis[] = ['x', 'y', 'z'];
+const AX_IDX: Record<Axis, number> = { x: 0, y: 1, z: 2 };
+const CAP_RES = 256; // px del lado mayor de la textura de la tapa
+const PIPE_BLUE = new THREE.Color(0x2f80ed);
+
+interface SectionState {
+  enabled: boolean;
+  pos: number;
+  flip: boolean;
+}
+
+interface PipeData {
+  mesh: THREE.Mesh;
+  cum: number[]; // longitud acumulada en cada vértice de la polilínea (m)
+  total: number;
+  rings: number; // número de anillos (N+1)
+  ringVerts: number;
+}
+
+interface Sample {
+  kind: 0 | 1 | 2; // 0 = nada, 1 = concreto, 2 = suelo
+  t: number; // °C (NaN si no hay campo)
+}
+
+export class ThermalViewer {
+  private container: HTMLElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private gizmoScene = new THREE.Scene();
+  private gizmoCam = new THREE.OrthographicCamera(-1.6, 1.6, 1.6, -1.6, 0.1, 20);
+  private resizeObs: ResizeObserver;
+  private raf = 0;
+  private dirty = true;
+  private disposed = false;
+  private width = 1;
+  private height = 1;
+
+  // Contenido
+  private concreteGroup = new THREE.Group();
+  private pipeGroup = new THREE.Group();
+  private arrowGroup = new THREE.Group();
+  private capGroup = new THREE.Group();
+  private gridHelper: THREE.GridHelper | null = null;
+  private matSel: THREE.MeshStandardMaterial;
+  private matUnsel: THREE.MeshStandardMaterial;
+  private edgeSel: THREE.LineBasicMaterial;
+  private edgeUnsel: THREE.LineBasicMaterial;
+  private opacity = 1;
+  private bbox: BBox = { min: [0, 0, 0], max: [1, 1, 1] };
+  private hasBodies = false;
+  private pipes: PipeData[] = [];
+  private circuits: PipeCircuit[] = [];
+  private waterTemps: Float32Array[] | null = null;
+  private waterRange: [number, number] = [0, 1];
+  private inletOutlet: { inlet: FaceId; outlet: FaceId; bbox: BBox } | null = null;
+
+  // Campo y secciones
+  private grid: VoxelGrid | null = null;
+  private field: Float32Array | null = null;
+  private range: [number, number] = [0, 1];
+  private sections: Record<Axis, SectionState> = {
+    x: { enabled: false, pos: 0.5, flip: false },
+    y: { enabled: false, pos: 0.5, flip: false },
+    z: { enabled: false, pos: 0.5, flip: false },
+  };
+  private planes: Record<Axis, THREE.Plane> = {
+    x: new THREE.Plane(new THREE.Vector3(1, 0, 0), 0),
+    y: new THREE.Plane(new THREE.Vector3(0, 1, 0), 0),
+    z: new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
+  };
+  private caps: Record<Axis, { mesh: THREE.Mesh; tex: THREE.DataTexture | null; rect: number[] } | null> = {
+    x: null,
+    y: null,
+    z: null,
+  };
+  private capDirty: Record<Axis, boolean> = { x: false, y: false, z: false };
+
+  // Interacción
+  private probeCb: ProbeCb | null = null;
+  private lastProbeNull = true;
+  private pickMode: 'none' | 'inlet' | 'outlet' = 'none';
+  private onPick: ((f: FaceId) => void) | null = null;
+  private hoverFace: FaceId | null = null;
+  private hoverMesh: THREE.Mesh | null = null;
+  private downXY: [number, number] | null = null;
+  private raycaster = new THREE.Raycaster();
+  private anim: {
+    t0: number;
+    dur: number;
+    fromOff: THREE.Vector3;
+    toOff: THREE.Vector3;
+    fromT: THREE.Vector3;
+    toT: THREE.Vector3;
+  } | null = null;
+
+  constructor(container: HTMLElement) {
+    this.container = container;
+    container.style.background = 'linear-gradient(to bottom, #f7fafd 0%, #d3dde8 100%)';
+    if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.localClippingEnabled = true;
+    this.renderer.autoClear = false;
+    const el = this.renderer.domElement;
+    el.style.display = 'block';
+    el.style.width = '100%';
+    el.style.height = '100%';
+    container.appendChild(el);
+
+    this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+    this.camera.up.set(0, 0, 1);
+    this.camera.position.set(10, -10, 8);
+
+    this.controls = new OrbitControls(this.camera, el);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.12;
+    this.controls.zoomToCursor = true;
+    this.controls.screenSpacePanning = true;
+    this.controls.addEventListener('change', this.markDirty);
+    this.controls.addEventListener('start', this.cancelAnim);
+
+    // Luces
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f96, 1.1));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.6);
+    dir.position.set(-8, -12, 20);
+    this.scene.add(dir);
+    const dir2 = new THREE.DirectionalLight(0xffffff, 0.5);
+    dir2.position.set(10, 8, 4);
+    this.scene.add(dir2);
+
+    this.matSel = new THREE.MeshStandardMaterial({
+      color: 0xd2d4d8,
+      roughness: 0.9,
+      metalness: 0,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    this.matUnsel = this.matSel.clone();
+    this.matUnsel.color.set(0xe6e7ea);
+    this.edgeSel = new THREE.LineBasicMaterial({ color: 0x4a4f57, transparent: true });
+    this.edgeUnsel = new THREE.LineBasicMaterial({ color: 0x8a8f98, transparent: true });
+
+    this.concreteGroup.renderOrder = 1;
+    this.scene.add(this.concreteGroup, this.pipeGroup, this.arrowGroup, this.capGroup);
+
+    this.buildGizmo();
+    this.applyOpacity();
+
+    el.addEventListener('pointermove', this.onPointerMove);
+    el.addEventListener('pointerleave', this.onPointerLeave);
+    el.addEventListener('pointerdown', this.onPointerDown);
+    el.addEventListener('pointerup', this.onPointerUp);
+
+    this.resizeObs = new ResizeObserver(() => this.resize());
+    this.resizeObs.observe(container);
+    this.resize();
+    this.updateHelpers();
+    this.fitToModel(false);
+    this.loop();
+  }
+
+  // ───────────────────────────── API pública ─────────────────────────────
+
+  setBodies(bodies: ConcreteBody[]): void {
+    for (const c of [...this.concreteGroup.children]) {
+      this.concreteGroup.remove(c);
+      c.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+      });
+    }
+    const bb = new THREE.Box3();
+    for (const b of bodies) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(b.positions, 3));
+      g.setIndex(new THREE.BufferAttribute(b.indices, 1));
+      const edges = new THREE.EdgesGeometry(g, 25);
+      const flat = g.toNonIndexed(); // sombreado plano por cara
+      flat.computeVertexNormals();
+      g.dispose();
+      const mesh = new THREE.Mesh(flat, b.selected ? this.matSel : this.matUnsel);
+      mesh.renderOrder = 1;
+      const lines = new THREE.LineSegments(edges, b.selected ? this.edgeSel : this.edgeUnsel);
+      lines.renderOrder = 1;
+      this.concreteGroup.add(mesh, lines);
+      bb.expandByPoint(new THREE.Vector3(...b.bbox.min));
+      bb.expandByPoint(new THREE.Vector3(...b.bbox.max));
+    }
+    const had = this.hasBodies;
+    this.hasBodies = bodies.length > 0;
+    if (this.hasBodies) {
+      this.bbox = { min: bb.min.toArray() as Vec3, max: bb.max.toArray() as Vec3 };
+    } else {
+      this.bbox = { min: [0, 0, 0], max: [1, 1, 1] };
+    }
+    this.updateHelpers();
+    this.rebuildArrows();
+    this.updateSections();
+    this.rebuildPipes();
+    this.fitToModel(had);
+    this.markDirty();
+  }
+
+  setConcreteOpacity(opacity: number): void {
+    this.opacity = Math.min(1, Math.max(0.05, opacity));
+    this.applyOpacity();
+    this.markDirty();
+  }
+
+  setCircuits(circuits: PipeCircuit[], outerDiameter: number): void {
+    this.circuits = circuits;
+    this.pipeOuterDiameter = outerDiameter;
+    this.rebuildPipes();
+    this.markDirty();
+  }
+  private pipeOuterDiameter = 0.025;
+
+  setWaterTemperatures(temps: Float32Array[] | null, range: [number, number]): void {
+    this.waterTemps = temps;
+    this.waterRange = range;
+    this.recolorPipes();
+    this.markDirty();
+  }
+
+  setInletOutlet(inlet: FaceId, outlet: FaceId, bbox: BBox): void {
+    this.inletOutlet = { inlet, outlet, bbox };
+    this.rebuildArrows();
+    this.markDirty();
+  }
+
+  /** Oculta las flechas de entrada/salida. */
+  clearInletOutlet(): void {
+    this.inletOutlet = null;
+    this.rebuildArrows();
+    this.markDirty();
+  }
+
+  setTemperatureField(grid: VoxelGrid | null, temperature: Float32Array | null, range: [number, number]): void {
+    this.grid = grid;
+    this.field = grid && temperature && temperature.length === grid.nx * grid.ny * grid.nz ? temperature : null;
+    this.range = range;
+    for (const a of AXES) this.capDirty[a] = true;
+    this.markDirty();
+  }
+
+  setSection(axis: Axis, enabled: boolean, position01: number, flip: boolean): void {
+    this.sections[axis] = { enabled, pos: Math.min(1, Math.max(0, position01)), flip };
+    this.updateSections();
+    this.markDirty();
+  }
+
+  setPickMode(mode: 'none' | 'inlet' | 'outlet', onPick: (face: FaceId) => void): void {
+    this.pickMode = mode;
+    this.onPick = onPick;
+    this.renderer.domElement.style.cursor = mode === 'none' ? '' : 'crosshair';
+    if (mode === 'none') this.setHoverFace(null);
+    this.markDirty();
+  }
+
+  onProbe(cb: ProbeCb): void {
+    this.probeCb = cb;
+  }
+
+  setView(preset: 'iso' | 'top' | 'front' | 'side'): void {
+    const dirs: Record<string, [number, number, number]> = {
+      iso: [1, -1.3, 0.9],
+      top: [0, -0.0005, 1],
+      front: [0, -1, 0.0],
+      side: [1, 0, 0.0],
+    };
+    this.flyTo(new THREE.Vector3(...dirs[preset]).normalize(), true);
+  }
+
+  fitToModel(animate = true): void {
+    const d = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
+    if (d.lengthSq() < 1e-12) d.set(1, -1.3, 0.9);
+    this.flyTo(d.normalize(), animate);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    this.resizeObs.disconnect();
+    const el = this.renderer.domElement;
+    el.removeEventListener('pointermove', this.onPointerMove);
+    el.removeEventListener('pointerleave', this.onPointerLeave);
+    el.removeEventListener('pointerdown', this.onPointerDown);
+    el.removeEventListener('pointerup', this.onPointerUp);
+    this.controls.removeEventListener('change', this.markDirty);
+    this.controls.removeEventListener('start', this.cancelAnim);
+    this.controls.dispose();
+    const disposeTree = (root: THREE.Object3D) =>
+      root.traverse((o) => {
+        const m = o as THREE.Mesh & { material?: THREE.Material | THREE.Material[] };
+        m.geometry?.dispose();
+        const mats = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+        for (const mat of mats) {
+          (mat as THREE.MeshBasicMaterial).map?.dispose();
+          mat.dispose();
+        }
+      });
+    disposeTree(this.scene);
+    disposeTree(this.gizmoScene);
+    for (const a of AXES) this.caps[a]?.tex?.dispose();
+    this.matSel.dispose();
+    this.matUnsel.dispose();
+    this.edgeSel.dispose();
+    this.edgeUnsel.dispose();
+    this.renderer.dispose();
+    el.remove();
+  }
+
+  // ───────────────────────────── Bucle y tamaño ─────────────────────────────
+
+  private markDirty = () => {
+    this.dirty = true;
+  };
+  private cancelAnim = () => {
+    this.anim = null;
+  };
+
+  private resize() {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.width = w;
+    this.height = h;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.markDirty();
+  }
+
+  private loop = () => {
+    if (this.disposed) return;
+    this.raf = requestAnimationFrame(this.loop);
+    if (this.anim) this.stepAnim();
+    const changed = this.controls.update();
+    // Regenerar tapas pendientes (una vez por cuadro = throttle por rAF)
+    for (const a of AXES) {
+      if (this.capDirty[a] && this.sections[a].enabled) {
+        this.capDirty[a] = false;
+        this.buildCap(a);
+        this.dirty = true;
+      }
+    }
+    if (changed || this.dirty) {
+      this.dirty = false;
+      this.render();
+    }
+  };
+
+  private render() {
+    const r = this.renderer;
+    r.setViewport(0, 0, this.width, this.height);
+    r.setScissorTest(false);
+    r.clear();
+    r.render(this.scene, this.camera);
+    // Gizmo de ejes en la esquina inferior izquierda
+    const s = 96;
+    const m = 10;
+    this.gizmoCam.position
+      .copy(this.camera.position)
+      .sub(this.controls.target)
+      .normalize()
+      .multiplyScalar(5);
+    this.gizmoCam.up.set(0, 0, 1);
+    this.gizmoCam.lookAt(0, 0, 0);
+    r.setScissorTest(true);
+    r.setViewport(m, m, s, s);
+    r.setScissor(m, m, s, s);
+    r.clearDepth();
+    r.render(this.gizmoScene, this.gizmoCam);
+    r.setScissorTest(false);
+  }
+
+  // ───────────────────────────── Escena auxiliar ─────────────────────────────
+
+  private buildGizmo() {
+    const ax = new THREE.AxesHelper(1);
+    (ax.material as THREE.LineBasicMaterial).linewidth = 2;
+    this.gizmoScene.add(ax);
+    const mk = (txt: string, color: string, p: Vec3) => {
+      const sp = makeLabel(txt, color, 'transparent', 64);
+      sp.position.set(...p);
+      sp.scale.set(0.5 * (sp.userData.aspect as number), 0.5, 1);
+      this.gizmoScene.add(sp);
+    };
+    mk('X', '#d32f2f', [1.25, 0, 0]);
+    mk('Y', '#2e9e44', [0, 1.25, 0]);
+    mk('Z', '#1f5fd0', [0, 0, 1.25]);
+  }
+
+  private modelExtent(): { c: THREE.Vector3; size: THREE.Vector3; diag: number } {
+    const mn = new THREE.Vector3(...this.bbox.min);
+    const mx = new THREE.Vector3(...this.bbox.max);
+    const size = mx.clone().sub(mn);
+    return { c: mn.clone().add(mx).multiplyScalar(0.5), size, diag: Math.max(size.length(), 0.5) };
+  }
+
+  private updateHelpers() {
+    const { c, size, diag } = this.modelExtent();
+    this.camera.near = Math.max(diag * 0.005, 0.01);
+    this.camera.far = diag * 60;
+    this.camera.updateProjectionMatrix();
+    this.controls.maxDistance = diag * 20;
+    if (this.gridHelper) {
+      this.scene.remove(this.gridHelper);
+      this.gridHelper.geometry.dispose();
+      (this.gridHelper.material as THREE.Material).dispose();
+    }
+    const span = Math.max(size.x, size.y) * 1.8;
+    const rough = span / 12;
+    const pow = Math.pow(10, Math.floor(Math.log10(rough)));
+    const step = [1, 2, 5, 10].map((k) => k * pow).find((s) => s >= rough) ?? pow * 10;
+    const divs = Math.max(2, Math.ceil(span / step));
+    const g = new THREE.GridHelper(divs * step, divs, 0x8a96a6, 0xaab4c2);
+    g.rotation.x = Math.PI / 2; // plano XY
+    const gm = g.material as THREE.LineBasicMaterial;
+    gm.transparent = true;
+    gm.opacity = 0.55;
+    // Rejilla centrada en el modelo, bajo el modelo (y bajo el suelo si hay malla)
+    let zBase = this.bbox.min[2];
+    if (this.grid) zBase = Math.min(zBase, this.grid.origin[2]);
+    g.position.set(Math.round(c.x / step) * step, Math.round(c.y / step) * step, zBase - 0.002 * diag);
+    g.renderOrder = 0;
+    this.gridHelper = g;
+    this.scene.add(g);
+  }
+
+  private flyTo(dirUnit: THREE.Vector3, animate: boolean) {
+    const { c, diag } = this.modelExtent();
+    const fov = THREE.MathUtils.degToRad(this.camera.fov);
+    const aspect = Math.max(this.camera.aspect, 0.3);
+    const fovEff = aspect < 1 ? 2 * Math.atan(Math.tan(fov / 2) * aspect) : fov;
+    const dist = (diag / 2 / Math.sin(fovEff / 2)) * 1.15;
+    const toOff = dirUnit.clone().multiplyScalar(dist);
+    const fromOff = this.camera.position.clone().sub(this.controls.target);
+    if (!animate) {
+      this.controls.target.copy(c);
+      this.camera.position.copy(c).add(toOff);
+      this.camera.lookAt(c);
+      this.controls.update();
+      this.anim = null;
+      this.markDirty();
+      return;
+    }
+    this.anim = {
+      t0: performance.now(),
+      dur: 400,
+      fromOff,
+      toOff,
+      fromT: this.controls.target.clone(),
+      toT: c.clone(),
+    };
+  }
+
+  private stepAnim() {
+    const a = this.anim!;
+    const k = Math.min(1, (performance.now() - a.t0) / a.dur);
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    const t = a.fromT.clone().lerp(a.toT, e);
+    // Interpola dirección y distancia por separado (evita atravesar el objetivo)
+    const l0 = a.fromOff.length() || 1;
+    const l1 = a.toOff.length();
+    const d0 = a.fromOff.clone().divideScalar(l0);
+    const d1 = a.toOff.clone().divideScalar(l1);
+    const d = d0.lerp(d1, e);
+    if (d.lengthSq() < 1e-8) d.copy(d1);
+    d.normalize().multiplyScalar(l0 + (l1 - l0) * e);
+    this.controls.target.copy(t);
+    this.camera.position.copy(t).add(d);
+    this.camera.lookAt(t);
+    if (k >= 1) this.anim = null;
+    this.markDirty();
+  }
+
+  // ───────────────────────────── Concreto ─────────────────────────────
+
+  private applyOpacity() {
+    const o = this.opacity;
+    const transparent = o < 1;
+    for (const [m, f] of [
+      [this.matSel, 1],
+      [this.matUnsel, 0.35],
+    ] as const) {
+      m.opacity = o * f;
+      m.transparent = transparent || f < 1;
+      m.depthWrite = !m.transparent;
+      m.needsUpdate = true;
+    }
+    this.edgeSel.opacity = Math.max(0.35, o);
+    this.edgeUnsel.opacity = Math.max(0.2, o * 0.5);
+  }
+
+  // ───────────────────────────── Tuberías ─────────────────────────────
+
+  private rebuildPipes() {
+    for (const p of this.pipes) {
+      this.pipeGroup.remove(p.mesh);
+      p.mesh.geometry.dispose();
+      (p.mesh.material as THREE.Material).dispose();
+    }
+    this.pipes = [];
+    const radius = Math.max(this.pipeOuterDiameter / 2, 0.03, 0.005 * this.modelExtent().diag); // mínimo visual: 3 cm o 0.5 % de la diagonal
+    const radial = 10;
+    for (const c of this.circuits) {
+      const pts: THREE.Vector3[] = [];
+      for (const p of c.points) {
+        const v = new THREE.Vector3(...p);
+        if (!pts.length || v.distanceToSquared(pts[pts.length - 1]) > 1e-12) pts.push(v);
+      }
+      if (pts.length < 2) continue;
+      const path = new THREE.CurvePath<THREE.Vector3>();
+      const cum = [0];
+      for (let i = 1; i < pts.length; i++) {
+        path.add(new THREE.LineCurve3(pts[i - 1], pts[i]));
+        cum.push(cum[i - 1] + pts[i].distanceTo(pts[i - 1]));
+      }
+      const total = cum[cum.length - 1];
+      const N = Math.min(6000, Math.max(pts.length * 4, Math.ceil(total / (radius * 1.2))));
+      const geo = new THREE.TubeGeometry(path, N, radius, radial, false);
+      const cols = new Float32Array(geo.attributes.position.count * 3);
+      geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+      const mat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.45,
+        metalness: 0.05,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 2;
+      this.pipeGroup.add(mesh);
+      this.pipes.push({ mesh, cum, total, rings: N + 1, ringVerts: radial + 1 });
+      (mesh.userData as { circuitIndex: number }).circuitIndex = this.circuits.indexOf(c);
+    }
+    this.recolorPipes();
+  }
+
+  private recolorPipes() {
+    for (const p of this.pipes) {
+      const ci = (p.mesh.userData as { circuitIndex: number }).circuitIndex;
+      const circ = this.circuits[ci];
+      const temps = this.waterTemps?.[ci];
+      const col = p.mesh.geometry.attributes.color as THREE.BufferAttribute;
+      // Los índices de temp corresponden a los vértices ORIGINALES; reconstruye acumulados originales
+      let useTemps = !!temps && !!circ && temps.length === circ.points.length;
+      let cumOrig: number[] = [];
+      if (useTemps) {
+        cumOrig = [0];
+        for (let i = 1; i < circ.points.length; i++) {
+          const a = circ.points[i - 1];
+          const b = circ.points[i];
+          cumOrig.push(cumOrig[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]));
+        }
+        if (cumOrig[cumOrig.length - 1] < 1e-9) useTemps = false;
+      }
+      const tot = useTemps ? cumOrig[cumOrig.length - 1] : 1;
+      let seg = 0;
+      for (let i = 0; i < p.rings; i++) {
+        let r = PIPE_BLUE.r;
+        let g = PIPE_BLUE.g;
+        let b = PIPE_BLUE.b;
+        if (useTemps && temps) {
+          const s = (i / (p.rings - 1)) * tot;
+          while (seg < cumOrig.length - 2 && cumOrig[seg + 1] < s) seg++;
+          const l = cumOrig[seg + 1] - cumOrig[seg];
+          const f = l > 1e-12 ? Math.min(1, Math.max(0, (s - cumOrig[seg]) / l)) : 0;
+          const T = temps[seg] + (temps[seg + 1] - temps[seg]) * f;
+          [r, g, b] = temperatureColor(T, this.waterRange[0], this.waterRange[1]);
+        }
+        for (let j = 0; j < p.ringVerts; j++) col.setXYZ(i * p.ringVerts + j, r, g, b);
+      }
+      col.needsUpdate = true;
+    }
+  }
+
+  // ───────────────────────────── Entrada / salida ─────────────────────────────
+
+  private rebuildArrows() {
+    for (const c of [...this.arrowGroup.children]) {
+      this.arrowGroup.remove(c);
+      c.traverse((o) => {
+        const m = o as THREE.Mesh;
+        m.geometry?.dispose();
+        const mat = m.material as (THREE.Material & { map?: THREE.Texture }) | undefined;
+        mat?.map?.dispose();
+        mat?.dispose();
+      });
+    }
+    if (!this.inletOutlet) return;
+    const { inlet, outlet, bbox } = this.inletOutlet;
+    const size = new THREE.Vector3(...bbox.max).sub(new THREE.Vector3(...bbox.min));
+    const L = Math.max(0.8, Math.max(size.x, size.y, size.z) * 0.22);
+    const mk = (face: FaceId, isInlet: boolean) => {
+      const n = faceNormal(face);
+      const center = faceCenter(face, bbox);
+      const color = isInlet ? 0x1565d8 : 0xd62828;
+      const dir = isInlet ? n.clone().negate() : n.clone(); // entrada apunta hacia adentro
+      const origin = isInlet ? center.clone().addScaledVector(n, L) : center.clone();
+      this.arrowGroup.add(buildArrow(origin, dir, L, color));
+      const label = makeLabel(isInlet ? 'ENTRADA' : 'SALIDA', isInlet ? '#ffffff' : '#ffffff', isInlet ? '#1565d8' : '#d62828', 48);
+      const aspect = (label.userData as { aspect: number }).aspect;
+      const h = L * 0.38;
+      label.scale.set(h * aspect, h, 1);
+      label.position.copy(center).addScaledVector(n, isInlet ? L * 1.25 : L * 1.25);
+      label.position.z += h * 0.9;
+      this.arrowGroup.add(label);
+    };
+    mk(inlet, true);
+    mk(outlet, false);
+  }
+
+  // ───────────────────────────── Secciones ─────────────────────────────
+
+  private updateSections() {
+    const active: THREE.Plane[] = [];
+    const byAxis: Partial<Record<Axis, THREE.Plane>> = {};
+    for (const a of AXES) {
+      const s = this.sections[a];
+      const i = AX_IDX[a];
+      const p = this.bbox.min[i] + s.pos * (this.bbox.max[i] - this.bbox.min[i]);
+      const pl = this.planes[a];
+      const sign = s.flip ? -1 : 1;
+      pl.normal.set(0, 0, 0);
+      pl.normal.setComponent(i, sign);
+      pl.constant = -sign * p;
+      if (s.enabled) {
+        active.push(pl);
+        byAxis[a] = pl;
+      }
+    }
+    const setClip = (m: THREE.Material, planes: THREE.Plane[]) => {
+      const prev = m.clippingPlanes?.length ?? 0;
+      m.clippingPlanes = planes.length ? planes : null;
+      if (prev !== planes.length) m.needsUpdate = true;
+    };
+    for (const m of [this.matSel, this.matUnsel, this.edgeSel, this.edgeUnsel]) setClip(m, active);
+    for (const a of AXES) {
+      const s = this.sections[a];
+      const cap = this.caps[a];
+      if (!s.enabled) {
+        if (cap) cap.mesh.visible = false;
+        continue;
+      }
+      this.capDirty[a] = true; // posición/orientación/forma cambian → regenerar
+      if (cap) {
+        cap.mesh.visible = true;
+        setClip(cap.mesh.material as THREE.Material, active.filter((p) => p !== byAxis[a]));
+      }
+    }
+  }
+
+  /** Rectángulo (en los dos ejes del plano) cubierto por la tapa: unión de bbox y malla. */
+  private capRect(a: Axis): { u: number; v: number; umin: number; umax: number; vmin: number; vmax: number } {
+    const [u, v] = AXES.filter((x) => x !== a).map((x) => AX_IDX[x]);
+    let umin = this.bbox.min[u];
+    let umax = this.bbox.max[u];
+    let vmin = this.bbox.min[v];
+    let vmax = this.bbox.max[v];
+    const g = this.grid;
+    if (g) {
+      const n = [g.nx, g.ny, g.nz];
+      umin = Math.min(umin, g.origin[u]);
+      umax = Math.max(umax, g.origin[u] + n[u] * g.dx);
+      vmin = Math.min(vmin, g.origin[v]);
+      vmax = Math.max(vmax, g.origin[v] + n[v] * g.dx);
+    }
+    return { u, v, umin, umax, vmin, vmax };
+  }
+
+  private buildCap(a: Axis) {
+    const s = this.sections[a];
+    const ai = AX_IDX[a];
+    const pos = this.bbox.min[ai] + s.pos * (this.bbox.max[ai] - this.bbox.min[ai]);
+    const r = this.capRect(a);
+    const du = r.umax - r.umin;
+    const dv = r.vmax - r.vmin;
+    const k = CAP_RES / Math.max(du, dv, 1e-9);
+    const W = Math.max(2, Math.round(du * k));
+    const H = Math.max(2, Math.round(dv * k));
+
+    let cap = this.caps[a];
+    if (!cap) {
+      const mat = new THREE.MeshBasicMaterial({
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      mesh.renderOrder = 3;
+      mesh.userData.capAxis = a;
+      this.capGroup.add(mesh);
+      cap = { mesh, tex: null, rect: [] };
+      this.caps[a] = cap;
+    }
+    // Geometría del rectángulo en coordenadas del modelo
+    const corner = (uu: number, vv: number): Vec3 => {
+      const p: Vec3 = [0, 0, 0];
+      p[ai] = pos;
+      p[r.u] = uu;
+      p[r.v] = vv;
+      return p;
+    };
+    const P = [corner(r.umin, r.vmin), corner(r.umax, r.vmin), corner(r.umax, r.vmax), corner(r.umin, r.vmax)];
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(P.flat(), 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+    geo.setIndex([0, 1, 2, 0, 2, 3]);
+    cap.mesh.geometry.dispose();
+    cap.mesh.geometry = geo;
+    cap.rect = [r.umin, r.umax, r.vmin, r.vmax, r.u, r.v];
+
+    // Textura
+    const data = new Uint8Array(W * H * 4);
+    const pt: Vec3 = [0, 0, 0];
+    pt[ai] = pos;
+    const hasField = !!(this.grid && this.field);
+    for (let j = 0; j < H; j++) {
+      pt[r.v] = r.vmin + ((j + 0.5) / H) * dv;
+      for (let i = 0; i < W; i++) {
+        pt[r.u] = r.umin + ((i + 0.5) / W) * du;
+        const o = (j * W + i) * 4;
+        let R = 128;
+        let G = 128;
+        let B = 128;
+        let A = 0;
+        if (!this.grid) {
+          // Sin malla: gris sólido en todo el rectángulo
+          R = G = B = 150;
+          A = 255;
+        } else {
+          const sm = this.sample(pt[0], pt[1], pt[2]);
+          if (sm.kind === 1) {
+            if (hasField && Number.isFinite(sm.t)) {
+              const c = temperatureColor(sm.t, this.range[0], this.range[1]);
+              [R, G, B] = [c[0] * 255, c[1] * 255, c[2] * 255];
+            } else R = G = B = 150;
+            A = 255;
+          } else if (sm.kind === 2) {
+            if (hasField && Number.isFinite(sm.t)) {
+              const c = temperatureColor(sm.t, this.range[0], this.range[1]);
+              // mezcla con marrón para distinguir el suelo
+              R = c[0] * 255 * 0.65 + 120 * 0.35;
+              G = c[1] * 255 * 0.65 + 85 * 0.35;
+              B = c[2] * 255 * 0.65 + 55 * 0.35;
+            } else [R, G, B] = [140, 104, 70];
+            A = 170;
+          }
+        }
+        data[o] = R;
+        data[o + 1] = G;
+        data[o + 2] = B;
+        data[o + 3] = A;
+      }
+    }
+    let tex = cap.tex;
+    if (!tex || tex.image.width !== W || tex.image.height !== H) {
+      tex?.dispose();
+      tex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearFilter;
+      tex.generateMipmaps = false;
+      cap.tex = tex;
+      const m = cap.mesh.material as THREE.MeshBasicMaterial;
+      m.map = tex;
+      m.needsUpdate = true;
+    } else {
+      (tex.image.data as Uint8Array).set(data);
+    }
+    tex.needsUpdate = true;
+    cap.mesh.visible = true;
+    // Recorte por los OTROS planos activos
+    const others = AXES.filter((x) => x !== a && this.sections[x].enabled).map((x) => this.planes[x]);
+    const mat = cap.mesh.material as THREE.Material;
+    const prev = mat.clippingPlanes?.length ?? 0;
+    mat.clippingPlanes = others.length ? others : null;
+    if (prev !== others.length) mat.needsUpdate = true;
+  }
+
+  /** Muestreo trilineal del campo sobre celdas no-aire (coordenadas del modelo, m). */
+  private sample(x: number, y: number, z: number): Sample {
+    const g = this.grid;
+    if (!g) return { kind: 0, t: NaN };
+    const { nx, ny, nz, dx, origin, mask } = g;
+    const fx = (x - origin[0]) / dx;
+    const fy = (y - origin[1]) / dx;
+    const fz = (z - origin[2]) / dx;
+    const ci = Math.floor(fx);
+    const cj = Math.floor(fy);
+    const ck = Math.floor(fz);
+    if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz) return { kind: 0, t: NaN };
+    const idx0 = ci + nx * (cj + ny * ck);
+    const m0 = mask[idx0];
+    if (m0 === CELL_AIR) return { kind: 0, t: NaN };
+    const kind = m0 === CELL_SOIL ? 2 : 1;
+    const T = this.field;
+    if (!T) return { kind, t: NaN };
+    const gx = fx - 0.5;
+    const gy = fy - 0.5;
+    const gz = fz - 0.5;
+    const i0 = Math.floor(gx);
+    const j0 = Math.floor(gy);
+    const k0 = Math.floor(gz);
+    const tx = gx - i0;
+    const ty = gy - j0;
+    const tz = gz - k0;
+    let sw = 0;
+    let st = 0;
+    for (let dk = 0; dk < 2; dk++) {
+      const k = k0 + dk;
+      if (k < 0 || k >= nz) continue;
+      const wz = dk ? tz : 1 - tz;
+      for (let dj = 0; dj < 2; dj++) {
+        const j = j0 + dj;
+        if (j < 0 || j >= ny) continue;
+        const wy = dj ? ty : 1 - ty;
+        for (let di = 0; di < 2; di++) {
+          const i = i0 + di;
+          if (i < 0 || i >= nx) continue;
+          const idx = i + nx * (j + ny * k);
+          if (mask[idx] === CELL_AIR) continue;
+          const v = T[idx];
+          if (!Number.isFinite(v)) continue;
+          const w = (di ? tx : 1 - tx) * wy * wz;
+          sw += w;
+          st += w * v;
+        }
+      }
+    }
+    if (sw > 1e-9) return { kind, t: st / sw };
+    const v = T[idx0];
+    return { kind, t: Number.isFinite(v) ? v : NaN };
+  }
+
+  // ───────────────────────────── Interacción ─────────────────────────────
+
+  private ndc(e: PointerEvent): THREE.Vector2 {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  }
+
+  private onPointerMove = (e: PointerEvent) => {
+    if (e.buttons) {
+      this.emitProbe(null);
+      return;
+    }
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    if (this.pickMode !== 'none') {
+      this.setHoverFace(this.faceUnderRay());
+      return;
+    }
+    // Sonda
+    const meshes = AXES.map((a) => this.caps[a]).filter((c) => c && c.mesh.visible).map((c) => c!.mesh);
+    if (!this.probeCb || !meshes.length) {
+      this.emitProbe(null);
+      return;
+    }
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    for (const h of hits) {
+      const a = h.object.userData.capAxis as Axis;
+      // descarta puntos recortados por los otros planos activos
+      let clipped = false;
+      for (const o of AXES) {
+        if (o !== a && this.sections[o].enabled && this.planes[o].distanceToPoint(h.point) < 0) clipped = true;
+      }
+      if (clipped) continue;
+      const sm = this.sample(h.point.x, h.point.y, h.point.z);
+      if (this.grid && sm.kind === 0) continue;
+      this.emitProbe({
+        point: [h.point.x, h.point.y, h.point.z],
+        temperature: Number.isFinite(sm.t) ? sm.t : null,
+      });
+      return;
+    }
+    this.emitProbe(null);
+  };
+
+  private emitProbe(p: { point: Vec3; temperature: number | null } | null) {
+    if (p === null && this.lastProbeNull) return;
+    this.lastProbeNull = p === null;
+    this.probeCb?.(p);
+  }
+
+  private onPointerLeave = () => {
+    this.emitProbe(null);
+    this.setHoverFace(null);
+  };
+
+  private onPointerDown = (e: PointerEvent) => {
+    this.downXY = [e.clientX, e.clientY];
+  };
+
+  private onPointerUp = (e: PointerEvent) => {
+    const d = this.downXY;
+    this.downXY = null;
+    if (this.pickMode === 'none' || !d || e.button !== 0) return;
+    if (Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 4) return;
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    const f = this.faceUnderRay();
+    if (f) this.onPick?.(f);
+  };
+
+  private faceUnderRay(): FaceId | null {
+    if (!this.hasBodies) return null;
+    const box = new THREE.Box3(new THREE.Vector3(...this.bbox.min), new THREE.Vector3(...this.bbox.max));
+    const p = this.raycaster.ray.intersectBox(box, new THREE.Vector3());
+    if (!p) return null;
+    let best: FaceId | null = null;
+    let bd = Infinity;
+    for (const a of AXES) {
+      const i = AX_IDX[a];
+      const dmin = Math.abs(p.getComponent(i) - this.bbox.min[i]);
+      const dmax = Math.abs(p.getComponent(i) - this.bbox.max[i]);
+      if (dmin < bd) {
+        bd = dmin;
+        best = `-${a}` as FaceId;
+      }
+      if (dmax < bd) {
+        bd = dmax;
+        best = `+${a}` as FaceId;
+      }
+    }
+    return best;
+  }
+
+  private setHoverFace(f: FaceId | null) {
+    if (f === this.hoverFace) return;
+    this.hoverFace = f;
+    if (this.hoverMesh) {
+      this.scene.remove(this.hoverMesh);
+      this.hoverMesh.geometry.dispose();
+      (this.hoverMesh.material as THREE.Material).dispose();
+      this.hoverMesh = null;
+    }
+    if (f) {
+      const ax = f[1] as Axis;
+      const i = AX_IDX[ax];
+      const size = new THREE.Vector3(...this.bbox.max).sub(new THREE.Vector3(...this.bbox.min));
+      const c = faceCenter(f, this.bbox);
+      let geo: THREE.PlaneGeometry;
+      const mesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({
+          color: 0xffd400,
+          transparent: true,
+          opacity: 0.4,
+          side: THREE.DoubleSide,
+          depthTest: false,
+          depthWrite: false,
+        }),
+      );
+      if (i === 2) geo = new THREE.PlaneGeometry(size.x, size.y);
+      else if (i === 0) {
+        geo = new THREE.PlaneGeometry(size.z, size.y);
+        mesh.rotation.y = Math.PI / 2;
+      } else {
+        geo = new THREE.PlaneGeometry(size.x, size.z);
+        mesh.rotation.x = Math.PI / 2;
+      }
+      mesh.geometry.dispose();
+      mesh.geometry = geo;
+      mesh.position.copy(c);
+      mesh.renderOrder = 9;
+      this.hoverMesh = mesh;
+      this.scene.add(mesh);
+    }
+    this.markDirty();
+  }
+}
+
+// ───────────────────────────── Utilidades ─────────────────────────────
+
+function faceNormal(f: FaceId): THREE.Vector3 {
+  const v = new THREE.Vector3();
+  v.setComponent(AX_IDX[f[1] as Axis], f[0] === '+' ? 1 : -1);
+  return v;
+}
+
+function faceCenter(f: FaceId, bb: BBox): THREE.Vector3 {
+  const c = new THREE.Vector3(
+    (bb.min[0] + bb.max[0]) / 2,
+    (bb.min[1] + bb.max[1]) / 2,
+    (bb.min[2] + bb.max[2]) / 2,
+  );
+  const i = AX_IDX[f[1] as Axis];
+  c.setComponent(i, f[0] === '+' ? bb.max[i] : bb.min[i]);
+  return c;
+}
+
+/** Flecha gruesa (cilindro + cono) desde `origin` hacia `dir`, longitud L, punta en origin + dir·L. */
+function buildArrow(origin: THREE.Vector3, dir: THREE.Vector3, L: number, color: number): THREE.Group {
+  const grp = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.5 });
+  const headL = L * 0.4;
+  const shaftL = L - headL;
+  const shaftR = L * 0.07;
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(shaftR, shaftR, shaftL, 16), mat);
+  shaft.position.y = shaftL / 2;
+  const head = new THREE.Mesh(new THREE.ConeGeometry(shaftR * 2.6, headL, 24), mat);
+  head.position.y = shaftL + headL / 2;
+  grp.add(shaft, head);
+  grp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+  grp.position.copy(origin);
+  grp.renderOrder = 4;
+  return grp;
+}
+
+/** Sprite de texto con canvas. `userData.aspect` = ancho/alto. */
+function makeLabel(text: string, fg: string, bg: string, px: number): THREE.Sprite {
+  const cv = document.createElement('canvas');
+  const ctx = cv.getContext('2d')!;
+  const font = `bold ${px}px system-ui, Arial, sans-serif`;
+  ctx.font = font;
+  const pad = bg === 'transparent' ? 8 : px * 0.4;
+  const w = Math.ceil(ctx.measureText(text).width + pad * 2);
+  const h = Math.ceil(px * 1.5);
+  cv.width = w;
+  cv.height = h;
+  ctx.font = font;
+  if (bg !== 'transparent') {
+    ctx.fillStyle = bg;
+    const r = h * 0.3;
+    ctx.beginPath();
+    ctx.moveTo(r, 0);
+    ctx.arcTo(w, 0, w, h, r);
+    ctx.arcTo(w, h, 0, h, r);
+    ctx.arcTo(0, h, 0, 0, r);
+    ctx.arcTo(0, 0, w, 0, r);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, w / 2, h / 2 + px * 0.05);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  sp.renderOrder = 10;
+  sp.userData.aspect = w / h;
+  return sp;
+}
