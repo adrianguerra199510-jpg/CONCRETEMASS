@@ -9,6 +9,7 @@ import { buildStageElevationSvg } from './stageSvg';
 import { GOVERNING_LABELS, MODE_LABELS, buildScatterSvg, countCandidates, describeCandidate } from '../optimizerUi';
 import { STAGE_MODE_LABELS, effectiveStages } from '../stageUi';
 import { FACE_KIND_LABELS, FORMWORK_LABELS, fmtHours } from '../faceUi';
+import { JCI_LEVELS, jciLevelReached } from '../stressUi';
 import { ROLE_COLORS, ROLE_LABELS, concreteBBox, sensorColor, sensorPeak, totalThermocouples } from '../sensorUi';
 
 const SCENARIO_NAMES: Record<ScenarioId, string> = {
@@ -22,6 +23,7 @@ const CHART_CAPTIONS: Record<string, string> = {
   fisuracion: 'Índice de fisuración frente al mínimo',
   agua: 'Temperatura de salida del agua y calor removido',
   termocuplas: 'Temperatura predicha en las termocuplas (escenario mostrado en pantalla)',
+  'icr-fem': 'Mínimo del índice de fisuración (FEM) en el tiempo frente a los niveles JCI',
 };
 
 export function esc(s: string): string {
@@ -131,9 +133,10 @@ function entryHtml(e: CalcEntry): string {
 </div>`;
 }
 
-function memoryHtml(r: ScenarioResult): string {
+function memoryHtml(r: ScenarioResult, skip: string[] = []): string {
   const groups = new Map<string, CalcEntry[]>();
   for (const e of r.calcLog) {
+    if (skip.includes(e.section)) continue;
     const g = groups.get(e.section) ?? [];
     g.push(e);
     groups.set(e.section, g);
@@ -166,7 +169,11 @@ ${r.checks
 <table class="grid"><tr><th></th><th>Sin</th><th>Con</th><th>Reducción</th></tr>
 <tr><td>T máx. del concreto (°C)</td><td>${num(a.peak.temperature)}</td><td>${num(b.peak.temperature)}</td><td>${num(a.peak.temperature - b.peak.temperature)} °C</td></tr>
 <tr><td>ΔT núcleo–superficie máx. (°C)</td><td>${num(a.maxDifferential.value)}</td><td>${num(b.maxDifferential.value)}</td><td>${num(a.maxDifferential.value - b.maxDifferential.value)} °C</td></tr>
-<tr><td>I<sub>cr</sub> mínimo</td><td>${num(cr(a))}</td><td>${num(cr(b))}</td><td>${num(cr(b) - cr(a))} (aumento)</td></tr></table>`;
+<tr><td>I<sub>cr</sub> mínimo (${a.stress && b.stress ? 'estimación simplificada ACI 207.2R' : 'simplificado'})</td><td>${num(cr(a))}</td><td>${num(cr(b))}</td><td>${num(cr(b) - cr(a))} (aumento)</td></tr>${
+      a.stress && b.stress
+        ? `<tr><td>I<sub>cr</sub> mínimo FEM</td><td>${num(a.stress.critical.crackIndex)}</td><td>${num(b.stress.critical.crackIndex)}</td><td>${num(b.stress.critical.crackIndex - a.stress.critical.crackIndex)} (aumento)</td></tr>`
+        : ''
+    }</table>`;
   }
   void p;
   return out;
@@ -242,6 +249,146 @@ ${sensors.some((x) => x.description.includes(ADJUST_NOTE)) ? '<li><b>Ubicación 
 ${scenarios.length ? `<h3>${n}.4 Temperatura predicha en las termocuplas</h3>${chart}
 <table class="grid"><tr><th rowspan="2">Curva / TC</th><th rowspan="2">Rol</th>${peakHead}</tr><tr>${peakSub}</tr>${peakRows}</table>
 <h3>${n}.5 Verificación de representatividad</h3>${rep || '<p>Sin verificación en la memoria de cálculo.</p>'}` : ''}`;
+}
+
+const STRESS_SCENARIOS: ScenarioId[] = ['sinEnfriamiento', 'conEnfriamiento'];
+
+/** Sección "Análisis de esfuerzos y verificación de agrietamiento" (ARQUITECTURA §4.3). '' si ningún escenario trae `stress`. */
+function stressHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, chartImages: Record<string, string>, n: number): string {
+  const list = STRESS_SCENARIOS.filter((sc) => results[sc]?.stress);
+  if (!list.length) return '';
+  const st = p.stress;
+  const crit = p.criteria.minCrackIndex;
+  const first = results[list[0]]!.stress!;
+  const eg = first.elementGrid;
+  const coarsenTxt = eg.coarsen > 1 ? `${eg.coarsen}×${eg.coarsen}×${eg.coarsen} celdas por elemento` : 'una celda por elemento';
+  const method = `<p>Se resuelve un modelo termomecánico por elementos finitos con acoplamiento en un solo sentido (térmico → mecánico): el campo de temperaturas y la edad equivalente del análisis térmico alimentan un paso mecánico cada ${num(st?.everyH ?? NaN)} h.
+Los elementos son hexaedros trilineales de 8 nodos con integración 2×2×2 sobre la malla de vóxeles agrupada (${coarsenTxt}; elemento de ${num(eg.size)} m, malla ${eg.nx}×${eg.ny}×${eg.nz}). La formulación es incremental: K(t<sub>i</sub>)·Δu = Σ<sub>e</sub> ∫ B<sup>T</sup> D<sub>e</sub> Δε<sub>th,e</sub> dV, con Δε<sub>th</sub> = α·ΔT<sub>e</sub>·[1 1 1 0 0 0]<sup>T</sup>, y los esfuerzos se acumulan por elemento. El sistema se resuelve con gradiente conjugado precondicionado (Jacobi por bloques 3×3).</p>
+<ul class="lim">
+<li>Propiedades con la edad equivalente t<sub>e</sub>: f<sub>c</sub>(t<sub>e</sub>) = f′<sub>c28</sub>·t/(4 + 0.85·t) (ACI 209), E = 4700·√f<sub>c</sub> (ACI 318), f<sub>t</sub> = 0.33·√f<sub>c</sub> (ACI 207.2R); E mínimo = 0.01·E<sub>28</sub> para el concreto fresco.</li>
+<li>Fluencia temprana (JCI 2016): E<sub>ef</sub> = ψ·E con ψ = ${num(st?.psiEarly ?? NaN)} hasta ${num(st?.psiT1 ?? NaN)} d, ψ = ${num(st?.psiLate ?? NaN)} desde ${num(st?.psiT2 ?? NaN)} d e interpolación lineal entre ambos.</li>
+<li>Poisson del concreto ν = ${num(st?.poissonConcrete ?? NaN)}; suelo modelado con E = ${num(st?.soilE ?? NaN)} MPa, ν = ${num(st?.soilPoisson ?? NaN)} y α = 0.</li>
+<li>Los elementos que nacen (etapas de vaciado o fragua) parten con σ = 0. No se considera el peso propio; la retracción se trata en la subsección ${n}.3.</li>
+<li>Índice de fisuración I<sub>cr</sub> = f<sub>t</sub>/σ<sub>1</sub> con σ<sub>1</sub> = esfuerzo principal máximo (tracción +); I<sub>cr</sub> = 99 si σ<sub>1</sub> ≤ 0. Probabilidad de fisuración (JCI 2016): P = 1 − exp[−(I<sub>cr</sub>/0.92)<sup>−4.29</sup>]; los coeficientes deben verificarse contra la edición vigente de la guía antes de emplear P como criterio de aceptación.</li>
+<li>Criterio de verificación: mín I<sub>cr</sub> (t &gt; 12 h) ≥ ${num(crit)}. Niveles JCI de referencia: ${JCI_LEVELS.map((l) => `${l.short} (${l.label.toLowerCase()})`).join('; ')}.</li>
+</ul>`;
+  const formulas = list
+    .map((sc) => {
+      const es = results[sc]!.calcLog.filter((e) => e.section === 'Esfuerzos');
+      return `<h4>${SCENARIO_NAMES[sc]}</h4>${es.length ? es.map(entryHtml).join('') : '<p>Sin entradas de cálculo de esfuerzos.</p>'}`;
+    })
+    .join('');
+  const faceKinds = p.faces
+    .map((f) => {
+      const how =
+        f.kind === 'concretoExistente'
+          ? 'nodos empotrados (conservador)'
+          : f.kind === 'suelo' && !p.soil.enabled
+            ? `resortes de balasto: k<sub>n</sub> = ${num(st?.subgradeModulus ?? NaN)} MPa/m, k<sub>t</sub> = 0.5·k<sub>n</sub>`
+            : 'libre';
+      return `<tr><td>${f.face}</td><td>${FACE_KIND_LABELS[f.kind]}</td><td>${how}</td></tr>`;
+    })
+    .join('');
+  const restr = `<ul class="lim">
+${p.soil.enabled ? '<li>Suelo modelado: base del dominio empotrada y caras laterales del suelo con apoyo deslizante (normal fija).</li>' : ''}
+<li>Sin restricción alguna se aplican apoyos mínimos 3-2-1 en la cara inferior (solo restricción interna).</li>
+</ul>
+<table class="grid"><tr><th>Cara</th><th>Condición</th><th>Restricción mecánica</th></tr>${faceKinds}</table>
+<table class="grid"><tr><th>Escenario</th><th>Elementos</th><th>Pasos mecánicos</th><th>Iteraciones PCG promedio</th><th>Tiempo de cálculo (s)</th></tr>${list
+    .map((sc) => {
+      const ss = results[sc]!.stress!.solverStats;
+      return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${ss.elements}</td><td>${ss.steps}</td><td>${num(ss.avgIterations, 3)}</td><td>${num(ss.elapsedS, 3)}</td></tr>`;
+    })
+    .join('')}</table>`;
+  const shrEntries = list.map((sc) => ({ sc, es: results[sc]!.calcLog.filter((e) => e.section === 'Retracción') }));
+  const shrOn = !!st && (st.includeAutogenous || st.includeDrying);
+  const shr = `<h3>${n}.3 Retracción (fib Model Code 2010)</h3>${
+    shrOn
+      ? `<p>Se suma a la deformación térmica la deformación libre por retracción: Δε<sub>0</sub> = α·ΔT + Δε<sub>as</sub> + Δε<sub>ds</sub>, con el mismo módulo efectivo ψ·E. Clase de cemento ${esc(st!.cementClass)}; HR = ${num(st!.relativeHumidity)} %; factores de ajuste: autógena ${num(st!.autogenousFactor)}, secado ${num(st!.dryingFactor)}.</p>
+<ul class="lim">
+${st!.includeAutogenous ? '<li><b>Autógena</b> (todo elemento activo): ε<sub>cbs0</sub> = −α<sub>bs</sub>·[0.1·f<sub>cm</sub>/(6 + 0.1·f<sub>cm</sub>)]<sup>2.5</sup>·10<sup>−6</sup>, β<sub>bs</sub>(t) = 1 − exp(−0.2·√t) con t = edad equivalente en días; solo se acumula desde la fragua (α ≥ 0.05).</li>' : '<li>Retracción autógena no considerada.</li>'}
+${st!.includeDrying ? '<li><b>Secado</b> (solo elementos de superficie con alguna cara seca: expuesta sin manta vigente o encofrado ya retirado; las caras de concreto existente, suelo y adiabáticas no secan): ε<sub>cds0</sub> = (220 + 110·α<sub>ds1</sub>)·exp(−α<sub>ds2</sub>·f<sub>cm</sub>)·10<sup>−6</sup>, β<sub>RH</sub> = −1.55·[1 − (HR/100)³]·β<sub>s1</sub>, β<sub>ds</sub> = √[(t − t<sub>s</sub>)/(0.035·h² + (t − t<sub>s</sub>))].</li><li><b>Hipótesis de secado superficial:</b> el espesor nocional local es h = 2·V/u = 2·(lado del elemento)/(n.º de caras secas), en mm; cada elemento de superficie se trata como un miembro que seca por sus caras expuestas y los elementos interiores no secan. Es una simplificación del modelo MC2010 para miembros prismáticos.</li>' : '<li>Retracción por secado no considerada.</li>'}
+</ul>
+${shrEntries.map(({ sc, es }) => `<h4>${SCENARIO_NAMES[sc]}</h4>${es.length ? es.map(entryHtml).join('') : '<p>Sin entradas de cálculo de retracción.</p>'}`).join('')}
+<table class="grid"><tr><th>Escenario</th><th>Autógena final promedio (µm/m)</th><th>Secado máx. en superficie (µm/m)</th></tr>${list.map((sc) => { const ss = results[sc]!.stress!.shrinkageSummary; return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${ss ? num(ss.autogenousFinal) : '—'}</td><td>${ss ? num(ss.dryingSurfaceMax) : '—'}</td></tr>`; }).join('')}</table>
+${list.map((sc) => (chartImages[`deformacion-${sc}`] ? `<figure><img src="${esc(chartImages[`deformacion-${sc}`])}" alt="deformaciones" /><figcaption>Deformación libre en el punto crítico (térmica, autógena, secado y total) — ${SCENARIO_NAMES[sc]}</figcaption></figure>` : '')).join('')}`
+      : '<p>La retracción autógena y la de secado están desactivadas en este análisis.</p>'
+  }`;
+  const cwOn = list.some((sc) => results[sc]!.stress!.crackWidth);
+  const cwSec = cwOn
+    ? `<h3>${n}.4 Estimación del ancho de fisura</h3>
+<p>Estimación posterior al análisis FEM (elástico con envejecimiento, sin modelo de fisuración explícito), según CIRIA C660 (Bamforth 2007) y EN 1992-1-1 §7.3 / EN 1992-3. Por zona (punto crítico, cara superior, caras laterales, interior) se toma el elemento y el instante de mín I<sub>cr</sub> (t &gt; 12 h). Deformación restringida ε<sub>r</sub> = σ<sub>1</sub>/E<sub>ef</sub>; capacidad ε<sub>ctu</sub> = f<sub>t</sub>/E; la zona se considera fisurada si I<sub>cr</sub> &lt; 1.0, con ε<sub>cr</sub> = máx(0, ε<sub>r</sub> − 0.5·ε<sub>ctu</sub>); h<sub>c,eff</sub> = mín(2.5·(c + φ/2), h/2); ρ<sub>p,eff</sub> = A<sub>s,prov</sub>/(1000·h<sub>c,eff</sub>); s<sub>r,max</sub> = 3.4·c + 0.425·k<sub>1</sub>·φ/ρ<sub>p,eff</sub>; w<sub>k</sub> = s<sub>r,max</sub>·ε<sub>cr</sub>. Armadura mínima: A<sub>s,min</sub> = k<sub>c</sub>·k·f<sub>ct,eff</sub>·A<sub>ct</sub>/σ<sub>s</sub>.</p>
+${(() => {
+  const cws = st?.crackWidth;
+  return cws ? table([['Armadura superficial', cws.reinforced ? `φ ${num(cws.barDiameter)} mm @ ${num(cws.barSpacing)} mm por cara` : 'sin armadura'], ['Recubrimiento c; E<sub>s</sub>; f<sub>yk</sub>; k<sub>1</sub>', `${num(cws.cover)} mm; ${num(cws.steelE)} GPa; ${num(cws.fyk)} MPa; ${num(cws.k1)}`], ['Ancho límite w<sub>lim</sub>', `${num(cws.wLimit)} mm`]]) : '';
+})()}
+${list
+  .map((sc) => {
+    const cw = results[sc]!.stress!.crackWidth;
+    if (!cw) return '';
+    const es = results[sc]!.calcLog.filter((e) => e.section === 'Ancho de fisura');
+    const rows = cw.zones
+      .map((z) => `<tr><td>${esc(z.label)}</td><td>${num(z.minCrackIndex)}</td><td>${num(z.sigma1)}</td><td>${num(z.epsR)}</td><td>${num(z.epsCtu)}</td><td>${num(z.epsCr)}</td><td>${num(z.srMax)}</td><td>${num(z.wk)}</td><td>${num(z.wLimit)}</td><td class="${z.pass ? 'pass' : 'fail'}">${z.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`)
+      .join('');
+    const a = cw.asMin;
+    return `<h4>${SCENARIO_NAMES[sc]}</h4>${es.map(entryHtml).join('')}
+<table class="grid"><tr><th>Zona</th><th>I<sub>cr</sub> mín</th><th>σ<sub>1</sub> (MPa)</th><th>ε<sub>r</sub> (µm/m)</th><th>ε<sub>ctu</sub> (µm/m)</th><th>ε<sub>cr</sub> (µm/m)</th><th>s<sub>r,max</sub> (mm)</th><th>w<sub>k</sub> (mm)</th><th>w<sub>lim</sub> (mm)</th><th>Estado</th></tr>${rows}</table>
+<table class="kv"><tr><th>A<sub>s,min</sub> requerida (mm²/m por cara)</th><td>${num(a.AsMin)} (k<sub>c</sub> = ${num(a.kc)}, k = ${num(a.k)}, f<sub>ct,eff</sub> = ${num(a.fctEff)} MPa, h<sub>c,eff</sub> = ${num(a.hcEff)} mm)</td></tr><tr><th>A<sub>s,prov</sub> (mm²/m por cara)</th><td>${num(a.AsProvided)} — <span class="${a.pass ? 'pass' : 'fail'}">${a.pass ? 'CUMPLE' : 'NO CUMPLE'}</span></td></tr></table>
+${cw.notes.length ? `<ul class="lim">${cw.notes.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}`;
+  })
+  .join('')}
+<p><i>Limitación:</i> es una estimación a partir de un análisis elástico sin fisuración explícita; la fisura real redistribuye esfuerzos y w<sub>k</sub> es un valor característico de diseño, no una predicción exacta.</p>`
+    : '';
+  const crow = (sc: ScenarioId) => {
+    const r = results[sc]!;
+    const c = r.stress!.critical;
+    const f = r.checks.find((x) => x.id === 'crackIndexFEM');
+    const ok = f ? f.pass : c.crackIndex >= crit;
+    return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${num(c.timeH)}</td><td>${c.position.map((v) => v.toFixed(2)).join(', ')}</td><td>${c.zone === 'superficie' ? 'Superficie' : 'Interior'}</td><td>${num(c.sigma1)}</td><td>${num(c.ft)}</td><td>${num(c.crackIndex)}</td><td>${num(c.probability * 100, 3)}</td><td>${num(r.stress!.riskVolumeFraction * 100, 3)}</td><td class="${ok ? 'pass' : 'fail'}">${ok ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`;
+  };
+  const fig = (key: string, cap: string) => (chartImages[key] ? `<figure><img src="${esc(chartImages[key])}" alt="${esc(key)}" /><figcaption>${esc(cap)}</figcaption></figure>` : '');
+  const figs =
+    list.map((sc) => fig(`esfuerzo-ft-${sc}`, `σ₁ y f_t en el punto crítico — ${SCENARIO_NAMES[sc]}`)).join('') +
+    fig('icr-fem', 'Mínimo del índice de fisuración (FEM) en el tiempo frente a los niveles JCI') +
+    list.map((sc) => fig(`icr-termocuplas-${sc}`, `I_cr (FEM) en las termocuplas — ${SCENARIO_NAMES[sc]}`)).join('');
+  const concl = list
+    .map((sc) => {
+      const r = results[sc]!;
+      const c = r.stress!.critical;
+      const f = r.checks.find((x) => x.id === 'crackIndexFEM');
+      const v = f ? f.value : c.crackIndex;
+      const ok = f ? f.pass : v >= crit;
+      const lvl = jciLevelReached(v);
+      return `<li><b>${SCENARIO_NAMES[sc]}:</b> mín I<sub>cr</sub> (FEM) = ${num(v)} a las ${num(f ? f.atTimeH : c.timeH)} h (${c.zone === 'superficie' ? 'superficie' : 'interior'}); criterio ≥ ${num(crit)}: <span class="${ok ? 'pass' : 'fail'}">${ok ? 'CUMPLE' : 'NO CUMPLE'}</span>. ${
+        lvl ? `Nivel JCI alcanzado: ${lvl.short} — ${lvl.label.toLowerCase()}.` : 'No alcanza ningún nivel JCI (I<sub>cr</sub> &lt; 1.0).'
+      } Probabilidad de fisuración ${num(c.probability * 100, 3)} %; volumen con I<sub>cr</sub> &lt; ${num(crit)}: ${num(r.stress!.riskVolumeFraction * 100, 3)} %.</li>`;
+    })
+    .join('');
+  const anyFail = list.some((sc) => {
+    const r = results[sc]!;
+    const f = r.checks.find((x) => x.id === 'crackIndexFEM');
+    return f ? !f.pass : r.stress!.critical.crackIndex < crit;
+  });
+  const surface = list.some((sc) => results[sc]!.stress!.critical.zone === 'superficie');
+  const reco = anyFail
+    ? `<li>Aumentar el aislamiento térmico de las caras expuestas (mantas de curado) y retirar el encofrado más tarde, para reducir el gradiente núcleo–superficie${surface ? ' (el punto crítico está en superficie)' : ''}.</li>
+<li>Reducir la temperatura de colocación y el calor de hidratación (menor contenido de cemento, adiciones) o intensificar el enfriamiento interno para bajar el pico y el enfriamiento posterior que genera tracción.</li>
+<li>Dividir el vaciado en etapas o prever juntas de contracción para disminuir la restricción de la base o de elementos existentes.</li>
+<li>Disponer armadura de control de fisuras en las zonas con I<sub>cr</sub> bajo y verificar el ancho de fisura admisible.</li>`
+    : `<li>El índice de fisuración cumple el criterio: mantener el aislamiento y el plan de retiro de encofrado considerados, y verificar con las termocuplas en obra que el diferencial real no supere el modelado.</li>
+<li>Mantener armadura mínima de control de fisuras por retracción y temperatura según la normativa del proyecto.</li>`;
+  return `
+<h2 class="pagebreak">${n}. Análisis de esfuerzos y verificación de agrietamiento</h2>
+<h3>${n}.1 Método e hipótesis</h3>${method}
+<h3>${n}.2 Formulación y memoria de cálculo</h3>${formulas}
+${shr}
+${cwSec}
+<h3>${n}.5 Restricciones y solución numérica</h3>${restr}
+<h3>${n}.6 Punto crítico por escenario</h3>
+<table class="grid"><tr><th>Escenario</th><th>t (h)</th><th>Posición X, Y, Z (m)</th><th>Zona</th><th>σ<sub>1</sub> (MPa)</th><th>f<sub>t</sub> (MPa)</th><th>I<sub>cr</sub></th><th>P (%)</th><th>Volumen en riesgo (%)</th><th>Estado</th></tr>${list.map(crow).join('')}</table>
+<h3>${n}.7 Gráficas</h3>${figs || '<p>Sin gráficas disponibles.</p>'}
+<h3>${n}.8 Conclusión</h3><ul class="lim">${concl}</ul>
+<h3>${n}.9 Recomendaciones</h3><ul class="lim">${reco}</ul>`;
 }
 
 const fmtMoney = (v: number) => v.toLocaleString('es', { maximumFractionDigits: 0 });
@@ -350,6 +497,9 @@ const STAGE_LIMITATION =
 const OPT_LIMITATION =
 'Optimizador: el cribado usa una malla y un paso de tiempo gruesos y solo verifica con la malla del análisis a los mejores candidatos; los costos unitarios son supuestos del usuario y el costo no incluye mano de obra, equipos de bombeo ni plazos.';
 
+const STRESS_LIMITATION =
+  'Esfuerzos FEM: acoplamiento térmico → mecánico en un solo sentido con pasos mecánicos discretos; elasticidad lineal con módulo reducido por fluencia temprana (JCI 2016, ψ constante por tramos de edad); la retracción sigue fib MC2010 (secado solo superficial con h local simplificado); no se considera el peso propio ni la fisuración real (el I<sub>cr</sub> es un indicador, no un ancho de fisura). Las restricciones de apoyo (empotramiento de concreto existente, resortes de balasto) son idealizaciones y el resultado es sensible a ellas y al tamaño de elemento.';
+
 const LIMITATIONS = [
   'Modelo térmico 3D de volúmenes finitos en malla regular de celdas cúbicas (dx); la geometría se aproxima por voxelización, por lo que las superficies inclinadas o curvas quedan escalonadas y los resultados dependen del tamaño de celda.',
   'Integración temporal con Euler implícito (θ = 1) con una corrección de Picard por paso para la edad equivalente; el resultado depende del paso de tiempo dt.',
@@ -409,18 +559,22 @@ export function buildReportHtml(
 ): string {
   const date = new Date().toLocaleDateString('es', { year: 'numeric', month: 'long', day: 'numeric' });
   const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
+  const hasStress = scenarios.some((s) => results[s]?.stress);
   const memory = scenarios
-    .map((s, i) => `<h3>2.${i + 1} ${SCENARIO_NAMES[s]}</h3>${memoryHtml(results[s]!)}`)
+    .map((s, i) => `<h3>2.${i + 1} ${SCENARIO_NAMES[s]}</h3>${memoryHtml(results[s]!, hasStress ? ['Esfuerzos'] : [])}`)
     .join('');
   let next = 4;
   const stg = stagesHtml(input, results, next);
   if (stg) next++;
+  const stressSec = stressHtml(input, results, chartImages, next);
+  if (stressSec) next++;
   const instr = instrumentationHtml(input, results, chartImages, next);
   if (instr) next++;
   const opt = optimizer ? optimizerHtml(input, optimizer, next) : '';
   if (opt) next++;
   const figures = Object.entries(chartImages)
     .filter(([id]) => !(id.startsWith('termocuplas') && instr))
+    .filter(([id]) => !((id.startsWith('esfuerzo-') || id.startsWith('icr-') || id.startsWith('deformacion')) && stressSec))
     .map(
       ([id, url]) =>
         `<figure><img src="${esc(url)}" alt="${esc(id)}" /><figcaption>${esc(CHART_CAPTIONS[id] ?? id)}</figcaption></figure>`,
@@ -442,10 +596,11 @@ ${memory || '<p>Sin resultados calculados.</p>'}
 ${resultsHtml(input, results)}
 ${figures ? `<h3>Gráficas</h3>${figures}` : ''}
 ${stg}
+${stressSec}
 ${instr}
 ${opt}
 <h2>${next}. Hipótesis y limitaciones</h2>
-<ul class="lim">${[...LIMITATIONS.slice(0, -1), ...(stg ? [STAGE_LIMITATION] : []), ...(opt ? [OPT_LIMITATION] : []), LIMITATIONS[LIMITATIONS.length - 1]].map((l) => `<li>${l}</li>`).join('')}</ul>
+<ul class="lim">${[...LIMITATIONS.slice(0, -1), ...(stg ? [STAGE_LIMITATION] : []), ...(stressSec ? [STRESS_LIMITATION] : []), ...(opt ? [OPT_LIMITATION] : []), LIMITATIONS[LIMITATIONS.length - 1]].map((l) => `<li>${l}</li>`).join('')}</ul>
 </body></html>`;
 }
 

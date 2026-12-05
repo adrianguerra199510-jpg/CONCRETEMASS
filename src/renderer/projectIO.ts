@@ -4,10 +4,10 @@
  */
 import type { FaceBC, FaceId, FaceKind, FormworkMaterial, ProjectInput } from '../shared/types';
 import { FORMWORK_PRESETS } from '../shared/types';
-import { DEFAULT_SENSOR_SETTINGS, defaultOptimizerSettings, defaultStageSettings, makeFaceBC } from './defaults';
+import { DEFAULT_SENSOR_SETTINGS, defaultOptimizerSettings, defaultStageSettings, defaultStressSettings, makeFaceBC } from './defaults';
 
 const FORMAT = 'concretemass';
-const VERSION = 3;
+const VERSION = 4;
 
 export function serializeProject(project: ProjectInput): string {
   return JSON.stringify({ format: FORMAT, version: VERSION, project }, (_k, v: unknown) => {
@@ -74,7 +74,7 @@ export function migrateFace(raw: Record<string, unknown>, deepTemperature: numbe
   return makeFaceBC(face, { kind: 'expuesta', formworkR: 0, contactTemperature: deepTemperature });
 }
 
-/** Migra proyectos antiguos: caras con `type`, proyectos sin `sensors` / `sensorSettings` y (v3) sin `stages` / `optimizer`. */
+/** Migra proyectos antiguos: caras con `type`, proyectos sin `sensors` / `sensorSettings` (v3) sin `stages` / `optimizer` y (v4) sin `stress`. */
 export function migrateProject(p: ProjectInput): ProjectInput {
   const deep = typeof p.soil?.deepTemperature === 'number' ? p.soil.deepTemperature : 22;
   const faces = (p.faces as unknown as Record<string, unknown>[]).map((f) => migrateFace(f, deep));
@@ -85,5 +85,8 @@ export function migrateProject(p: ProjectInput): ProjectInput {
   const stages = { ...defS, ...(p.stages ?? {}), stages: Array.isArray(p.stages?.stages) ? p.stages.stages : defS.stages };
   const defO = defaultOptimizerSettings();
   const optimizer = { ...defO, ...(p.optimizer ?? {}), costs: { ...defO.costs, ...(p.optimizer?.costs ?? {}) } };
-  return { ...p, faces, sensors, sensorSettings, stages, optimizer };
+  // v4: análisis de esfuerzos; los proyectos anteriores reciben los valores por defecto con enabled = true (§5, §4.3).
+  const defSt = defaultStressSettings();
+  const stress = { ...defSt, ...(p.stress ?? {}), crackWidth: { ...defSt.crackWidth, ...(p.stress?.crackWidth ?? {}) } };
+  return { ...p, faces, sensors, sensorSettings, stages, optimizer, stress };
 }

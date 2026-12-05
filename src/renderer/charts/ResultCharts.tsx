@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
+import { buildMinIcrSeries, buildStrainSeries, buildSensorIcrSeries, buildSigmaFtSeries } from '../report/stressSeries';
 import { UPlotChart } from './UPlotChart';
 import type { ChartSeries, TimeMark } from './UPlotChart';
 
@@ -73,6 +74,14 @@ export function ResultCharts({ project, results, visibleScenario, marks }: { pro
     return b ? { s: b.series.map(({ label, color, dash }): ChartSeries => ({ label, color, dash })), d: b.series.map((x) => x.y), t: b.x } : null;
   }, [tcResult, project]);
 
+  // Esfuerzos FEM (solo si el resultado trae `stress`)
+  const toChart = (b: { x: number[]; series: { label: string; color: string; dash?: number[]; y: (number | null)[] }[] } | null) =>
+    b ? { s: b.series.map(({ label, color, dash }): ChartSeries => ({ label, color, dash })), d: b.series.map((x) => x.y), t: b.x } : null;
+  const sigFt = useMemo(() => toChart(buildSigmaFtSeries(tcResult)), [tcResult]);
+  const strain = useMemo(() => toChart(buildStrainSeries(tcResult)), [tcResult]);
+  const minIcr = useMemo(() => toChart(buildMinIcrSeries(results)), [results]);
+  const tcIcr = useMemo(() => toChart(buildSensorIcrSeries(project, tcResult)), [tcResult, project]);
+
   if (!built) return null;
   const { t, temps, diff, ci, water } = built;
   return (
@@ -90,6 +99,16 @@ export function ResultCharts({ project, results, visibleScenario, marks }: { pro
           height={260}
           marks={marks}
         />
+      )}
+      {sigFt && tcResult && (
+        <UPlotChart id="esfuerzo-ft" title={`σ₁ vs f_t en el punto crítico (${SCENARIO_LABEL[tcResult.scenario]})`} yLabel="MPa" series={sigFt.s} data={[sigFt.t, ...sigFt.d]} />
+      )}
+      {strain && tcResult && (
+        <UPlotChart id="deformacion-libre" title={`Deformación libre en el punto crítico (${SCENARIO_LABEL[tcResult.scenario]})`} yLabel="µm/m" series={strain.s} data={[strain.t, ...strain.d]} />
+      )}
+      {minIcr && <UPlotChart id="icr-fem" title="Mín I_cr (FEM) y niveles JCI (máx. mostrado 6)" yLabel="I_cr" series={minIcr.s} data={[minIcr.t, ...minIcr.d]} />}
+      {tcIcr && tcResult && (
+        <UPlotChart id="icr-termocuplas" title={`I_cr FEM en termocuplas (${SCENARIO_LABEL[tcResult.scenario]})`} yLabel="I_cr" series={tcIcr.s} data={[tcIcr.t, ...tcIcr.d]} height={240} />
       )}
       {water && <UPlotChart id="agua" title="Agua de enfriamiento" yLabel="°C" y2Label="kW" series={water.s} data={[t, ...water.d]} marks={marks} />}
     </div>

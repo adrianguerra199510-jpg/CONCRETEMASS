@@ -4,6 +4,7 @@ import { ResultCharts } from '../charts/ResultCharts';
 import { exportChartImages } from '../charts/UPlotChart';
 import { drawLineChart } from '../report/chartCanvas';
 import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
+import { buildMinIcrSeries, buildStrainSeries, buildSensorIcrSeries, buildSigmaFtSeries, maxSigma } from '../report/stressSeries';
 import { buildReportHtml, exportReportPdf } from '../report/report';
 import { placementNote, stageColor, stageMarks } from '../stageUi';
 import { useStore } from '../store';
@@ -18,6 +19,106 @@ const NAMES: Record<ScenarioId, string> = {
 const chk = (r: ScenarioResult, id: CriteriaCheck['id']) => r.checks.find((c) => c.id === id);
 const mark = (c?: CriteriaCheck) => (c ? (c.pass ? '✔' : '✘') : '');
 const cls = (c?: CriteriaCheck) => (c ? (c.pass ? 'ok' : 'bad') : '');
+
+/** Tarjetas de esfuerzos FEM (solo si el resultado trae `stress`). */
+/** Ancho de fisura estimado (CIRIA C660): w_k máx vs w_lim, A_s,min vs A_s,prov y tabla por zona. */
+function CrackWidthCard({ r }: { r: ScenarioResult }) {
+  const cw = r.stress?.crackWidth;
+  if (!cw) return null;
+  const ws = cw.zones.map((z) => z.wk);
+  const nan = ws.some((w) => Number.isNaN(w));
+  const wmax = nan ? NaN : Math.max(0, ...ws);
+  const lim = cw.zones[0]?.wLimit ?? NaN;
+  const okW = cw.zones.every((z) => z.pass);
+  const a = cw.asMin;
+  return (
+    <div data-testid={`cw-card-${r.scenario}`}>
+      <div className={`kv ${okW ? 'ok' : 'bad'}`}>
+        <span title="Ancho de fisura característico (CIRIA C660 / EN 1992-1-1 §7.3)">w_k máx.</span>
+        <b>
+          {nan ? 'sin armadura' : `${wmax.toFixed(2)} mm`} {okW ? '✔' : '✘'}
+        </b>
+        <small>límite {lim} mm</small>
+      </div>
+      <div className={`kv ${a.pass ? 'ok' : 'bad'}`}>
+        <span title="Armadura mínima de control de fisuras por cara (EN 1992-1-1 §7.3.2)">A_s,min</span>
+        <b>
+          {a.AsMin.toFixed(0)} vs {a.AsProvided.toFixed(0)} mm²/m {a.pass ? '✔' : '✘'}
+        </b>
+        <small>requerida vs provista por cara</small>
+      </div>
+      <table className="cw-table" data-testid={`cw-table-${r.scenario}`}>
+        <thead>
+          <tr>
+            <th>Zona</th>
+            <th title="Índice de fisuración mínimo">I_cr</th>
+            <th title="Ancho de fisura (mm)">w_k</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {cw.zones.map((z) => (
+            <tr key={z.zone} className={z.pass ? 'ok' : 'bad'}>
+              <td>{z.label}</td>
+              <td>{z.minCrackIndex >= 99 ? '>10' : z.minCrackIndex.toFixed(2)}</td>
+              <td>{Number.isNaN(z.wk) ? '—' : z.wk.toFixed(2)}</td>
+              <td>{z.pass ? '✔' : '✘'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {cw.notes.map((n) => (
+        <small key={n} className="hint">{n}</small>
+      ))}
+    </div>
+  );
+}
+
+function StressCard({ r }: { r: ScenarioResult }) {
+  const st = r.stress;
+  if (!st) return null;
+  const f = chk(r, 'crackIndexFEM');
+  const ms = maxSigma(r);
+  const c = st.critical;
+  return (
+    <div data-testid={`stress-card-${r.scenario}`}>
+      <div className="kv">
+        <span>σ₁ máx.</span>
+        <b>{ms ? `${ms.value.toFixed(2)} MPa` : '—'}</b>
+        <small>{ms ? `a las ${ms.timeH.toFixed(1)} h (tracción +)` : ''}</small>
+      </div>
+      {st.shrinkageSummary && (
+        <div className="kv">
+          <span title="Retracción autógena final promedio y de secado máxima en superficie">Retracción</span>
+          <b>
+            aut. {st.shrinkageSummary.autogenousFinal.toFixed(0)} µm/m
+          </b>
+          <small>secado máx. en superficie {st.shrinkageSummary.dryingSurfaceMax.toFixed(0)} µm/m</small>
+        </div>
+      )}
+      <CrackWidthCard r={r} />
+      <div className={`kv ${cls(f)}`}>
+        <span>I_cr FEM</span>
+        <b>
+          {f ? f.value.toFixed(2) : c.crackIndex.toFixed(2)} {mark(f)}
+        </b>
+        <small>{f ? `mín. a las ${f.atTimeH.toFixed(1)} h (límite ${f.limit})` : ''}</small>
+      </div>
+      <div className="kv">
+        <span title="Probabilidad de fisuración (JCI 2016)">P fisur.</span>
+        <b>{(c.probability * 100).toFixed(1)} %</b>
+        <small>JCI 2016; volumen en riesgo {(st.riskVolumeFraction * 100).toFixed(1)} %</small>
+      </div>
+      <div className="kv">
+        <span>Zona crít.</span>
+        <b>{c.zone === 'superficie' ? 'Superficie' : 'Interior'}</b>
+        <small>
+          a las {c.timeH.toFixed(1)} h en ({c.position.map((v) => v.toFixed(2)).join(', ')}) m; σ₁ = {c.sigma1.toFixed(2)} MPa, f_t = {c.ft.toFixed(2)} MPa
+        </small>
+      </div>
+    </div>
+  );
+}
 
 function Card({ r }: { r: ScenarioResult }) {
   const t = chk(r, 'maxTemperature');
@@ -41,12 +142,13 @@ function Card({ r }: { r: ScenarioResult }) {
         <small>a las {r.maxDifferential.timeH.toFixed(1)} h (límite {d?.limit} °C)</small>
       </div>
       <div className={`kv ${cls(c)}`}>
-        <span>I_cr mín.</span>
+        <span>{r.stress ? 'I_cr simpl.' : 'I_cr mín.'}</span>
         <b>
           {c ? c.value.toFixed(2) : '—'} {mark(c)}
         </b>
         <small>{c ? `a las ${c.atTimeH.toFixed(1)} h (mín. ${c.limit})` : ''}</small>
       </div>
+      <StressCard r={r} />
     </div>
   );
 }
@@ -121,7 +223,10 @@ export function ResultsPanel() {
   const rows: { label: string; f: (r: ScenarioResult) => number; unit: string; digits: number }[] = [
     { label: 'T máx. del concreto', f: (r) => r.peak.temperature, unit: '°C', digits: 1 },
     { label: 'ΔT núcleo–superficie máx.', f: (r) => r.maxDifferential.value, unit: '°C', digits: 1 },
-    { label: 'I_cr mínimo', f: (r) => chk(r, 'crackIndex')?.value ?? NaN, unit: '', digits: 2 },
+    { label: 'I_cr mínimo (simplificado)', f: (r) => chk(r, 'crackIndex')?.value ?? NaN, unit: '', digits: 2 },
+    ...(sin?.stress && con?.stress
+      ? [{ label: 'I_cr mín. FEM', f: (r: ScenarioResult) => chk(r, 'crackIndexFEM')?.value ?? r.stress?.critical.crackIndex ?? NaN, unit: '', digits: 2 }]
+      : []),
   ];
 
   const report = async () => {
@@ -138,6 +243,27 @@ export function ResultsPanel() {
           xLabel: 'Tiempo (h)', yLabel: 'Temperatura (°C)', x: b.x, series: b.series, width: 1000, height: 430, marks,
         }).toDataURL('image/png');
       }
+      // Esfuerzos FEM: gráficas propias por escenario (no dependen del escenario visible).
+      for (const k of Object.keys(images)) if (k.startsWith('esfuerzo-') || k.startsWith('icr-') || k.startsWith('deformacion')) delete images[k];
+      for (const sc of ['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]) {
+        const sf = buildSigmaFtSeries(results[sc]);
+        if (sf)
+          images[`esfuerzo-ft-${sc}`] = drawLineChart({
+            title: `σ₁ y f_t en el punto crítico (${SCENARIO_LABEL[sc]})`, xLabel: 'Tiempo (h)', yLabel: 'Esfuerzo (MPa)', x: sf.x, series: sf.series, width: 1000, height: 400,
+          }).toDataURL('image/png');
+        const sn = buildStrainSeries(results[sc]);
+        if (sn)
+          images[`deformacion-${sc}`] = drawLineChart({
+            title: `Deformación libre en el punto crítico (${SCENARIO_LABEL[sc]})`, xLabel: 'Tiempo (h)', yLabel: 'Deformación (µm/m)', x: sn.x, series: sn.series, width: 1000, height: 400,
+          }).toDataURL('image/png');
+        const ti = buildSensorIcrSeries(project, results[sc]);
+        if (ti)
+          images[`icr-termocuplas-${sc}`] = drawLineChart({
+            title: `I_cr (FEM) en las termocuplas (${SCENARIO_LABEL[sc]})`, xLabel: 'Tiempo (h)', yLabel: 'I_cr (máx. 6)', x: ti.x, series: ti.series, width: 1000, height: 400,
+          }).toDataURL('image/png');
+      }
+      const mi = buildMinIcrSeries(results);
+      if (mi) images['icr-fem'] = drawLineChart({ title: 'Mín I_cr (FEM) frente a los niveles JCI', xLabel: 'Tiempo (h)', yLabel: 'I_cr (máx. 6)', x: mi.x, series: mi.series, width: 1000, height: 420 }).toDataURL('image/png');
       await exportReportPdf(buildReportHtml(project, results, images, state.opt.result), project.name);
     } finally {
       setBusy(false);
@@ -169,11 +295,12 @@ export function ResultsPanel() {
                 const a = r.f(sin);
                 const b = r.f(con);
                 const isCr = r.label.startsWith('I_cr');
+                const dec = (v: number) => (Number.isFinite(v) ? v.toFixed(r.digits) : '—');
                 return (
                   <tr key={r.label}>
                     <td>{r.label}</td>
-                    <td>{a.toFixed(r.digits)}</td>
-                    <td>{b.toFixed(r.digits)}</td>
+                    <td>{dec(a)}</td>
+                    <td>{dec(b)}</td>
                     <td>{isCr ? `${(b - a >= 0 ? '+' : '')}${(b - a).toFixed(2)}` : `${(a - b).toFixed(1)} °C`}</td>
                   </tr>
                 );

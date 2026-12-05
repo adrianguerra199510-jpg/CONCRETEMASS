@@ -22,6 +22,11 @@ export function validateProject(p: ProjectInput): string[] {
     if (!(c.layout.spacing > 0) || !(c.layout.layerSpacing > 0)) e.push('Trazado: los espaciamientos deben ser > 0.');
     if (c.layout.inletFace === c.layout.outletFace) e.push('Las caras de entrada y salida deben ser distintas.');
   }
+  const st = p.stress;
+  if (st?.enabled) {
+    if (!(st.everyH > 0)) e.push('Esfuerzos: el intervalo mecánico debe ser > 0.');
+    if (st.psiT2 < st.psiT1) e.push('Esfuerzos: T₂ de fluencia debe ser ≥ T₁.');
+  }
   return e;
 }
 

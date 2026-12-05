@@ -1,5 +1,5 @@
-import type { CalcEntry, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
-import { defaultOptimizerSettings, defaultStageSettings, makeFaceBC } from '../defaults';
+import type { CalcEntry, OptimizerCandidate, StressResult, OptimizerResult, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
+import { defaultOptimizerSettings, defaultStageSettings, defaultStressSettings, makeFaceBC } from '../defaults';
 
 export function syntheticProject(): ProjectInput {
   const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]);
@@ -31,6 +31,7 @@ export function syntheticProject(): ProjectInput {
     sensorSettings: { autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true },
     stages: defaultStageSettings(),
     optimizer: defaultOptimizerSettings(),
+    stress: defaultStressSettings(),
   };
 }
 
@@ -124,4 +125,39 @@ export function syntheticOptimizer(withBest = true): OptimizerResult {
     elapsedS: 42,
     recommendations: ['Aumentar el aislamiento de superficie.', 'Reducir la T de colocación.'],
   };
+}
+
+/** Resultado de esfuerzos sintético (2×1×1 elementos) para pruebas de UI y reporte. */
+export function syntheticStress(minIcr = 1.2): StressResult {
+  return {
+    elementGrid: { origin: [0, 0, 0], size: 0.5, nx: 2, ny: 1, nz: 1, coarsen: 2 },
+    snapshots: [
+      { timeH: 0, sigma1: new Float32Array([NaN, NaN]), crackIndex: new Float32Array([NaN, NaN]) },
+      { timeH: 6, sigma1: new Float32Array([-1.5, 2.1]), crackIndex: new Float32Array([99, minIcr]) },
+    ],
+    series: { timeH: [0, 3, 6], maxSigma1: [0, 1.2, 2.1], minCrackIndex: [99, 2.4, minIcr], sigmaCritical: [0, 1.2, 2.1], ftCritical: [0, 1.5, 2.5], thermalStrainCritical: [0, 150, 220], autogenousStrainCritical: [0, -30, -60], dryingStrainCritical: [0, 0, -40] },
+    critical: { timeH: 6, position: [0.75, 0.25, 0.5], sigma1: 2.1, ft: 2.5, crackIndex: minIcr, probability: 0.31, zone: 'superficie' },
+    minCrackIndexField: new Float32Array([99, minIcr]),
+    shrinkageSummary: { autogenousFinal: -85, dryingSurfaceMax: -120 },
+    crackWidth: {
+      zones: [
+        { zone: 'critico', label: 'Punto crítico', minCrackIndex: minIcr, sigma1: 2.1, timeH: 6, position: [0.75, 0.25, 0.5], cracked: minIcr < 1, epsR: 180, epsCtu: 90, epsCr: 135, hcEff: 218, rhoPEff: 0.0046, srMax: 330, wk: 0.045, wLimit: 0.3, pass: true },
+        { zone: 'interior', label: 'Interior', minCrackIndex: 3, sigma1: 0.4, timeH: 6, position: [0.25, 0.25, 0.5], cracked: false, epsR: 20, epsCtu: 90, epsCr: 0, hcEff: 218, rhoPEff: 0.0046, srMax: 330, wk: 0, wLimit: 0.3, pass: true },
+      ],
+      asMin: { AsMin: 560, AsProvided: 1005, hcEff: 218, kc: 1, k: 0.65, fctEff: 2.5, pass: true },
+      notes: ['Nota de prueba de ancho de fisura.'],
+    },
+    riskVolumeFraction: 0.5,
+    sensorSeries: syntheticSensors().filter((x) => x.role !== 'ambiente').map((sn) => ({ sensorId: sn.id, sigma1: [0, 1, 2], crackIndex: [99, 2, minIcr] })),
+    solverStats: { steps: 3, avgIterations: 41.5, elements: 2, elapsedS: 0.12 },
+  };
+}
+
+/** `syntheticResult` con esfuerzos FEM y el chequeo 'crackIndexFEM'. */
+export function syntheticResultWithStress(scenario: 'sinEnfriamiento' | 'conEnfriamiento', minIcr = 1.2): ScenarioResult {
+  const r = syntheticResult(scenario);
+  r.stress = syntheticStress(minIcr);
+  r.checks.push({ id: 'crackIndexFEM', label: 'Índice de fisuración (FEM)', value: minIcr, limit: 1.45, pass: minIcr >= 1.45, atTimeH: 6 });
+  r.calcLog.push({ section: 'Esfuerzos', title: 'Índice de fisuración en el punto crítico', formulaTex: 'I_{cr} = \\frac{f_t}{\\sigma_1}', substitutionTex: '\\frac{2.5}{2.1}', result: minIcr, unit: '–', reference: 'JCI (2016)' });
+  return r;
 }

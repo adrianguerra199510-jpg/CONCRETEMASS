@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { deserializeProject, serializeProject } from '../projectIO';
+import { defaultStressSettings } from '../defaults';
 import { syntheticProject, withSensors } from './fixtures';
 
 describe('serialización de proyecto', () => {
@@ -43,14 +44,14 @@ describe('serialización de proyecto', () => {
     expect(q.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
   });
   describe('versión 3 (etapas y optimizador)', () => {
-    it('escribe version 3', () => {
-      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(3);
+    it('escribe version 4', () => {
+      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(4);
     });
     it('migra proyectos v2 sin stages/optimizer con los valores por defecto de §5', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.stages;
       delete p.optimizer;
-      const json = serializeProject(p as never).replace('"version":3', '"version":2');
+      const json = serializeProject(p as never).replace('"version":4', '"version":2');
       const q = deserializeProject(json);
       expect(q.stages).toEqual({ mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 });
       expect(q.optimizer.spacings).toEqual([0.75, 1, 1.25]);
@@ -83,6 +84,31 @@ describe('serialización de proyecto', () => {
       expect(q.optimizer.spacings).toEqual([1]);
       expect(q.optimizer.costs).toEqual({ pipePerM: 9, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 });
       expect(q.optimizer.flows).toEqual([15, 25, 40]);
+    });
+  });
+  describe('versión 4 (esfuerzos)', () => {
+    it('migra proyectos v3 sin stress con los valores por defecto y enabled = true', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      delete p.stress;
+      const json = serializeProject(p as never).replace('"version":4', '"version":3');
+      const q = deserializeProject(json);
+      expect(q.stress).toEqual(defaultStressSettings());
+      expect(q.stress).toMatchObject({ enabled: true, everyH: 3, coarsen: 0, poissonConcrete: 0.18, soilE: 50, soilPoisson: 0.3, subgradeModulus: 50, psiEarly: 0.42, psiLate: 0.65, psiT1: 3, psiT2: 5 });
+    });
+    it('migra stress sin campos de retracción con los valores por defecto (autógena y secado activos, 32.5R_42.5N, HR 60 %, factores 1)', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      p.stress = { enabled: true, everyH: 3 };
+      const q = deserializeProject(serializeProject(p as never));
+      expect(q.stress).toMatchObject({ includeAutogenous: true, includeDrying: true, cementClass: '32.5R_42.5N', relativeHumidity: 60, autogenousFactor: 1, dryingFactor: 1 });
+    });
+    it('ida y vuelta conserva esfuerzos editados y completa campos faltantes', () => {
+      const p = syntheticProject();
+      p.stress = { ...defaultStressSettings(), enabled: false, everyH: 6, coarsen: 2 };
+      expect(deserializeProject(serializeProject(p)).stress).toEqual(p.stress);
+      const partial = syntheticProject() as unknown as Record<string, unknown>;
+      partial.stress = { everyH: 4 };
+      const q = deserializeProject(serializeProject(partial as never));
+      expect(q.stress).toEqual({ ...defaultStressSettings(), everyH: 4 });
     });
   });
 });

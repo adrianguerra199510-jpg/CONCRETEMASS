@@ -4,6 +4,7 @@ import { EnvironmentPanel } from './EnvironmentPanel';
 import { GeometryPanel } from './GeometryPanel';
 import { MixPanel } from './MixPanel';
 import { OptimizerPanel } from './OptimizerPanel';
+import { StressPanel } from './StressPanel';
 import { SensorsPanel } from './SensorsPanel';
 import { StagesPanel } from './StagesPanel';
 
@@ -20,6 +21,7 @@ export function LeftPanel() {
       <SensorsPanel />
       <StagesPanel />
       <OptimizerPanel />
+      <StressPanel />
     </div>
   );
 }

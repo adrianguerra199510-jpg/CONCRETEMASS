@@ -236,3 +236,8 @@
 }
 .cmv-tip b { font-size: 13px; }
 .cmv-tip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; border: 1px solid #fff; }
+
+.cmv-levels { display: flex; flex-direction: column; gap: 3px; font-variant-numeric: tabular-nums; }
+.cmv-levels div { display: flex; align-items: center; gap: 6px; }
+.cmv-levels i { display: inline-block; width: 16px; height: 14px; border: 1px solid #5c6773; border-radius: 2px; }
+.cmv-toolbar select { font: inherit; padding: 2px 4px; }

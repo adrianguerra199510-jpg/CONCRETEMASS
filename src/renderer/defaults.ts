@@ -2,6 +2,9 @@
 import type { FaceBC, FaceId, MixDesign, OptimizerSettings, ProjectInput, SensorSettings, StageSettings } from '../shared/types';
 import { FORMWORK_PRESETS } from '../shared/types';
 import { makeBox } from '../core/box';
+import { defaultStressSettings } from '../core/mechanical';
+
+export { defaultStressSettings };
 
 export const FACE_IDS: FaceId[] = ['-x', '+x', '-y', '+y', '-z', '+z'];
 export const FACE_LABELS: Record<FaceId, string> = {
@@ -173,5 +176,7 @@ export function createDefaultProject(): ProjectInput {
     sensorSettings: { ...DEFAULT_SENSOR_SETTINGS },
     stages: defaultStageSettings(),
     optimizer: defaultOptimizerSettings(),
+    // Esfuerzos FEM (§5): enabled true, everyH 3, coarsen 0, ν 0.18, suelo 50 MPa / 0.30, balasto 50, ψ 0.42/0.65/3/5.
+    stress: defaultStressSettings(),
   };
 }

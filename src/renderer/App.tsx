@@ -95,6 +95,7 @@ function Main() {
           concreteBox={concreteBox}
           stages={state.previewStages}
           stageMode={project.stages.mode}
+          minCrackIndex={project.criteria.minCrackIndex}
         />
       </main>
       <aside className="panel panel-right">

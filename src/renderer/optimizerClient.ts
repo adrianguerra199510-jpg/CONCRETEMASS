@@ -103,15 +103,21 @@ export function runOptimizer(input: ProjectInput, handlers: OptimizerHandlers): 
       handlers.onProgress(0, total);
       const screened = await evalAll(specs, 'screen', (c) => !cancelled && handlers.onProgress(++done, total, c));
       if (cancelled || failed) return;
-      const toVerify = selectForVerification(screened, input.optimizer.verifyTop);
-      total += toVerify.length + 1;
-      const [verified, base] = await Promise.all([
-        evalAll(toVerify, 'verify', (c) => !cancelled && handlers.onProgress(++done, total, c)),
-        dispatch({ type: 'baseline', id: nextId++, input }),
-      ]);
-      if (cancelled || failed || base.type !== 'baseline') return;
+      // Verificación en lotes de verifyTop: continúa con los siguientes que pasaron el cribado hasta que uno verificado cumpla.
+      const verified: OptimizerCandidate[] = [];
+      let base: OptimizerResponse | null = null;
+      const baseP = dispatch({ type: 'baseline', id: nextId++, input }).then((b) => (base = b));
+      total += 1; // baseline
+      for (let batch = selectForVerification(screened, input.optimizer.verifyTop, verified); batch.length > 0; batch = selectForVerification(screened, input.optimizer.verifyTop, verified)) {
+        total += batch.length;
+        verified.push(...(await evalAll(batch, 'verify', (c) => !cancelled && handlers.onProgress(++done, total, c))));
+        if (cancelled || failed) return;
+      }
+      await baseP;
+      const baseRes = base as OptimizerResponse | null;
+      if (cancelled || failed || !baseRes || baseRes.type !== 'baseline') return;
       handlers.onProgress(++done, total);
-      const result = assembleResult(input, screened, verified, base.baseline, done, (Date.now() - t0) / 1000);
+      const result = assembleResult(input, screened, verified, baseRes.baseline, done, (Date.now() - t0) / 1000);
       shutdown();
       handlers.onResult(result);
     } catch (err) {

@@ -23,8 +23,9 @@ import type {
   Sensor,
   SensorSettings,
   SoilProps,
+  StressSettings,
 } from '../shared/types';
-import { createDefaultProject, defaultFaces } from './defaults';
+import { createDefaultProject, defaultFaces, defaultStressSettings } from './defaults';
 import { deserializeProject, serializeProject } from './projectIO';
 import { runAnalysis } from './analysisClient';
 import type { RunHandle } from './analysisClient';
@@ -252,6 +253,7 @@ export function useProjectActions() {
         })),
       patchStages: (c: Partial<StageSettings>) => update((p) => ({ ...p, stages: { ...p.stages, ...c } })),
       patchOptimizer: (c: Partial<OptimizerSettings>) => update((p) => ({ ...p, optimizer: { ...p.optimizer, ...c } })),
+      patchStress: (c: Partial<StressSettings>) => update((p) => ({ ...p, stress: { ...(p.stress ?? defaultStressSettings()), ...c } })),
       patchCriteria: (c: Partial<Criteria>) => update((p) => ({ ...p, criteria: { ...p.criteria, ...c } })),
     };
   }, [dispatch]);

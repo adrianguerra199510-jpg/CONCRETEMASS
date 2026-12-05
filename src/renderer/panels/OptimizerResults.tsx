@@ -6,20 +6,21 @@ import { useStore } from '../store';
 
 const fmt$ = (v: number) => v.toLocaleString('es', { maximumFractionDigits: 0 });
 
-const COLS: { key: SortKey; label: string; f: (c: OptimizerCandidate) => string; title: string }[] = [
-  { key: 'pass', label: '✓', f: (c) => (c.pass ? '✔' : '✘'), title: 'Cumple / no cumple' },
-  { key: 'spacing', label: 's', f: (c) => String(c.spacing), title: 'Espaciamiento (m)' },
-  { key: 'flowLpm', label: 'Q', f: (c) => String(c.flowLpm), title: 'Caudal (L/min)' },
-  { key: 'inletTemperature', label: 'Tent', f: (c) => String(c.inletTemperature), title: 'T del agua de entrada (°C)' },
-  { key: 'circuitMode', label: 'Modo', f: (c) => (c.circuitMode === 'perLayer' ? 'capa' : 'serie'), title: 'Modo de circuitos' },
-  { key: 'insulationR', label: 'R', f: (c) => String(c.insulationR), title: 'Aislamiento adicional (m²K/W)' },
-  { key: 'placementTemperature', label: 'Tcol', f: (c) => String(c.placementTemperature), title: 'T de colocación (°C)' },
-  { key: 'pipeLength', label: 'L', f: (c) => c.pipeLength.toFixed(0), title: 'Longitud de tubería (m)' },
-  { key: 'Tmax', label: 'T máx', f: (c) => c.Tmax.toFixed(1), title: 'T máxima (°C)' },
-  { key: 'dTmax', label: 'ΔT', f: (c) => c.dTmax.toFixed(1), title: 'Diferencial máximo (°C)' },
-  { key: 'IcrMin', label: 'I_cr', f: (c) => c.IcrMin.toFixed(2), title: 'Índice de fisuración mínimo' },
-  { key: 'cost', label: '$', f: (c) => fmt$(c.cost), title: 'Costo total' },
-  { key: 'governing', label: 'Gobierna', f: (c) => GOVERNING_LABELS[c.governing] + (c.violation > 0 ? ` (+${(c.violation * 100).toFixed(0)} %)` : ''), title: 'Criterio gobernante' },
+/** Columnas compactas: caben en el panel derecho (≈ 390 px) sin desplazamiento horizontal; `w` = ancho en px. */
+const COLS: { key: SortKey; label: string; f: (c: OptimizerCandidate) => string; title: string; w: number }[] = [
+  { key: 'pass', label: '✓', f: (c) => (c.pass ? '✔' : '✘'), title: 'Cumple / no cumple', w: 16 },
+  { key: 'spacing', label: 's', f: (c) => String(c.spacing), title: 'Espaciamiento (m)', w: 26 },
+  { key: 'flowLpm', label: 'Q', f: (c) => String(c.flowLpm), title: 'Caudal (L/min)', w: 22 },
+  { key: 'inletTemperature', label: 'Tent', f: (c) => String(c.inletTemperature), title: 'T del agua de entrada (°C)', w: 27 },
+  { key: 'circuitMode', label: 'Mod', f: (c) => (c.circuitMode === 'perLayer' ? 'capa' : 'serie'), title: 'Modo de circuitos (capa = un circuito por capa)', w: 29 },
+  { key: 'insulationR', label: 'R', f: (c) => String(c.insulationR), title: 'Aislamiento adicional (m²K/W)', w: 24 },
+  { key: 'placementTemperature', label: 'Tcol', f: (c) => String(c.placementTemperature), title: 'T de colocación (°C)', w: 27 },
+  { key: 'pipeLength', label: 'L', f: (c) => c.pipeLength.toFixed(0), title: 'Longitud de tubería (m)', w: 27 },
+  { key: 'Tmax', label: 'T máx', f: (c) => c.Tmax.toFixed(1), title: 'T máxima (°C)', w: 31 },
+  { key: 'dTmax', label: 'ΔT', f: (c) => c.dTmax.toFixed(1), title: 'Diferencial máximo (°C)', w: 26 },
+  { key: 'IcrMin', label: 'I_cr', f: (c) => c.IcrMin.toFixed(2), title: 'Índice de fisuración mínimo', w: 29 },
+  { key: 'cost', label: '$', f: (c) => fmt$(c.cost), title: 'Costo total', w: 38 },
+  { key: 'governing', label: 'Gobierna', f: (c) => GOVERNING_LABELS[c.governing] + (c.violation > 0 ? ` +${(c.violation * 100).toFixed(0)}%` : ''), title: 'Criterio que gobierna (T máx., ΔT o I_cr) y su violación relativa si no cumple', w: 46 },
 ];
 
 /** Resultados del optimizador (ARQUITECTURA §4.2): tarjeta del mejor diseño, tabla ordenable, dispersión, aplicar y recomendaciones. */
@@ -89,6 +90,12 @@ export function OptimizerResults() {
         <div dangerouslySetInnerHTML={{ __html: svg }} />
         <div className="opt-table-wrap">
           <table className="opt-table" data-testid="opt-table">
+            <colgroup>
+              {COLS.map((c) => (
+                <col key={c.key} style={{ width: c.w }} />
+              ))}
+              <col style={{ width: 14 }} />
+            </colgroup>
             <thead>
               <tr>
                 {COLS.map((c) => (
@@ -114,7 +121,9 @@ export function OptimizerResults() {
               {rows.map((c) => (
                 <tr key={c.id} className={`${c.pass ? 'ok' : 'bad'} ${picked?.id === c.id ? 'sel' : ''}`} onClick={() => setSel(c.id)} style={{ cursor: 'pointer' }}>
                   {COLS.map((col) => (
-                    <td key={col.key}>{col.f(c)}</td>
+                    <td key={col.key} title={col.key === 'governing' ? col.title : undefined} className={col.key === 'governing' ? 'gov' : undefined}>
+                      {col.f(c)}
+                    </td>
                   ))}
                   <td>{c.verified ? '✔' : ''}</td>
                 </tr>

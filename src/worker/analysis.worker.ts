@@ -40,6 +40,14 @@ function run(input: ProjectInput, scenarios: ScenarioId[]): void {
       buffers.add(s.temperature.buffer as ArrayBuffer);
       for (const w of s.waterTemperature) buffers.add(w.buffer as ArrayBuffer);
     }
+    // Esfuerzos FEM: sigma1 e I_cr de cada snapshot y el mapa de mínimo I_cr por elemento.
+    if (out.stress) {
+      for (const s of out.stress.snapshots) {
+        buffers.add(s.sigma1.buffer as ArrayBuffer);
+        buffers.add(s.crackIndex.buffer as ArrayBuffer);
+      }
+      buffers.add(out.stress.minCrackIndexField.buffer as ArrayBuffer);
+    }
     post({ type: 'result', result: out, sensors }, [...buffers]);
   }
 }

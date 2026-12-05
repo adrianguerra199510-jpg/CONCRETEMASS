@@ -6,7 +6,9 @@ import { ROLE_COLORS, ROLE_LABELS, sensorTempAt } from '../sensorUi';
 import { FaceContextMenu } from './FaceContextMenu';
 import { stageColor } from '../stageUi';
 import { ThermalViewer } from './ThermalViewer';
-import type { ViewerStages } from './ThermalViewer';
+import type { ProbeInfo, StressFieldData, ViewerStages } from './ThermalViewer';
+import { FIELD_LABELS, JCI_BELOW_COLOR, JCI_LEVELS, sigmaCssGradient, sigmaRange } from '../stressUi';
+import type { FieldKind } from '../stressUi';
 import { colormapCssGradient } from './colormap';
 import './viewer.css';
 
@@ -32,6 +34,8 @@ export interface ViewerPanelProps {
   /** Etapas efectivas (assignStages) y modo; con ≤ 1 etapa no hay visualización por etapa. */
   stages?: PourStage[];
   stageMode?: StageMode;
+  /** I_cr mínimo del criterio (umbral de «Zonas con riesgo de fisura»). */
+  minCrackIndex?: number;
 }
 
 type Axis = 'x' | 'y' | 'z';
@@ -96,6 +100,8 @@ function waterRange(result: ScenarioResult | null): [number, number] | null {
 
 const fmtT = (h: number) => (Math.abs(h - Math.round(h)) < 0.05 ? String(Math.round(h)) : h.toFixed(1));
 const GRADIENT = colormapCssGradient();
+const SIGMA_GRADIENT = sigmaCssGradient();
+const fmtMech = (kind: FieldKind, v: number) => (kind === 'sigma1' ? `σ₁ = ${v.toFixed(2)} MPa` : kind === 'temperature' ? `T = ${v.toFixed(1)} °C` : `${kind === 'riskIndex' ? 'mín I_cr' : 'I_cr'} = ${v >= 99 ? '> 10 (sin tracción)' : v.toFixed(2)}`);
 const SECTION_LABEL: Record<Axis, string> = { x: 'Corte X', y: 'Corte Y', z: 'Corte Z' };
 
 export function ViewerPanel(props: ViewerPanelProps) {
@@ -113,7 +119,9 @@ export function ViewerPanel(props: ViewerPanelProps) {
     y: { on: false, pos: 0.5, flip: false },
     z: { on: false, pos: 0.5, flip: false },
   });
-  const [probe, setProbe] = useState<{ point: Vec3; temperature: number | null } | null>(null);
+  const [probe, setProbe] = useState<ProbeInfo | null>(null);
+  const [field, setField] = useState<FieldKind>('temperature');
+  const [risk, setRisk] = useState(false);
   const [ready, setReady] = useState(false);
   const [wire, setWire] = useState(false);
   const [colorMode, setColorMode] = useState<boolean | null>(null); // null = automático (activo sin resultado)
@@ -147,7 +155,18 @@ export function ViewerPanel(props: ViewerPanelProps) {
 
   const range = useMemo(() => colorRange(result), [result]);
   const wRange = useMemo(() => waterRange(result), [result]);
+  const stress = result?.stress ?? null;
+  const sigmaMax = useMemo(() => sigmaRange(result?.stress), [result]);
   const snap = result && result.snapshots.length ? result.snapshots[Math.min(Math.max(snapshotIndex, 0), result.snapshots.length - 1)] : null;
+
+  const stressIdx = stress && stress.snapshots.length ? Math.min(Math.max(snapshotIndex, 0), stress.snapshots.length - 1) : -1;
+  const stressData = useMemo<StressFieldData | null>(() => {
+    if (!stress) return null;
+    const sn = stressIdx >= 0 ? stress.snapshots[stressIdx] : null;
+    return { elementGrid: stress.elementGrid, sigma1: sn?.sigma1 ?? null, crackIndex: sn?.crackIndex ?? null, minCrackIndex: stress.minCrackIndexField, sigmaMax };
+  }, [stress, stressIdx, sigmaMax]);
+  const effField: FieldKind = stress ? field : 'temperature';
+  const riskThreshold = props.minCrackIndex ?? 1.45;
 
   // Montaje / desmontaje
   useEffect(() => {
@@ -193,6 +212,15 @@ export function ViewerPanel(props: ViewerPanelProps) {
     const wt = snap && snap.waterTemperature && snap.waterTemperature.length ? snap.waterTemperature : null;
     v.setWaterTemperatures(wt, wRange ?? range);
   }, [result, snap, range, wRange, ready]);
+  useEffect(() => {
+    viewerRef.current?.setStressField(stressData);
+  }, [stressData, ready]);
+  useEffect(() => {
+    viewerRef.current?.setCapField(effField);
+  }, [effField, ready]);
+  useEffect(() => {
+    viewerRef.current?.setRiskZones(risk && !!stress, riskThreshold);
+  }, [risk, stress, riskThreshold, ready]);
   useEffect(() => {
     viewerRef.current?.setFaceConditions(faces);
   }, [faces, bodies, ready]);
@@ -325,6 +353,25 @@ export function ViewerPanel(props: ViewerPanelProps) {
           ))}
 
           <div className="cmv-sep" />
+          {stress && (
+            <>
+              <label className="cmv-row cmv-col">
+                <span>Campo en las secciones</span>
+                <select value={field} onChange={(e) => setField(e.target.value as FieldKind)} data-testid="field-select">
+                  {(['temperature', 'sigma1', 'crackIndex', 'riskIndex'] as FieldKind[]).map((k) => (
+                    <option key={k} value={k}>
+                      {FIELD_LABELS[k]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
+                <input type="checkbox" checked={risk} onChange={(e) => setRisk(e.target.checked)} data-testid="risk-check" />
+                Zonas con riesgo de fisura
+              </label>
+              <div className="cmv-sep" />
+            </>
+          )}
           <label className="cmv-check" style={{ width: 'auto' }}>
             <input
               type="checkbox"
@@ -385,16 +432,43 @@ export function ViewerPanel(props: ViewerPanelProps) {
           <div className="cmv-legend-col">
             <div className="cmv-legend-title">
               t = {fmtT(snap.timeH)} h
-              <small>Temperatura (°C)</small>
+              <small>{effField === 'temperature' ? 'Temperatura (°C)' : FIELD_LABELS[effField]}</small>
             </div>
-            <div className="cmv-legend-body">
-              <div className="cmv-bar" style={{ background: GRADIENT }} />
-              <div className="cmv-ticks">
-                <span>{range[1]}</span>
-                <span>{Math.round((range[0] + range[1]) / 2)}</span>
-                <span>{range[0]}</span>
+            {effField === 'temperature' && (
+              <div className="cmv-legend-body">
+                <div className="cmv-bar" style={{ background: GRADIENT }} />
+                <div className="cmv-ticks">
+                  <span>{range[1]}</span>
+                  <span>{Math.round((range[0] + range[1]) / 2)}</span>
+                  <span>{range[0]}</span>
+                </div>
               </div>
-            </div>
+            )}
+            {effField === 'sigma1' && (
+              <div className="cmv-legend-body" data-testid="legend-sigma">
+                <div className="cmv-bar" style={{ background: SIGMA_GRADIENT }} />
+                <div className="cmv-ticks">
+                  <span>+{sigmaMax.toFixed(1)} tracción</span>
+                  <span>0</span>
+                  <span>−{sigmaMax.toFixed(1)} compresión</span>
+                </div>
+              </div>
+            )}
+            {(effField === 'crackIndex' || effField === 'riskIndex') && (
+              <div className="cmv-levels" data-testid="legend-icr">
+                {[
+                  { c: JCI_LEVELS[0].color, t: '> 1.75' },
+                  { c: JCI_LEVELS[1].color, t: '1.45 – 1.75' },
+                  { c: JCI_LEVELS[2].color, t: '1.0 – 1.45' },
+                  { c: JCI_BELOW_COLOR, t: '< 1.0' },
+                ].map((l) => (
+                  <div key={l.t}>
+                    <i style={{ background: l.c }} />
+                    {l.t}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
           {wRange && snap.waterTemperature && snap.waterTemperature.length > 0 && (
             <div className="cmv-legend-col cmv-legend-water">
@@ -488,7 +562,14 @@ export function ViewerPanel(props: ViewerPanelProps) {
 
       {probe && (
         <div className="cmv-probe">
-          {probe.temperature !== null ? `T = ${probe.temperature.toFixed(1)} °C` : 'T = —'} en (
+          {probe.field === 'temperature'
+            ? probe.temperature !== null
+              ? `T = ${probe.temperature.toFixed(1)} °C`
+              : 'T = —'
+            : probe.value !== null
+              ? fmtMech(probe.field, probe.value)
+              : `${FIELD_LABELS[probe.field].split(' (')[0]} = —`}{' '}
+          en (
           {probe.point.map((c) => c.toFixed(2)).join(', ')}) m
         </div>
       )}

@@ -10,11 +10,33 @@ import { sliceLoops, triangulateLoops } from './capSlice';
 import { temperatureColor } from './colormap';
 import { conditionColor } from '../faceUi';
 import { ROLE_COLORS } from '../sensorUi';
+import { crackIndexColor, sigmaColor } from '../stressUi';
+import type { FieldKind } from '../stressUi';
 
 type Axis = 'x' | 'y' | 'z';
 export type FaceContextCb = (face: FaceId, clientX: number, clientY: number) => void;
 export type SensorHoverCb = (h: { id: string; clientX: number; clientY: number } | null) => void;
-type ProbeCb = (p: { point: Vec3; temperature: number | null } | null) => void;
+/** Sonda: temperatura (°C) y valor del campo activo (σ₁ en MPa, I_cr o mín I_cr; igual a la temperatura si el campo es Temperatura). */
+export interface ProbeInfo {
+  point: Vec3;
+  temperature: number | null;
+  field: FieldKind;
+  value: number | null;
+}
+type ProbeCb = (p: ProbeInfo | null) => void;
+
+/** Campos mecánicos (malla de elementos) para las tapas de sección y las zonas de riesgo. */
+export interface StressFieldData {
+  elementGrid: { origin: Vec3; size: number; nx: number; ny: number; nz: number };
+  /** σ₁ (MPa) del snapshot actual (NaN = elemento inactivo). */
+  sigma1: Float32Array | null;
+  /** I_cr del snapshot actual. */
+  crackIndex: Float32Array | null;
+  /** Mínimo I_cr en el tiempo por elemento. */
+  minCrackIndex: Float32Array | null;
+  /** Rango simétrico de la escala de σ₁ (MPa). */
+  sigmaMax: number;
+}
 const AXES: Axis[] = ['x', 'y', 'z'];
 const AX_IDX: Record<Axis, number> = { x: 0, y: 1, z: 2 };
 const CAP_RES = 256; // px del lado mayor de la textura de la tapa
@@ -140,6 +162,14 @@ export class ThermalViewer {
   private faceContextCb: FaceContextCb | null = null;
   private sensorHoverCb: SensorHoverCb | null = null;
   private lastSensorHover: string | null = null;
+
+  // Campos mecánicos
+  private stressData: StressFieldData | null = null;
+  private capField: FieldKind = 'temperature';
+  private riskMesh: THREE.InstancedMesh | null = null;
+  private riskOn = false;
+  private riskThreshold = 1.45;
+  private sensorObjs: { obj: THREE.Object3D; stage: number | undefined }[] = [];
 
   // Campo y secciones
   private grid: VoxelGrid | null = null;
@@ -530,8 +560,16 @@ export class ThermalViewer {
       const stage = this.circuits[(p.mesh.userData as { circuitIndex: number }).circuitIndex]?.stage;
       p.mesh.visible = stage === undefined || this.placed.length === 0 || this.placed[stage] !== false;
     }
+    this.updateSensorStageVisibility();
     for (const a of AXES) this.capDirty[a] = true;
     this.markDirty();
+  }
+
+  /** Termocuplas de etapas aún no colocadas en el instante del snapshot: ocultas (esfera, aro y etiqueta). */
+  private updateSensorStageVisibility() {
+    for (const { obj, stage } of this.sensorObjs) {
+      obj.visible = stage === undefined || this.placed.length === 0 || this.placed[stage] !== false;
+    }
   }
 
   private setClip(m: THREE.Material, planes: THREE.Plane[]) {
@@ -573,6 +611,7 @@ export class ThermalViewer {
       });
     }
     this.sensorMeshes = [];
+    this.sensorObjs = [];
     const diag = this.modelExtent().diag;
     const r = Math.max(0.07, 0.0125 * diag);
     const lh = Math.max(0.2, 0.028 * diag);
@@ -597,6 +636,7 @@ export class ThermalViewer {
         ring.renderOrder = front ? 11.5 : 10;
         mesh.add(ring);
         this.sensorGroup.add(mesh);
+        this.sensorObjs.push({ obj: mesh, stage: s.stage });
         if (front) this.sensorMeshes.push(mesh);
         const label = makeLabel(s.label, '#14202c', 'rgba(255,255,255,0.9)', 40, front, front ? 1 : 0.4);
         label.renderOrder = front ? 14 : 13;
@@ -604,9 +644,11 @@ export class ThermalViewer {
         label.scale.set(lh * aspect, lh, 1);
         label.position.copy(lp);
         this.sensorGroup.add(label);
+        this.sensorObjs.push({ obj: label, stage: s.stage });
       }
     }
     this.sensorGroup.visible = this.showSensors;
+    this.updateSensorStageVisibility();
   }
 
   /** Alambre: muestra la malla triangulada del concreto. */
@@ -657,6 +699,74 @@ export class ThermalViewer {
     this.range = range;
     for (const a of AXES) this.capDirty[a] = true;
     this.markDirty();
+  }
+
+  /**
+   * Campos mecánicos de la malla de elementos (ARQUITECTURA §4.3). Se muestrean por vecino más cercano (sin interpolar,
+   * para distinguir cada elemento); NaN = transparente.
+   */
+  setStressField(data: StressFieldData | null): void {
+    this.stressData = data;
+    for (const a of AXES) this.capDirty[a] = true;
+    this.rebuildRisk();
+    this.markDirty();
+  }
+
+  /** Campo mostrado en las tapas de sección. */
+  setCapField(kind: FieldKind): void {
+    this.capField = kind;
+    this.emitProbe(null); // la sonda mostraba el campo anterior
+    for (const a of AXES) this.capDirty[a] = true;
+    this.markDirty();
+  }
+
+  /** Cubos rojos semitransparentes en los elementos con mín I_cr < threshold. */
+  setRiskZones(on: boolean, threshold: number): void {
+    this.riskOn = on;
+    this.riskThreshold = threshold;
+    this.rebuildRisk();
+    this.markDirty();
+  }
+
+  private rebuildRisk() {
+    if (this.riskMesh) {
+      this.scene.remove(this.riskMesh);
+      this.riskMesh.geometry.dispose();
+      (this.riskMesh.material as THREE.Material).dispose();
+      this.riskMesh.dispose();
+      this.riskMesh = null;
+    }
+    const d = this.stressData;
+    if (!this.riskOn || !d || !d.minCrackIndex) return;
+    const { origin, size, nx, ny, nz } = d.elementGrid;
+    const idxs: number[] = [];
+    for (let e = 0; e < d.minCrackIndex.length; e++) {
+      const v = d.minCrackIndex[e];
+      if (Number.isFinite(v) && v < this.riskThreshold) idxs.push(e);
+    }
+    if (!idxs.length) return;
+    const mat = new THREE.MeshBasicMaterial({ color: 0xd62828, transparent: true, opacity: 0.38, depthWrite: false });
+    this.setClip(mat, this.activeSection);
+    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(size * 0.98, size * 0.98, size * 0.98), mat, idxs.length);
+    const m4 = new THREE.Matrix4();
+    idxs.forEach((e, n) => {
+      const i = e % nx;
+      const j = Math.floor(e / nx) % ny;
+      const k = Math.floor(e / (nx * ny));
+      if (k >= nz) return;
+      m4.makeTranslation(origin[0] + (i + 0.5) * size, origin[1] + (j + 0.5) * size, origin[2] + (k + 0.5) * size);
+      mesh.setMatrixAt(n, m4);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.renderOrder = 5;
+    mesh.userData.riskCount = idxs.length;
+    this.riskMesh = mesh;
+    this.scene.add(mesh);
+  }
+
+  /** Número de elementos en riesgo dibujados (0 si la casilla está desactivada). */
+  riskCount(): number {
+    return (this.riskMesh?.userData.riskCount as number | undefined) ?? 0;
   }
 
   setSection(axis: Axis, enabled: boolean, position01: number, flip: boolean): void {
@@ -721,6 +831,8 @@ export class ThermalViewer {
     disposeTree(this.gizmoScene);
     for (const a of AXES) this.caps[a]?.tex?.dispose();
     this.clearStageObjs();
+    this.riskOn = false;
+    this.rebuildRisk();
     this.edgeGhost.dispose();
     this.matSel.dispose();
     this.matUnsel.dispose();
@@ -1061,6 +1173,7 @@ export class ThermalViewer {
     }
     const setClip = (m: THREE.Material, planes: THREE.Plane[]) => this.setClip(m, planes);
     this.activeSection = active;
+    if (this.riskMesh) this.setClip(this.riskMesh.material as THREE.Material, active);
     for (const m of [this.matSel, this.matUnsel, this.edgeSel, this.edgeUnsel]) setClip(m, active);
     this.applyStageClips();
     for (const a of AXES) {
@@ -1144,6 +1257,7 @@ export class ThermalViewer {
     const pt: Vec3 = [0, 0, 0];
     pt[ai] = pos;
     const hasField = !!(this.grid && this.field);
+    const mech = this.capField !== 'temperature' && !!this.stressData && !!this.mechArray();
     for (let j = 0; j < H; j++) {
       pt[r.v] = r.vmin + ((j + 0.5) / H) * dv;
       for (let i = 0; i < W; i++) {
@@ -1158,8 +1272,21 @@ export class ThermalViewer {
           R = G = B = 150;
           A = 255;
         } else {
-          const sm = this.sample(pt[0], pt[1], pt[2]);
-          if (sm.kind === 1) {
+          const sm = this.sample(pt[0], pt[1], pt[2], !mech);
+          if (mech && sm.kind !== 0) {
+            // Campo mecánico: vecino más cercano de la malla de elementos; NaN (elemento inactivo / sin dato) → transparente
+            const v = this.elementValue(pt[0], pt[1], pt[2]);
+            if (Number.isFinite(v)) {
+              const c = this.mechColor(v);
+              if (sm.kind === 2) {
+                [R, G, B] = [c[0] * 255 * 0.65 + 120 * 0.35, c[1] * 255 * 0.65 + 85 * 0.35, c[2] * 255 * 0.65 + 55 * 0.35];
+                A = 190;
+              } else {
+                [R, G, B] = [c[0] * 255, c[1] * 255, c[2] * 255];
+                A = 255;
+              }
+            }
+          } else if (sm.kind === 1) {
             if (hasField && Number.isFinite(sm.t)) {
               const c = temperatureColor(sm.t, this.range[0], this.range[1]);
               [R, G, B] = [c[0] * 255, c[1] * 255, c[2] * 255];
@@ -1208,7 +1335,7 @@ export class ThermalViewer {
   }
 
   /** Muestreo trilineal del campo sobre celdas no-aire (coordenadas del modelo, m). */
-  private sample(x: number, y: number, z: number): Sample {
+  private sample(x: number, y: number, z: number, needT = true): Sample {
     const g = this.grid;
     if (!g) return { kind: 0, t: NaN };
     const { nx, ny, nz, dx, origin, mask } = g;
@@ -1229,7 +1356,7 @@ export class ThermalViewer {
       if (st !== NO_STAGE && st < this.placed.length && !this.placed[st]) return { kind: 0, t: NaN };
     }
     const T = this.field;
-    if (!T) return { kind, t: NaN };
+    if (!T || !needT) return { kind, t: NaN };
     const gx = fx - 0.5;
     const gy = fy - 0.5;
     const gz = fz - 0.5;
@@ -1267,6 +1394,34 @@ export class ThermalViewer {
     return { kind, t: Number.isFinite(v) ? v : NaN };
   }
 
+  /** Arreglo del campo mecánico activo (null si el campo es la temperatura o no hay dato). */
+  private mechArray(): Float32Array | null {
+    const d = this.stressData;
+    if (!d) return null;
+    if (this.capField === 'sigma1') return d.sigma1;
+    if (this.capField === 'crackIndex') return d.crackIndex;
+    if (this.capField === 'riskIndex') return d.minCrackIndex;
+    return null;
+  }
+
+  /** Valor del campo mecánico activo en el elemento que contiene el punto (vecino más cercano; NaN fuera de la malla). */
+  private elementValue(x: number, y: number, z: number): number {
+    const d = this.stressData;
+    const arr = this.mechArray();
+    if (!d || !arr) return NaN;
+    const { origin, size, nx, ny, nz } = d.elementGrid;
+    const i = Math.floor((x - origin[0]) / size);
+    const j = Math.floor((y - origin[1]) / size);
+    const k = Math.floor((z - origin[2]) / size);
+    if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return NaN;
+    const v = arr[i + nx * (j + ny * k)];
+    return v === undefined ? NaN : v;
+  }
+
+  private mechColor(v: number): [number, number, number] {
+    return this.capField === 'sigma1' ? sigmaColor(v, this.stressData?.sigmaMax ?? 1) : crackIndexColor(v);
+  }
+
   // ───────────────────────────── Interacción ─────────────────────────────
 
   private ndc(e: PointerEvent): THREE.Vector2 {
@@ -1286,7 +1441,7 @@ export class ThermalViewer {
     }
     // Termocuplas: tooltip
     if (this.showSensors && this.sensorMeshes.length && this.sensorHoverCb) {
-      const sh = this.raycaster.intersectObjects(this.sensorMeshes, false);
+      const sh = this.raycaster.intersectObjects(this.sensorMeshes.filter((m) => m.visible), false);
       if (sh.length) {
         this.emitSensorHover({ id: sh[0].object.userData.sensorId as string, clientX: e.clientX, clientY: e.clientY });
         this.emitProbe(null);
@@ -1311,10 +1466,13 @@ export class ThermalViewer {
       if (clipped) continue;
       const sm = this.sample(h.point.x, h.point.y, h.point.z);
       if (this.grid && sm.kind === 0) continue;
-      this.emitProbe({
-        point: [h.point.x, h.point.y, h.point.z],
-        temperature: Number.isFinite(sm.t) ? sm.t : null,
-      });
+      const temperature = Number.isFinite(sm.t) ? sm.t : null;
+      let value: number | null = temperature;
+      if (this.capField !== 'temperature') {
+        const v = this.elementValue(h.point.x, h.point.y, h.point.z);
+        value = Number.isFinite(v) ? v : null;
+      }
+      this.emitProbe({ point: [h.point.x, h.point.y, h.point.z], temperature, field: this.capField, value });
       return;
     }
     this.emitProbe(null);
@@ -1340,14 +1498,19 @@ export class ThermalViewer {
       if (m.isMesh && m.material === this.matSel && m.visible) meshes.push(m);
     });
     for (const r of this.stageRecs) for (const m of r.meshes) if (m.visible) meshes.push(m);
-    const hit = this.raycaster.intersectObjects(meshes, false)[0];
+    // El raycast de three.js ignora los planos de recorte: se descartan los impactos en partes recortadas
+    // (cortes de sección y planos de capa), de modo que solo cuenta lo que se ve.
+    const hit = this.raycaster.intersectObjects(meshes, false).find((h) => {
+      const planes = (h.object as THREE.Mesh).material as THREE.Material;
+      return !(planes.clippingPlanes ?? []).some((pl) => pl.distanceToPoint(h.point) < -1e-9);
+    });
     if (!hit || !hit.face) return;
     const n = hit.face.normal.clone();
     if (n.dot(this.raycaster.ray.direction) > 0) n.negate(); // normal hacia el lado del observador
     this.faceContextCb(dominantFace(n.x, n.y, n.z), e.clientX, e.clientY);
   };
 
-  private emitProbe(p: { point: Vec3; temperature: number | null } | null) {
+  private emitProbe(p: ProbeInfo | null) {
     if (p === null && this.lastProbeNull) return;
     this.lastProbeNull = p === null;
     this.probeCb?.(p);

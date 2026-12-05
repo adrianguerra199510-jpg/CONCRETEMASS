@@ -136,10 +136,11 @@ body {
 .opt-card.bad { border-color: var(--bad); background: #fff5f3; }
 .opt-card h3 { margin: 0 0 4px; }
 .opt-card .params { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 10px; font-size: 12px; margin: 4px 0; }
-.opt-table-wrap { max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
-.opt-table { border-collapse: collapse; font-size: 10px; width: 100%; white-space: nowrap; }
-.opt-table th { position: sticky; top: 0; background: #eaf0f7; cursor: pointer; padding: 3px 3px; text-align: right; border-bottom: 1px solid var(--line); user-select: none; }
-.opt-table td { padding: 2px 3px; text-align: right; border-bottom: 1px solid #f0f3f6; font-variant-numeric: tabular-nums; }
+.opt-table-wrap { max-height: 280px; overflow-y: auto; overflow-x: hidden; border: 1px solid var(--line); border-radius: 4px; }
+.opt-table { border-collapse: collapse; font-size: 9.5px; width: 100%; table-layout: fixed; white-space: nowrap; }
+.opt-table td.gov { white-space: normal; text-align: left; line-height: 1.1; }
+.opt-table th { position: sticky; top: 0; background: #eaf0f7; cursor: pointer; padding: 3px 1px; text-align: right; border-bottom: 1px solid var(--line); user-select: none; overflow: hidden; }
+.opt-table td { padding: 2px 1px; text-align: right; border-bottom: 1px solid #f0f3f6; font-variant-numeric: tabular-nums; }
 .opt-table tr.ok td:first-child { color: var(--ok); font-weight: 700; }
 .opt-table tr.bad td:first-child { color: var(--bad); font-weight: 700; }
 .opt-table tr.sel { background: #fff4cc; }
@@ -148,3 +149,13 @@ body {
 .stage-peaks th, .stage-peaks td { border-bottom: 1px solid var(--line); padding: 3px 5px; text-align: right; }
 .stage-peaks th:first-child, .stage-peaks td:first-child { text-align: left; }
 .place-note { font-size: 11.5px; color: #8a4b00; background: #fff4e0; border: 1px solid #f0cf9a; border-radius: 4px; padding: 2px 6px; }
+
+/* Esfuerzos */
+.jci-levels { list-style: none; margin: 4px 0; padding: 0; font-size: 12px; }
+.jci-levels li { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+.jci-levels i { display: inline-block; width: 14px; height: 14px; border: 1px solid #5c6773; border-radius: 2px; flex: none; }
+.stress-cards { display: grid; grid-template-columns: 1fr; gap: 0; }
+.cw-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin: 4px 0; }
+.cw-table th, .cw-table td { border-bottom: 1px solid var(--line); padding: 2px 4px; text-align: right; }
+.cw-table th:first-child, .cw-table td:first-child { text-align: left; }
+.cw-table tr.ok td:last-child { color: var(--ok); } .cw-table tr.bad td:last-child { color: var(--bad); }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import katex from 'katex';
 import { buildReportHtml } from '../report/report';
-import { stagedProject, stagedResult, syntheticOptimizer, syntheticProject, syntheticResult, withSensors } from './fixtures';
+import { stagedProject, stagedResult, syntheticOptimizer, syntheticProject, syntheticResult, syntheticResultWithStress, withSensors } from './fixtures';
 import { applyCandidate } from '../../core/optimizer';
 import { applyCandidateToProject } from '../optimizerUi';
 
@@ -108,6 +108,43 @@ describe('buildReportHtml', () => {
     it('sin candidato que cumpla presenta el más cercano', () => {
       const h2 = buildReportHtml(syntheticProject(), {}, {}, syntheticOptimizer(false));
       expect(h2).toContain('Ningún candidato cumple');
+    });
+  });
+  describe('con esfuerzos FEM', () => {
+    const imgs = { 'esfuerzo-ft-sinEnfriamiento': 'data:image/png;base64,CCCC', 'icr-fem': 'data:image/png;base64,DDDD' };
+    const h = buildReportHtml(syntheticProject(), { sinEnfriamiento: syntheticResultWithStress('sinEnfriamiento', 1.2), conEnfriamiento: syntheticResultWithStress('conEnfriamiento', 1.8) }, imgs);
+    it('contiene la sección con método, fórmulas, restricciones, punto crítico, gráficas, conclusión y recomendaciones', () => {
+      expect(h).toContain('4. Análisis de esfuerzos y verificación de agrietamiento');
+      for (const t of ['4.1 Método e hipótesis', '4.2 Formulación y memoria de cálculo', '4.3 Retracción (fib Model Code 2010)', '4.4 Estimación del ancho de fisura', '4.5 Restricciones y solución numérica', '4.6 Punto crítico por escenario', '4.7 Gráficas', '4.8 Conclusión', '4.9 Recomendaciones'])
+        expect(h).toContain(t);
+      expect(h).toContain('Índice de fisuración en el punto crítico');
+      expect(h).toContain('Nota de prueba de ancho de fisura.');
+      expect(h).toContain('s<sub>r,max</sub>');
+      expect(h).toContain('data:image/png;base64,CCCC');
+      expect(h).toContain('data:image/png;base64,DDDD');
+      expect(h).toContain('5. Hipótesis y limitaciones');
+      expect(h).toContain('Esfuerzos FEM: acoplamiento');
+    });
+    it('conclusión con nivel JCI alcanzado y estado por escenario', () => {
+      expect(h).toContain('Nivel JCI alcanzado: ≥ 1.75');
+      expect(h).not.toContain('No alcanza ningún nivel JCI');
+      expect(h).toContain('CUMPLE');
+      expect(h).toContain('armadura de control de fisuras');
+    });
+    it('fórmulas de Esfuerzos solo en la sección de esfuerzos y fila FEM en la comparación', () => {
+      expect((h.match(/Índice de fisuración en el punto crítico/g) ?? []).length).toBe(2); // una por escenario
+      expect(h).toContain('mínimo FEM');
+    });
+    it('sin esfuerzos no hay sección', () => {
+      expect(html).not.toContain('Análisis de esfuerzos');
+    });
+    it('con numeración coherente tras etapas y termocuplas', () => {
+      const h2 = buildReportHtml(withSensors(stagedProject()), { sinEnfriamiento: { ...stagedResult('sinEnfriamiento'), stress: syntheticResultWithStress('sinEnfriamiento').stress, checks: syntheticResultWithStress('sinEnfriamiento', 1.0).checks } });
+      expect(h2).toContain('4. Etapas de vaciado');
+      expect(h2).toContain('5. Análisis de esfuerzos y verificación de agrietamiento');
+      expect(h2).toContain('6. Plan de instrumentación con termocuplas');
+      expect(h2).toContain('7. Hipótesis y limitaciones');
+      expect(h2).toContain('Nivel JCI alcanzado: ≥ 1.0');
     });
   });
   describe('aplicar candidato', () => {
