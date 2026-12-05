@@ -4,6 +4,8 @@
  */
 import {
   CELL_AIR,
+  CELL_CONCRETE,
+  CELL_SOIL,
   FORMWORK_PRESETS,
   CONTACT_LENGTH_CONCRETE,
   CONTACT_LENGTH_SOIL,
@@ -20,7 +22,7 @@ import {
   type TimeSeries,
   type VoxelGrid,
 } from '../shared/types';
-import { addedResistance, ambientTemperature, faceU, hCombined } from './boundary';
+import { addedResistance, ambientTemperature, faceU, hCombined, hourOfDay } from './boundary';
 import { buildChecks, CRACK_EVAL_FROM_H, crackIndexAt, CREEP_PHI, K_RESTRAINT } from './criteria';
 import {
   adiabaticRise,
@@ -37,6 +39,7 @@ import {
 } from './mechanical';
 import { pipeHydraulics, PipeNetwork, waterProps } from './pipes';
 import { assignStages, stageBBox, stageVolumes } from './stages';
+import { coarsenWarning, sectionOrder } from './calcSections';
 import { FACE_ORDER, ThermalSolver } from './thermal';
 
 /** Formatea a 3 cifras significativas en LaTeX (notación científica con \times10^{n} si procede). */
@@ -185,6 +188,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   let maxDiff = -Infinity;
   let maxDiffTime = 0;
   let lastPct = -1;
+  const agg = { gen: 0, stored: 0, boundary: 0, deep: 0, pipe: 0, iterSum: 0, steps: 0, nonConv: 0 };
 
   const toField = (): Float32Array => {
     const f = new Float32Array(n);
@@ -337,7 +341,10 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
         activeNets.push(g.net);
       }
     }
-    solver.step(t0, dtH, activeNets);
+    const stp = solver.step(t0, dtH, activeNets);
+    agg.gen += stp.generatedJ; agg.stored += stp.storedJ; agg.boundary += stp.boundaryJ; agg.deep += stp.deepJ; agg.pipe += stp.pipeJ;
+    agg.iterSum += stp.iterations; agg.steps++;
+    if (!stp.converged) agg.nonConv++;
     for (const g of groups) {
       if (g.active) {
         const m = g.net.march(T, g.rev, cooling.inletTemperature);
@@ -425,6 +432,9 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     sensors,
     sensorSeries,
     peakCell: peak.cell,
+    tePeakCellH: solver.te[peakCell],
+    nConc: solver.conc.length,
+    agg,
     stress: stressOut ? { result: stressOut.result, info: stressOut.info, settings: stressSettings } : null,
   });
 
@@ -458,6 +468,10 @@ interface LogCtx {
   sensors: Sensor[];
   sensorSeries: ScenarioResult['sensorSeries'];
   peakCell: [number, number, number];
+  /** Edad equivalente (h) de la celda del pico al final del análisis. */
+  tePeakCellH: number;
+  nConc: number;
+  agg: { gen: number; stored: number; boundary: number; deep: number; pipe: number; iterSum: number; steps: number; nonConv: number };
   stress: { result: StressResult; info: StressLogInfo; settings: StressSettings } | null;
 }
 
@@ -490,6 +504,35 @@ function buildCalcLog(
   const dTad = adiabaticRise(mix);
   const T0 = input.placementTemperature;
   const dxm = settings.dx;
+  const dtH = settings.dtH;
+  const DAT = 'Datos y propiedades';
+
+  // ── 1. Datos y propiedades ──
+  let nConcCells = 0, nSoilCells = 0;
+  for (let c = 0; c < grid.mask.length; c++) { if (grid.mask[c] === CELL_CONCRETE) nConcCells++; else if (grid.mask[c] === CELL_SOIL) nSoilCells++; }
+  const Vconc = nConcCells * dxm ** 3;
+  add(DAT, 'Volumen de concreto voxelizado', 'V = N_c\\,\\Delta x^{3}', `V = ${t(nConcCells)}\\cdot${t(dxm)}^{3}`, Vconc, 'm³', 'Voxelización; ARQUITECTURA 3.1');
+  const selB = (input.bodies ?? []).filter((b) => b.selected);
+  if (selB.length) {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (const b of selB) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], b.bbox.min[a]); mx[a] = Math.max(mx[a], b.bbox.max[a]); }
+    const L = [0, 1, 2].map((a) => mx[a] - mn[a]);
+    add(DAT, 'Dimensiones del bloque de concreto (bbox) y espesor mínimo', 'h_{min} = \\min(L_x,\\ L_y,\\ L_z)', `h_{min} = \\min(${t(L[0])},\\ ${t(L[1])},\\ ${t(L[2])})`, Math.min(...L), 'm', 'Geometría del proyecto');
+  }
+  add(DAT, 'Temperatura de colocación del concreto', 'T_0 = T_{col}', `T_0 = ${t(T0)}`, T0, '°C', 'Dato del usuario');
+  add(DAT, 'Capacidad calorífica volumétrica del concreto', '\\rho c = \\rho\\,c', `\\rho c = ${t(mix.density)}\\cdot${t(mix.specificHeat)}`, rhoc, 'J/(m³·K)', 'ACI 207.1R');
+  add(DAT, 'Difusividad térmica del concreto', 'a = \\dfrac{k}{\\rho c}', `a = \\dfrac{${t(mix.conductivity)}}{${t(rhoc)}}`, mix.conductivity / rhoc, 'm²/s', 'Incropera; ACI 207.1R');
+  const E28 = 4700 * Math.sqrt(mix.fc28);
+  add(DAT, 'Módulo de elasticidad a 28 d', 'E_{28} = 4700\\sqrt{f_{c28}}', `E_{28} = 4700\\sqrt{${t(mix.fc28)}}`, E28, 'MPa', 'ACI 318');
+  add(DAT, 'Coeficiente de dilatación térmica', '\\alpha_T', `\\alpha_T = ${t(mix.alphaThermal)}\\ \\text{K}^{-1}`, mix.alphaThermal, '1/K', 'Dato del usuario; ACI 207.2R');
+  const h0 = hourOfDay(0, climate);
+  add(DAT, `Temperatura ambiente al inicio (hora del día ${t(h0)} h)`, 'T_{amb}(t) = \\bar T + A\\sin\\!\\left[\\dfrac{2\\pi(h-9)}{24}\\right],\\ h = (h_0 + t)\\bmod 24',
+    `T_{amb}(0) = ${t(climate.ambientMean)} + ${t(climate.ambientAmplitude)}\\sin\\!\\left[\\dfrac{2\\pi(${t(h0)}-9)}{24}\\right]`, ambientTemperature(0, climate), '°C', 'ACI 207.2R (senoide diaria, máximo a las 15:00)');
+  add(DAT, 'Radiación solar absorbida pico', 'q_{sol,pico} = a\\,G_{pico}', `q_{sol,pico} = ${t(climate.solarAbsorptivity)}\\cdot${t(climate.solarPeak)}`, climate.solarAbsorptivity * climate.solarPeak, 'W/m²', 'ACI 207.2R');
+  if (input.soil.enabled && nSoilCells > 0) {
+    const sl = input.soil;
+    add(DAT, `Suelo modelado (${t(sl.depth)} m, T profunda ${t(sl.deepTemperature)} °C): difusividad térmica`, 'a_s = \\dfrac{k_s}{\\rho_s c_s}', `a_s = \\dfrac{${t(sl.conductivity)}}{${t(sl.density)}\\cdot${t(sl.specificHeat)}}`, sl.conductivity / (sl.density * sl.specificHeat), 'm²/s', 'Incropera');
+  }
   add('Hidratación', 'Material cementante total', 'C_c = C_{cem} + C_{esc} + C_{ca}', `C_c = ${t(mix.cement)} + ${t(mix.slag)} + ${t(mix.flyAsh)}`, cc, 'kg/m³', 'Schindler & Folliard (2005)');
   add('Hidratación', 'Relación agua/cementante', '\\mathrm{w/cm} = \\dfrac{w}{C_c}', `\\mathrm{w/cm} = \\dfrac{${t(mix.water)}}{${t(cc)}}`, fr.wcm, '–', SF);
   add('Hidratación', 'Fracción de cemento', 'p_{cem} = \\dfrac{C_{cem}}{C_c}', `p_{cem} = \\dfrac{${t(mix.cement)}}{${t(cc)}}`, fr.pCem, '–', SF);
@@ -511,6 +554,56 @@ function buildCalcLog(
   const teEnd = settings.durationH;
   add('Hidratación', `Grado de hidratación α(t_e = ${t(teEnd)} h)`, '\\alpha(t_e) = \\alpha_u\\exp\\!\\left[-\\left(\\dfrac{\\tau}{t_e}\\right)^{\\beta}\\right]',
     `\\alpha = ${t(au)}\\exp\\!\\left[-\\left(\\dfrac{${t(mix.tau)}}{${t(teEnd)}}\\right)^{${t(mix.beta)}}\\right]`, degreeOfHydration(teEnd, mix.tau, mix.beta, au), '–', SF);
+  add('Hidratación', `Factor de edad equivalente a la temperatura máxima (T = ${t(ctx.peak)} °C)`, '\\dfrac{\\Delta t_e}{\\Delta t} = \\exp\\!\\left[\\dfrac{E_a}{R}\\left(\\dfrac{1}{T_r}-\\dfrac{1}{T}\\right)\\right]',
+    `\\dfrac{\\Delta t_e}{\\Delta t} = \\exp\\!\\left[\\dfrac{${t(mix.Ea)}}{8.314}\\left(\\dfrac{1}{296.15}-\\dfrac{1}{${t(ctx.peak + 273.15)}}\\right)\\right]`, arrheniusFactor(ctx.peak, mix.Ea), '–', `Freiesleben Hansen & Pedersen (1977); ${SF}`);
+  {
+    // Tasa de generación de calor isotérmica a T_0: q = H_u·C_c·[α(t_e,i) − α(t_e,i−1)]/Δt, con t_e = a_f·t.
+    const af0 = arrheniusFactor(T0, mix.Ea);
+    let qMax = 0, tQ = 0;
+    const dtS = Math.max(1e-6, dtH * 3600);
+    for (let i = 1; i * dtH <= settings.durationH + 1e-9; i++) {
+      const q = (hu * cc * (degreeOfHydration(i * dtH * af0, mix.tau, mix.beta, au) - degreeOfHydration((i - 1) * dtH * af0, mix.tau, mix.beta, au))) / dtS;
+      if (q > qMax) { qMax = q; tQ = i * dtH; }
+    }
+    add('Hidratación', `Tasa máxima de generación de calor (isotérmica a T₀, t = ${t(tQ)} h)`, '\\dot q = \\dfrac{H_u\\,C_c\\,\\left[\\alpha(t_{e,i}) - \\alpha(t_{e,i-1})\\right]}{\\Delta t}',
+      `\\dot q_{max} = \\dfrac{${t(hu)}\\cdot${t(cc)}\\cdot\\Delta\\alpha}{${t(dtS)}\\ \\text{s}}\\ (a_f = ${t(af0)})`, qMax, 'W/m³', `ARQUITECTURA 3.2; ${SF}`);
+  }
+  {
+    const teC = ctx.tePeakCellH;
+    add('Hidratación', `Edad equivalente acumulada de la celda del pico al final del análisis (t = ${t(settings.durationH)} h)`, 't_e = \\sum_i a_{f,i}\\,\\Delta t_i,\\quad a_{f,i} = \\exp\\!\\left[\\dfrac{E_a}{R}\\left(\\dfrac{1}{T_r}-\\dfrac{1}{T_i}\\right)\\right]',
+      `t_e = ${t(teC)}\\ \\text{h}\\ \\Rightarrow\\ \\alpha(t_e) = ${t(degreeOfHydration(teC, mix.tau, mix.beta, au))}`, teC, 'h', `Freiesleben Hansen & Pedersen (1977); ${SF}`);
+  }
+
+  // ── 3. Propiedades térmicas y método numérico ──
+  {
+    const MET = 'Propiedades térmicas y método numérico';
+    const A0 = dxm * dxm;
+    const nAct = nConcCells + nSoilCells;
+    add(MET, 'Ecuación de conducción de calor con generación interna', '\\rho c\\,\\dfrac{\\partial T}{\\partial t} = \\nabla\\!\\cdot\\!\\left(k\\,\\nabla T\\right) + \\dot q',
+      `\\rho c = ${t(rhoc)}\\ \\text{J/(m}^{3}\\text{K)},\\ k = ${t(mix.conductivity)}\\ \\text{W/(m·K)}`, mix.conductivity, 'W/(m·K)', 'ARQUITECTURA 3.1; Incropera');
+    add(MET, `Discretización por volúmenes finitos (malla regular ${grid.nx}×${grid.ny}×${grid.nz}, 1 celda de aire de margen; ${t(nConcCells)} celdas de concreto y ${t(nSoilCells)} de suelo)`,
+      '\\left(\\dfrac{\\rho c\\,V}{\\Delta t} + \\sum G_{nb} + \\sum G_{bc} + G_{pipe}\\right)T_P - \\sum G_{nb}T_{nb} = \\dfrac{\\rho c\\,V}{\\Delta t}T_P^{old} + \\dot q V + \\sum G_{bc}T_{ext} + q_{sol}A + G_{pipe}T_{w,in}',
+      `V = ${t(dxm)}^{3} = ${t(dxm ** 3)}\\ \\text{m}^{3},\\ N_{activas} = ${t(nAct)}`, nAct, 'celdas', 'ARQUITECTURA 3.1; Patankar (1980)');
+    add(MET, 'Tamaño de celda Δx', '\\Delta x', `\\Delta x = ${t(dxm)}\\ \\text{m}`, dxm, 'm', 'Dato del análisis');
+    add(MET, 'Conductancia entre celdas vecinas (conducción, media armónica)', 'G = \\dfrac{A\\,k_h}{\\Delta x},\\quad k_h = \\dfrac{2k_1k_2}{k_1+k_2},\\quad A = \\Delta x^{2}',
+      `G = \\dfrac{${t(A0)}\\cdot${t(mix.conductivity)}}{${t(dxm)}}`, (A0 * mix.conductivity) / dxm, 'W/K', 'ARQUITECTURA 3.1; Patankar (1980)');
+    add(MET, 'Integración temporal: Euler implícito (θ = 1), paso Δt', '\\dfrac{T^{n+1}-T^{n}}{\\Delta t} = f\\!\\left(T^{n+1}\\right)',
+      `\\Delta t = ${t(dtH)}\\ \\text{h} = ${t(dtH * 3600)}\\ \\text{s}`, dtH * 3600, 's', 'ARQUITECTURA 3.1');
+    const nSteps = Math.max(1, Math.round(settings.durationH / dtH));
+    add(MET, 'Número de pasos de tiempo', 'N = \\dfrac{t_{total}}{\\Delta t}', `N = \\dfrac{${t(settings.durationH)}}{${t(dtH)}}`, nSteps, 'pasos', 'ARQUITECTURA 3.1');
+    const Fo = ((mix.conductivity / rhoc) * dtH * 3600) / (dxm * dxm);
+    add(MET, 'Criterio de estabilidad: número de Fourier de celda (Euler implícito es incondicionalmente estable; Fo orienta la resolución temporal)', '\\mathrm{Fo} = \\dfrac{a\\,\\Delta t}{\\Delta x^{2}}',
+      `\\mathrm{Fo} = \\dfrac{${t(mix.conductivity / rhoc)}\\cdot${t(dtH * 3600)}}{${t(dxm)}^{2}}`, Fo, '–', 'Patankar (1980); Incropera');
+    add(MET, 'Corrección de Picard por paso: la fuente de hidratación se evalúa con T = (T_old + T_new)/2, se resuelve, se recalcula la fuente y se resuelve de nuevo', 'T^{*} = \\tfrac{1}{2}\\left(T^{n} + T^{n+1}\\right)',
+      `\\dot q = \\dfrac{H_u C_c\\,\\Delta\\alpha(T^{*})}{\\Delta t}`, 1, 'iteración', 'ARQUITECTURA 3.2');
+    const avgIt = ctx.agg.steps > 0 ? ctx.agg.iterSum / ctx.agg.steps : 0;
+    add(MET, `Solución del sistema SPD: gradiente conjugado precondicionado (Jacobi, sin matriz; tol. relativa 10⁻⁸, máx. 1000 iter.): iteraciones promedio por resolución; ${ctx.agg.nonConv} paso(s) sin converger`,
+      '\\dfrac{\\lVert b - A x\\rVert}{\\lVert b\\rVert} \\le 10^{-8}', `\\bar n_{it} = \\dfrac{${t(ctx.agg.iterSum)}}{${t(ctx.agg.steps)}}`, avgIt, 'iter', 'ARQUITECTURA 3.1; Saad (2003)', ctx.agg.nonConv === 0);
+    const G = ctx.agg;
+    const resid = G.gen > 0 ? (G.gen - G.stored - G.boundary - G.deep - G.pipe) / G.gen : 0;
+    add(MET, `Balance global de energía: generada ${t(G.gen / 1e9)} GJ = almacenada ${t(G.stored / 1e9)} + contornos ${t(G.boundary / 1e9)} + fondo del suelo ${t(G.deep / 1e9)} + agua ${t(G.pipe / 1e9)} GJ`,
+      'E_{gen} = \\Delta E_{alm} + E_{contorno} + E_{suelo} + E_{agua} + \\varepsilon', `\\varepsilon = \\dfrac{E_{gen} - \\Delta E_{alm} - E_{contorno} - E_{suelo} - E_{agua}}{E_{gen}} = ${t(resid * 100)}\\ \\%`, resid * 100, '%', 'ARQUITECTURA 3.1');
+  }
 
   // ── Etapas de vaciado (ARQUITECTURA 3.9) ──
   if (ctx.stages.length > 1 || (input.stages && input.stages.mode !== 'unico')) {
@@ -529,6 +622,10 @@ function buildCalcLog(
         add('Etapas', `Etapa ${k + 1} — temperatura pico simulada (t = ${t(pk.timeH)} h)`, 'T_{pico,s} = \\max_{celdas\\in s,\\,t} T', `T_{pico,${k + 1}} = ${t(pk.temperature)}`, pk.temperature, '°C', REF);
       }
     });
+  } else {
+    const st0 = ctx.stages[0];
+    add('Etapas', `Vaciado único en una etapa: colocación a t = ${t(st0?.placementTimeH ?? 0)} h con T = ${t(st0?.placementTemperature ?? T0)} °C (todo el concreto se activa al inicio)`,
+      'V_s = N_c\\,\\Delta x^{3}', `V_s = ${t(nConcCells)}\\cdot${t(dxm)}^{3}`, Vconc, 'm³', 'ARQUITECTURA 3.9; ACI 207.1R');
   }
 
   // ── Contornos ──
@@ -580,49 +677,117 @@ function buildCalcLog(
     }
   }
 
-  // ── Tuberías ──
+  {
+    const kc = mix.conductivity;
+    const bcTop = faces.find((b) => b.face === '+z');
+    const Utop = bcTop ? faceU(bcTop, climate.wind, 0, kc, dxm, kc, kSoil) : 0;
+    add('Contornos', 'Conductancia de contorno por cara de celda', 'G_{bc} = A\\,U,\\quad A = \\Delta x^{2}', `G_{bc} = ${t(dxm * dxm)}\\cdot${t(Utop)}\\ (\\text{cara }+z,\\ t=0)`, dxm * dxm * Utop, 'W/K', 'ARQUITECTURA 3.3b');
+    add('Contornos', 'Flujo solar absorbido (solo cara +z sin encofrado ni manta; máximo al mediodía)', 'q_{sol} = a\\,G_{pico}\\max\\!\\left(0,\\ \\sin\\dfrac{\\pi(h-6)}{12}\\right)',
+      `q_{sol,max} = ${t(climate.solarAbsorptivity)}\\cdot${t(climate.solarPeak)}`, climate.solarAbsorptivity * climate.solarPeak, 'W/m²', 'ACI 207.2R; ARQUITECTURA 3.3');
+    if (input.soil.enabled && grid.soilLayers > 0) {
+      add('Contornos', `Contorno del fondo del dominio de suelo a T fija = ${t(input.soil.deepTemperature)} °C`, 'G = \\dfrac{A\\,k_s}{\\Delta x/2}',
+        `G = \\dfrac{${t(dxm * dxm)}\\cdot${t(kSoil)}}{${t(dxm)}/2}`, (dxm * dxm * kSoil) / (dxm / 2), 'W/K', 'ARQUITECTURA 3.3');
+    }
+    for (const bc of faces) {
+      if (bc.kind !== 'encofrado' && !(bc.kind === 'expuesta' && bc.insulationR > 0)) continue;
+      if (!Number.isFinite(bc.formworkRemovalH) && !Number.isFinite(bc.insulationRemovalH)) continue;
+      const enc = bc.kind === 'encofrado';
+      add('Contornos', `Programa de retiros cara ${bc.face}: ${enc ? `encofrado a las ${t(bc.formworkRemovalH)} h; ` : ''}aislamiento/manta a las ${t(bc.insulationRemovalH)} h`,
+        enc ? 'R(t) = R_f\\,[t<t_f] + R_{ins}\\,[t<t_{ins}]' : 'R(t) = R_{ins}\\,[t<t_{ins}]',
+        `R(0) = ${t(addedResistance(bc, 0))}\\ \\text{m}^{2}\\text{K/W}\\ \\to\\ R(\\infty) = 0`, addedResistance(bc, 0), 'm²·K/W', 'ARQUITECTURA 3.3b');
+    }
+  }
+
+  // ── 6. Enfriamiento ──
   if (hyd && net) {
     const w = waterProps();
     const Di = cooling.pipe.innerDiameter;
     const Do = cooling.pipe.outerDiameter;
-    add('Tuberías', 'Gasto másico por circuito', '\\dot m = \\rho_w\\,Q', `\\dot m = ${t(w.rho)}\\cdot\\dfrac{${t(cooling.flowLpm)}}{60000}`, hyd.mdot, 'kg/s', 'ACI 207.4R');
-    add('Tuberías', 'Número de Reynolds', '\\mathrm{Re} = \\dfrac{4\\dot m}{\\pi D_i \\mu}', `\\mathrm{Re} = \\dfrac{4\\cdot${t(hyd.mdot)}}{\\pi\\cdot${t(Di)}\\cdot${t(w.mu)}}`, hyd.Re, '–', 'Incropera');
-    add('Tuberías', 'Número de Prandtl', '\\mathrm{Pr} = \\dfrac{c_w\\mu}{k_w}', `\\mathrm{Pr} = \\dfrac{${t(w.cp)}\\cdot${t(w.mu)}}{${t(w.k)}}`, hyd.Pr, '–', 'Incropera');
+    add('Enfriamiento', 'Gasto másico por circuito', '\\dot m = \\rho_w\\,Q', `\\dot m = ${t(w.rho)}\\cdot\\dfrac{${t(cooling.flowLpm)}}{60000}`, hyd.mdot, 'kg/s', 'ACI 207.4R');
+    add('Enfriamiento', 'Número de Reynolds', '\\mathrm{Re} = \\dfrac{4\\dot m}{\\pi D_i \\mu}', `\\mathrm{Re} = \\dfrac{4\\cdot${t(hyd.mdot)}}{\\pi\\cdot${t(Di)}\\cdot${t(w.mu)}}`, hyd.Re, '–', 'Incropera');
+    add('Enfriamiento', 'Número de Prandtl', '\\mathrm{Pr} = \\dfrac{c_w\\mu}{k_w}', `\\mathrm{Pr} = \\dfrac{${t(w.cp)}\\cdot${t(w.mu)}}{${t(w.k)}}`, hyd.Pr, '–', 'Incropera');
     if (hyd.correlation === 'laminar') {
-      add('Tuberías', 'Número de Nusselt (laminar, Re < 2300)', '\\mathrm{Nu} = 3.66', `\\mathrm{Nu} = 3.66`, hyd.Nu, '–', 'Incropera (flujo laminar desarrollado, T_s const.)');
+      add('Enfriamiento', 'Número de Nusselt (laminar, Re < 2300)', '\\mathrm{Nu} = 3.66', `\\mathrm{Nu} = 3.66`, hyd.Nu, '–', 'Incropera (flujo laminar desarrollado, T_s const.)');
     } else if (hyd.correlation === 'gnielinski') {
-      add('Tuberías', 'Número de Nusselt (Gnielinski, 2300 ≤ Re < 10 000)', '\\mathrm{Nu} = \\dfrac{(f/8)(\\mathrm{Re}-1000)\\mathrm{Pr}}{1+12.7\\sqrt{f/8}\\,(\\mathrm{Pr}^{2/3}-1)},\\ f=(0.79\\ln\\mathrm{Re}-1.64)^{-2}',
+      add('Enfriamiento', 'Número de Nusselt (Gnielinski, 2300 ≤ Re < 10 000)', '\\mathrm{Nu} = \\dfrac{(f/8)(\\mathrm{Re}-1000)\\mathrm{Pr}}{1+12.7\\sqrt{f/8}\\,(\\mathrm{Pr}^{2/3}-1)},\\ f=(0.79\\ln\\mathrm{Re}-1.64)^{-2}',
         `f = ${t(hyd.f ?? 0)},\\ \\mathrm{Nu} = \\dfrac{(${t((hyd.f ?? 0) / 8)})(${t(hyd.Re)}-1000)(${t(hyd.Pr)})}{1+12.7\\sqrt{${t((hyd.f ?? 0) / 8)}}\\,(${t(hyd.Pr)}^{2/3}-1)}`, hyd.Nu, '–', 'Gnielinski (1976)');
     } else {
-      add('Tuberías', 'Número de Nusselt (Dittus-Boelter, Re ≥ 10 000)', '\\mathrm{Nu} = 0.023\\,\\mathrm{Re}^{0.8}\\mathrm{Pr}^{0.4}', `\\mathrm{Nu} = 0.023\\cdot${t(hyd.Re)}^{0.8}\\cdot${t(hyd.Pr)}^{0.4}`, hyd.Nu, '–', 'Dittus & Boelter; Incropera');
+      add('Enfriamiento', 'Número de Nusselt (Dittus-Boelter, Re ≥ 10 000)', '\\mathrm{Nu} = 0.023\\,\\mathrm{Re}^{0.8}\\mathrm{Pr}^{0.4}', `\\mathrm{Nu} = 0.023\\cdot${t(hyd.Re)}^{0.8}\\cdot${t(hyd.Pr)}^{0.4}`, hyd.Nu, '–', 'Dittus & Boelter; Incropera');
     }
-    add('Tuberías', 'Coeficiente de convección interior', 'h_i = \\dfrac{\\mathrm{Nu}\\,k_w}{D_i}', `h_i = \\dfrac{${t(hyd.Nu)}\\cdot${t(w.k)}}{${t(Di)}}`, hyd.hi, 'W/(m²·K)', 'Incropera');
-    add('Tuberías', "Resistencia por metro: convección interior", "R'_{conv} = \\dfrac{1}{h_i\\,\\pi D_i}", `R'_{conv} = \\dfrac{1}{${t(hyd.hi)}\\cdot\\pi\\cdot${t(Di)}}`, hyd.Rterms.conv, 'm·K/W', 'ACI 207.4R');
-    add('Tuberías', "Resistencia por metro: pared del tubo", "R'_{pared} = \\dfrac{\\ln(D_o/D_i)}{2\\pi k_p}", `R'_{pared} = \\dfrac{\\ln(${t(Do)}/${t(Di)})}{2\\pi\\cdot${t(cooling.pipe.pipeConductivity)}}`, hyd.Rterms.wall, 'm·K/W', 'ACI 207.4R');
-    add('Tuberías', "Resistencia por metro: concreto (radio equivalente de Peaceman)", "R'_{conc} = \\dfrac{\\ln(r_e/r_o)}{2\\pi k_c},\\ r_e = 0.208\\,\\Delta x",
+    add('Enfriamiento', 'Coeficiente de convección interior', 'h_i = \\dfrac{\\mathrm{Nu}\\,k_w}{D_i}', `h_i = \\dfrac{${t(hyd.Nu)}\\cdot${t(w.k)}}{${t(Di)}}`, hyd.hi, 'W/(m²·K)', 'Incropera');
+    add('Enfriamiento', "Resistencia por metro: convección interior", "R'_{conv} = \\dfrac{1}{h_i\\,\\pi D_i}", `R'_{conv} = \\dfrac{1}{${t(hyd.hi)}\\cdot\\pi\\cdot${t(Di)}}`, hyd.Rterms.conv, 'm·K/W', 'ACI 207.4R');
+    add('Enfriamiento', "Resistencia por metro: pared del tubo", "R'_{pared} = \\dfrac{\\ln(D_o/D_i)}{2\\pi k_p}", `R'_{pared} = \\dfrac{\\ln(${t(Do)}/${t(Di)})}{2\\pi\\cdot${t(cooling.pipe.pipeConductivity)}}`, hyd.Rterms.wall, 'm·K/W', 'ACI 207.4R');
+    add('Enfriamiento', "Resistencia por metro: concreto (radio equivalente de Peaceman)", "R'_{conc} = \\dfrac{\\ln(r_e/r_o)}{2\\pi k_c},\\ r_e = 0.208\\,\\Delta x",
       `R'_{conc} = \\dfrac{\\ln(${t(hyd.rEquiv)}/${t(Do / 2)})}{2\\pi\\cdot${t(mix.conductivity)}}`, hyd.Rterms.ground, 'm·K/W', 'Peaceman (1978)');
-    add('Tuberías', "Resistencia total por metro", "R' = R'_{conv} + R'_{pared} + R'_{conc}", `R' = ${t(hyd.Rterms.conv)} + ${t(hyd.Rterms.wall)} + ${t(hyd.Rterms.ground)}`, hyd.Rprime, 'm·K/W', 'ACI 207.4R');
-    for (const wmsg of hyd.warnings) add('Tuberías', `Advertencia: ${wmsg}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.4');
-    add('Tuberías', 'Longitud total de tubería', 'L = \\sum_{circuitos} L_c', `L = ${t(net.totalLength)}\\ \\text{(${circuits.length} circuito(s); dentro de celdas activas: ${t(net.insideLength)} m)}`, net.totalLength, 'm', 'Trazado generado');
+    add('Enfriamiento', "Resistencia total por metro", "R' = R'_{conv} + R'_{pared} + R'_{conc}", `R' = ${t(hyd.Rterms.conv)} + ${t(hyd.Rterms.wall)} + ${t(hyd.Rterms.ground)}`, hyd.Rprime, 'm·K/W', 'ACI 207.4R');
+    for (const wmsg of hyd.warnings) add('Enfriamiento', `Advertencia: ${wmsg}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.4');
+    add('Enfriamiento', 'Longitud total de tubería', 'L = \\sum_{circuitos} L_c', `L = ${t(net.totalLength)}\\ \\text{(${circuits.length} circuito(s); dentro de celdas activas: ${t(net.insideLength)} m)}`, net.totalLength, 'm', 'Trazado generado');
+    const EN = 'Enfriamiento';
+    const Qv = cooling.flowLpm / 60000;
+    add(EN, 'Velocidad media del agua en la tubería', 'v = \\dfrac{Q}{\\pi D_i^{2}/4}', `v = \\dfrac{${t(Qv)}}{\\pi\\cdot${t(Di)}^{2}/4}`, Qv / ((Math.PI * Di * Di) / 4), 'm/s', 'ACI 207.4R');
+    const Lseg = dxm / 2;
+    const NTU = Lseg / (hyd.mdot * w.cp * hyd.Rprime);
+    add(EN, 'Unidades de transferencia NTU de un tramo de longitud Δx/2 (tramos de longitud ≤ Δx/2)', '\\mathrm{NTU} = \\dfrac{L}{\\dot m\\,c_w\\,R\'}', `\\mathrm{NTU} = \\dfrac{${t(Lseg)}}{${t(hyd.mdot)}\\cdot${t(w.cp)}\\cdot${t(hyd.Rprime)}}`, NTU, '–', 'Incropera (método ε-NTU); ARQUITECTURA 3.4');
+    const Gp = hyd.mdot * w.cp * (1 - Math.exp(-NTU));
+    add(EN, 'Conductancia del tramo al agua (acoplada implícitamente a la diagonal)', 'G_{pipe} = \\dot m\\,c_w\\left(1 - e^{-\\mathrm{NTU}}\\right)', `G_{pipe} = ${t(hyd.mdot)}\\cdot${t(w.cp)}\\cdot\\left(1 - e^{-${t(NTU)}}\\right)`, Gp, 'W/K', 'Incropera (método ε-NTU); ARQUITECTURA 3.4');
+    const Tc = ctx.peak;
+    const Tout1 = Tc + (cooling.inletTemperature - Tc) * Math.exp(-NTU);
+    add(EN, `Balance de agua en un tramo: T de salida (ejemplo con T_c = T máx = ${t(Tc)} °C y T_w,in = ${t(cooling.inletTemperature)} °C)`, 'T_{w,out} = T_c + \\left(T_{w,in} - T_c\\right)e^{-\\mathrm{NTU}}',
+      `T_{w,out} = ${t(Tc)} + (${t(cooling.inletTemperature)} - ${t(Tc)})\\,e^{-${t(NTU)}}`, Tout1, '°C', 'Incropera (método ε-NTU); ARQUITECTURA 3.4');
+    add(EN, `Operación: de ${t(cooling.startH)} h a ${t(cooling.endH)} h con T de entrada ${t(cooling.inletTemperature)} °C; inversión ${cooling.reverseEveryH > 0 ? `cada ${t(cooling.reverseEveryH)} h` : 'nunca'}; ${t(circuits.length)} circuito(s)`,
+      't_{op} = t_{fin} - t_{ini}', `t_{op} = ${t(cooling.endH)} - ${t(cooling.startH)}`, cooling.endH - cooling.startH, 'h', 'ARQUITECTURA 3.4');
+    const outs = ctx.series.waterOutlet.filter((x) => Number.isFinite(x));
+    if (outs.length) {
+      const dTw = Math.max(...outs) - cooling.inletTemperature;
+      add(EN, 'Elevación máxima de temperatura del agua (salida − entrada, promedio de circuitos)', '\\Delta T_w = T_{w,out} - T_{w,in}', `\\Delta T_w = ${t(Math.max(...outs))} - ${t(cooling.inletTemperature)}`, dTw, 'K', 'ACI 207.4R');
+    }
+    const qMaxW = Math.max(0, ...ctx.series.pipeHeatRemoval);
+    add(EN, 'Calor removido máximo por las tuberías', '\\dot Q = \\sum_{circuitos}\\dot m\\,c_w\\left(T_{w,out} - T_{w,in}\\right)', `\\dot Q_{max} = ${t(qMaxW)}\\ \\text{W}`, qMaxW, 'W', 'ACI 207.4R');
+    let eJ = 0;
+    for (let i = 1; i < ctx.series.timeH.length; i++) eJ += ctx.series.pipeHeatRemoval[i] * (ctx.series.timeH[i] - ctx.series.timeH[i - 1]) * 3600;
+    add(EN, 'Energía total removida por el agua', 'E = \\sum_i \\dot Q_i\\,\\Delta t_i', `E = ${t(eJ)}\\ \\text{J} = ${t(eJ / 3.6e6)}\\ \\text{kWh}`, eJ / 3.6e6, 'kWh', 'ACI 207.4R');
+    const Qtot = hu * cc * au * Vconc;
+    add(EN, 'Fracción del calor total de hidratación removida por el agua', '\\eta = \\dfrac{E}{Q_\\infty\\,V}', `\\eta = \\dfrac{${t(eJ)}}{${t(hu * cc * au)}\\cdot${t(Vconc)}}`, Qtot > 0 ? (100 * eJ) / Qtot : 0, '%', 'ARQUITECTURA 3.4');
   }
 
-  // ── Criterios ──
+  // ── 7. Resultados térmicos ──
   const k = ctx.crit;
   const tc = ctx.series.timeH[k];
   const dT = ctx.series.differential[k];
   const teD = ctx.teSurfDays[k];
   const ci = crackIndexAt(teD, mix.fc28, mix.alphaThermal, dT);
-  add('Criterios', 'Temperatura máxima del concreto', 'T_{max} = \\max_{celdas,t} T', `T_{max} = ${t(ctx.peak)}\\ (t = ${t(ctx.peakTime)}\\ \\text{h})`, ctx.peak, '°C', 'ACI 301 / ACI 207.1R');
-  add('Criterios', 'Diferencial máximo núcleo–superficie', '\\Delta T = T_{max,conc} - T_{min,sup}', `\\Delta T_{max} = ${t(ctx.maxDiff)}\\ (t = ${t(ctx.maxDiffTime)}\\ \\text{h})`, ctx.maxDiff, 'K', 'ACI 301 / ACI 207.1R');
-  add('Criterios', `Resistencia a compresión f_c(t = ${t(teD)} d) en el instante crítico (t = ${t(tc)} h)`, 'f_c = \\dfrac{f_{c28}\\,t}{4+0.85\\,t}', `f_c = \\dfrac{${t(mix.fc28)}\\cdot${t(teD)}}{4+0.85\\cdot${t(teD)}}`, ci.fc, 'MPa', 'ACI 209R');
-  add('Criterios', 'Resistencia a tracción f_t en el instante crítico', 'f_t = 0.33\\sqrt{f_c}', `f_t = 0.33\\sqrt{${t(ci.fc)}}`, ci.ft, 'MPa', 'ACI 318 / ACI 207.2R (simplificación)');
-  add('Criterios', 'Módulo efectivo E_eff en el instante crítico', 'E_{eff} = \\dfrac{4700\\sqrt{f_c}}{1+\\varphi}', `E_{eff} = \\dfrac{4700\\sqrt{${t(ci.fc)}}}{1+${t(CREEP_PHI)}}`, ci.Eeff, 'MPa', 'ACI 318; ACI 207.2R (φ = 1.0, simplificación)');
-  add('Criterios', 'Esfuerzo térmico σ_t en el instante crítico', '\\sigma_t = K_r\\,E_{eff}\\,\\alpha\\,\\Delta T', `\\sigma_t = ${t(K_RESTRAINT)}\\cdot${t(ci.Eeff)}\\cdot${t(mix.alphaThermal)}\\cdot${t(dT)}`, ci.sigma, 'MPa', 'ACI 207.2R (simplificación, K_r = 0.5)');
-  add('Criterios', 'Índice de fisuración en el instante crítico', 'I_{cr} = \\dfrac{f_t}{\\sigma_t}', `I_{cr} = \\dfrac{${t(ci.ft)}}{${t(ci.sigma)}}`, ci.Icr, '–', 'JCI (simplificación)');
+  const RT = 'Resultados térmicos';
+  const pc = ctx.peakCell;
+  const pxyz = [0, 1, 2].map((a) => grid.origin[a] + (pc[a] + 0.5) * dxm);
+  add(RT, `Temperatura máxima del concreto (celda del pico en X, Y, Z = ${t(pxyz[0])}, ${t(pxyz[1])}, ${t(pxyz[2])} m)`, 'T_{max} = \\max_{celdas,t} T', `T_{max} = ${t(ctx.peak)}\\ (t = ${t(ctx.peakTime)}\\ \\text{h})`, ctx.peak, '°C', 'ACI 301 / ACI 207.1R');
+  add(RT, 'Elevación real de temperatura en el pico', '\\Delta T_{real} = T_{max} - T_0', `\\Delta T_{real} = ${t(ctx.peak)} - ${t(T0)}`, ctx.peak - T0, 'K', 'ACI 207.1R');
+  add(RT, 'Fracción de la elevación adiabática alcanzada', '\\dfrac{\\Delta T_{real}}{\\Delta T_{ad}}', `\\dfrac{${t(ctx.peak - T0)}}{${t(dTad)}}`, dTad > 0 ? (ctx.peak - T0) / dTad : 0, '–', 'ACI 207.1R');
+  add(RT, 'Diferencial máximo núcleo–superficie', '\\Delta T = T_{max,conc} - T_{min,sup}', `\\Delta T_{max} = ${t(ctx.maxDiff)}\\ (t = ${t(ctx.maxDiffTime)}\\ \\text{h})`, ctx.maxDiff, 'K', 'ACI 301 / ACI 207.1R');
+  {
+    const mc = ctx.series.maxConcrete, th = ctx.series.timeH;
+    const ip = th.findIndex((x) => Math.abs(x - ctx.peakTime) < 1e-9);
+    let rate = 0;
+    for (let i = Math.max(1, ip + 1); i < th.length; i++) {
+      const j = th.findIndex((x) => x >= th[i] - 24 - 1e-9);
+      if (j >= 0 && j < i) rate = Math.max(rate, (mc[j] - mc[i]) / ((th[i] - th[j]) / 24));
+    }
+    add(RT, 'Velocidad máxima de enfriamiento del núcleo después del pico (ventana móvil de 24 h; informativa)', 'v_{enf} = \\max\\dfrac{T(t-24) - T(t)}{1\\ \\text{d}}', `v_{enf} = ${t(rate)}\\ ^{\\circ}\\text{C/d}`, rate, '°C/d', 'ACI 207.1R');
+    add(RT, 'Temperatura máxima del concreto al final del análisis', 'T_{max}(t_{final})', `T_{max}(${t(th[th.length - 1])}\\ \\text{h}) = ${t(mc[mc.length - 1])}`, mc[mc.length - 1], '°C', 'Resultado del análisis');
+  }
+
+  // ── 9. Esfuerzos — estimación simplificada (ACI 207.2R) ──
+  const SIMP = 'Estimación simplificada (ACI 207.2R)';
+  add('Esfuerzos', `${SIMP}: resistencia a compresión f_c(t = ${t(teD)} d) en el instante crítico (t = ${t(tc)} h)`, 'f_c = \\dfrac{f_{c28}\\,t}{4+0.85\\,t}', `f_c = \\dfrac{${t(mix.fc28)}\\cdot${t(teD)}}{4+0.85\\cdot${t(teD)}}`, ci.fc, 'MPa', 'ACI 209R');
+  add('Esfuerzos', `${SIMP}: resistencia a tracción f_t`, 'f_t = 0.33\\sqrt{f_c}', `f_t = 0.33\\sqrt{${t(ci.fc)}}`, ci.ft, 'MPa', 'ACI 318 / ACI 207.2R (simplificación)');
+  add('Esfuerzos', `${SIMP}: módulo efectivo E_eff`, 'E_{eff} = \\dfrac{4700\\sqrt{f_c}}{1+\\varphi}', `E_{eff} = \\dfrac{4700\\sqrt{${t(ci.fc)}}}{1+${t(CREEP_PHI)}}`, ci.Eeff, 'MPa', 'ACI 318; ACI 207.2R (φ = 1.0, simplificación)');
+  add('Esfuerzos', `${SIMP}: esfuerzo térmico σ_t`, '\\sigma_t = K_r\\,E_{eff}\\,\\alpha\\,\\Delta T', `\\sigma_t = ${t(K_RESTRAINT)}\\cdot${t(ci.Eeff)}\\cdot${t(mix.alphaThermal)}\\cdot${t(dT)}`, ci.sigma, 'MPa', 'ACI 207.2R (simplificación, K_r = 0.5)');
+  add('Esfuerzos', `${SIMP}: índice de fisuración I_cr`, 'I_{cr} = \\dfrac{f_t}{\\sigma_t}', `I_{cr} = \\dfrac{${t(ci.ft)}}{${t(ci.sigma)}}`, ci.Icr, '–', 'JCI (simplificación)');
+
+  // ── 12. Verificación de criterios ──
   for (const c of ctx.checks) {
     const isMin = c.id === 'crackIndex' || c.id === 'crackIndexFEM';
     const isWk = c.id === 'crackWidth';
-    add('Criterios', `${c.label}: ${c.pass ? 'cumple' : 'no cumple'}`, isMin ? 'I_{cr,min} \\ge I_{lim}' : isWk ? 'w_{k} \\le w_{lim}' : c.id === 'maxTemperature' ? 'T_{max} \\le T_{lim}' : '\\Delta T_{max} \\le \\Delta T_{lim}',
+    add('Verificación de criterios', `${c.label}: ${c.pass ? 'cumple' : 'no cumple'}`, isMin ? 'I_{cr,min} \\ge I_{lim}' : isWk ? 'w_{k} \\le w_{lim}' : c.id === 'maxTemperature' ? 'T_{max} \\le T_{lim}' : '\\Delta T_{max} \\le \\Delta T_{lim}',
       `${t(c.value)} ${isMin ? '\\ge' : '\\le'} ${t(c.limit)}`, c.value, c.id === 'maxTemperature' ? '°C' : c.id === 'maxDifferential' ? 'K' : isWk ? 'mm' : '–', isWk ? 'CIRIA C660 / EN 1992-1-1' : 'ACI 301 / JCI', c.pass);
   }
   // ── Esfuerzos (ARQUITECTURA 3.11) ──
@@ -661,7 +826,10 @@ function buildCalcLog(
     add('Esfuerzos', `Solución: agrupación ${info.coarsen}×${info.coarsen}×${info.coarsen} celdas (elemento de ${t(info.size)} m), ${sr.solverStats.elements} elementos máx., ${sr.solverStats.steps} pasos, PCG con Jacobi por bloques 3×3 (tol. 1e-6): iteraciones medias`,
       '\\bar n_{it} = \\dfrac{1}{N_{pasos}}\\sum_i n_{it,i}', `\\bar n_{it} = ${t(sr.solverStats.avgIterations)}\\ (${t(sr.solverStats.elapsedS)}\\ \\text{s})`, sr.solverStats.avgIterations, 'iter', 'ARQUITECTURA 3.11');
     for (const w of info.warnings) add('Esfuerzos', `Advertencia: ${w}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
-    add('Esfuerzos', 'Hipótesis: peso propio y retracción no se consideran; acoplamiento térmico → mecánico en un solo sentido', '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Hipótesis: no se considera el peso propio; la retracción autógena y por secado se incluye según la configuración (ver Retracción); acoplamiento térmico → mecánico en un solo sentido', '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    if (info.coarsen === 2) add('Esfuerzos', `Advertencia: ${coarsenWarning(info.size)}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Esfuerzo principal máximo σ₁ en todo el dominio y el tiempo', '\\sigma_{1,max} = \\max_{e,t}\\sigma_1', `\\sigma_{1,max} = ${t(Math.max(0, ...sr.series.maxSigma1))}\\ \\text{MPa}`, Math.max(0, ...sr.series.maxSigma1), 'MPa', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', `Intervalo de pasos mecánicos ${t(ss.everyH)} h; tiempo mínimo de evaluación ${t(CRACK_EVAL_FROM_H)} h`, 't_{eval} \\ge 12\\ \\text{h}', `\\Delta t_{mec} = ${t(ss.everyH)}\\ \\text{h}`, ss.everyH, 'h', 'ARQUITECTURA 3.11');
     add('Esfuerzos', 'Niveles de I_cr (JCI): ≥ 1.75 prevenir fisuras (alta exigencia); ≥ 1.45 prevenir fisuración; ≥ 1.0 limitar el ancho de fisura',
       'I_{cr} \\ge 1.75,\\ 1.45,\\ 1.0', `I_{cr,min} = ${t(cr.crackIndex)}`, cr.crackIndex, '–', JCI,
       cr.crackIndex >= input.criteria.minCrackIndex);
@@ -726,6 +894,8 @@ function buildCalcLog(
       add('Ancho de fisura', 'Altura efectiva de tracción h_c,eff', 'h_{c,eff} = \\min\\left[2.5\\left(c + \\dfrac{\\phi}{2}\\right),\\ \\dfrac{h}{2}\\right]',
         `h_{c,eff} = \\min\\left[2.5\\left(${t(cs.cover)} + \\dfrac{${t(cs.barDiameter)}}{2}\\right),\\ \\dfrac{h}{2}\\right]`, z.hcEff, 'mm', 'EN 1992-1-1 §7.3.2');
       if (cs.reinforced) {
+        add('Ancho de fisura', 'Armadura superficial provista por metro y cara', 'A_{s,prov} = \\dfrac{\\pi\\phi^{2}}{4}\\dfrac{1000}{s}',
+          `A_{s,prov} = \\dfrac{\\pi\\cdot${t(cs.barDiameter)}^{2}}{4}\\cdot\\dfrac{1000}{${t(cs.barSpacing)}}`, cw.asMin.AsProvided, 'mm²/m', 'EN 1992-1-1 §7.3.2');
         add('Ancho de fisura', 'Cuantía efectiva ρ_p,eff', '\\rho_{p,eff} = \\dfrac{A_{s,prov}}{1000\\,h_{c,eff}},\\quad A_{s,prov} = \\dfrac{\\pi\\phi^{2}}{4}\\dfrac{1000}{s}',
           `\\rho_{p,eff} = \\dfrac{${t(cw.asMin.AsProvided)}}{1000\\cdot${t(z.hcEff)}}`, z.rhoPEff, '–', 'EN 1992-1-1 §7.3.4');
         add('Ancho de fisura', 'Separación máxima de fisuras s_r,max', 's_{r,max} = 3.4\\,c + 0.425\\,k_1\\,\\dfrac{\\phi}{\\rho_{p,eff}}',
@@ -742,10 +912,17 @@ function buildCalcLog(
     add('Ancho de fisura', `Armadura mínima de control de fisuras por cara (k = ${t(am.k)}, k_c = ${t(am.kc)}, f_ct,eff = ${t(am.fctEff)} MPa): A_s,prov = ${t(am.AsProvided)} mm²/m ${am.pass ? '≥' : '<'} A_s,min`,
       'A_{s,min} = \\dfrac{k_c\\,k\\,f_{ct,eff}\\,A_{ct}}{\\sigma_s},\\ A_{ct} = 1000\\,h_{c,eff}',
       `A_{s,min} = \\dfrac{${t(am.kc)}\\cdot${t(am.k)}\\cdot${t(am.fctEff)}\\cdot${t(1000 * am.hcEff)}}{${t(cs.fyk)}}`, am.AsMin, 'mm²/m', 'EN 1992-1-1 §7.3.2', am.pass);
+    add('Ancho de fisura', 'Factor k de efecto de la altura de la sección (1.0 para h ≤ 300 mm; 0.65 para h ≥ 800 mm; interpolación lineal)', 'k = 1 - 0.35\\,\\dfrac{h - 300}{500}\\ \\ (300 \\le h \\le 800)', `k = ${t(am.k)}`, am.k, '–', 'EN 1992-1-1 §7.3.2');
     for (const n of cw.notes) add('Ancho de fisura', `Nota: ${n}`, '\\text{—}', '\\text{—}', 0, '', REF);
     add('Ancho de fisura', 'Limitación: estimación a partir de un análisis elástico sin fisuración explícita; w_k es un valor característico de diseño, no una predicción exacta', '\\text{—}', '\\text{—}', 0, '', REF);
   }
-  // ── Termocuplas ──
+  // ── 8. Termocuplas ──
+  {
+    const nTc = ctx.sensors.reduce((acc, sn) => acc + Math.max(1, sn.redundancy), 0);
+    add('Termocuplas', `Instrumentación: ${t(ctx.sensors.length)} puntos de medición, ${t(nTc)} termocuplas con redundancia`, 'N_{TC} = \\sum_i n_{red,i}', `N_{TC} = ${t(nTc)}`, nTc, 'TC', 'ACI 207.1R; ARQUITECTURA 3.8');
+    add('Termocuplas', 'Temperatura predicha en cada sensor: interpolación trilineal de las celdas activas vecinas (ambiente: T_amb(t); agua: T de entrada/salida del circuito)', 'T_{TC} = \\sum_{i=1}^{8} w_i\\,T_i,\\quad \\sum w_i = 1',
+      `\\text{pesos }w_i\\text{ por celda activa (renormalizados)}`, ctx.sensors.length, 'puntos', 'ARQUITECTURA 3.8');
+  }
   const gMax = Math.max(...ctx.series.maxConcrete);
   ctx.sensors.forEach((sn, q) => {
     if (sn.role !== 'nucleo') return;
@@ -760,6 +937,6 @@ function buildCalcLog(
       '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(ref)}\\right| = ${t(diff)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
   });
   void scenario;
-  void rhoc;
-  return log;
+  // Orden canónico de la memoria (estable dentro de cada sección).
+  return log.map((e, i) => ({ e, i })).sort((x, y) => sectionOrder(x.e.section) - sectionOrder(y.e.section) || x.i - y.i).map((x) => x.e);
 }

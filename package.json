@@ -7,14 +7,17 @@
   "scripts": {
     "postinstall": "node scripts/copy-wasm.mjs",
     "dev:web": "vite",
-    "dev": "concurrently -k -n vite,electron \"vite\" \"wait-on tcp:5173 && tsc -p electron/tsconfig.json && VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
+    "dev": "concurrently -k -n vite,electron \"vite\" \"wait-on tcp:5173 && tsc -p electron/tsconfig.json && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "build": "vite build && tsc -p electron/tsconfig.json",
     "start": "electron .",
     "test": "vitest run --passWithNoTests",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p electron/tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p electron/tsconfig.json",
+    "dist:win": "npm run build && electron-builder --win",
+    "dist:linux": "npm run build && electron-builder --linux"
   },
   "dependencies": {
     "katex": "^0.19.1",
+    "lucide-react": "^1.87.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.187.0",
@@ -29,10 +32,70 @@
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
     "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2",
     "wait-on": "^9.5.1"
+  },
+  "author": "CONCRETEMASS",
+  "homepage": "https://concretemass.local",
+  "build": {
+    "appId": "com.concretemass.app",
+    "productName": "CONCRETEMASS",
+    "copyright": "CONCRETEMASS",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/wasm/**"
+    ],
+    "artifactName": "CONCRETEMASS-${version}-${os}-${arch}.${ext}",
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "installerLanguages": [
+        "es_ES"
+      ],
+      "language": "3082",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    },
+    "linux": {
+      "icon": "build/icons",
+      "target": [
+        "AppImage"
+      ],
+      "category": "Science",
+      "maintainer": "CONCRETEMASS <info@concretemass.local>"
+    }
   }
 }

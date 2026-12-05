@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" rx="48" fill="#1f4e79"/>
+  
+  <g transform="translate(24 24) scale(0.8125)"><defs>
+  <radialGradient id="sheat" cx="0.5" cy="0.5" r="0.62">
+    <stop offset="0" stop-color="#d62828"/><stop offset="0.35" stop-color="#f77f00"/><stop offset="0.6" stop-color="#fcd34d"/><stop offset="1" stop-color="#3b8fd0"/>
+  </radialGradient><clipPath id="scl"><rect width="86" height="100"/></clipPath></defs>
+  <g stroke-linejoin="round" stroke="#0e2f4d" stroke-width="6">
+    <polygon points="128,22 220,75 128,128 36,75" fill="#eef1f4"/>
+    <polygon points="36,75 128,128 128,234 36,181" fill="#98a3ad"/>
+    <g transform="matrix(1 -0.5814 0 1 128 128)"><rect width="92" height="106" fill="url(#sheat)" stroke="none" transform="scale(1)"/></g>
+    <polygon points="128,128 220,75 220,181 128,234" fill="none"/>
+    <g transform="matrix(1.07 0.62 0 1.06 36 75)" fill="none" stroke-linecap="round">
+      <path d="M0 22 H56 a12 12 0 0 1 0 26 H20 a12 12 0 0 0 0 26" stroke="#0e2f4d" stroke-width="17"/>
+      <path d="M0 22 H56 a12 12 0 0 1 0 26 H20 a12 12 0 0 0 0 26" stroke="#4aa3e6" stroke-width="9"/>
+    </g>
+  </g></g>
+</svg>

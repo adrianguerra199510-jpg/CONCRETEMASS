@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { deserializeProject, serializeProject } from '../projectIO';
-import { defaultStressSettings } from '../defaults';
+import { defaultFieldValidation, defaultStressSettings } from '../defaults';
 import { syntheticProject, withSensors } from './fixtures';
 
 describe('serialización de proyecto', () => {
@@ -44,14 +44,14 @@ describe('serialización de proyecto', () => {
     expect(q.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
   });
   describe('versión 3 (etapas y optimizador)', () => {
-    it('escribe version 4', () => {
-      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(4);
+    it('escribe version 5', () => {
+      expect(JSON.parse(serializeProject(syntheticProject())).version).toBe(5);
     });
     it('migra proyectos v2 sin stages/optimizer con los valores por defecto de §5', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.stages;
       delete p.optimizer;
-      const json = serializeProject(p as never).replace('"version":4', '"version":2');
+      const json = serializeProject(p as never).replace('"version":5', '"version":2');
       const q = deserializeProject(json);
       expect(q.stages).toEqual({ mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 });
       expect(q.optimizer.spacings).toEqual([0.75, 1, 1.25]);
@@ -90,7 +90,7 @@ describe('serialización de proyecto', () => {
     it('migra proyectos v3 sin stress con los valores por defecto y enabled = true', () => {
       const p = syntheticProject() as unknown as Record<string, unknown>;
       delete p.stress;
-      const json = serializeProject(p as never).replace('"version":4', '"version":3');
+      const json = serializeProject(p as never).replace('"version":5', '"version":3');
       const q = deserializeProject(json);
       expect(q.stress).toEqual(defaultStressSettings());
       expect(q.stress).toMatchObject({ enabled: true, everyH: 3, coarsen: 0, poissonConcrete: 0.18, soilE: 50, soilPoisson: 0.3, subgradeModulus: 50, psiEarly: 0.42, psiLate: 0.65, psiT1: 3, psiT2: 5 });
@@ -109,6 +109,29 @@ describe('serialización de proyecto', () => {
       partial.stress = { everyH: 4 };
       const q = deserializeProject(serializeProject(partial as never));
       expect(q.stress).toEqual({ ...defaultStressSettings(), everyH: 4 });
+    });
+  });
+  describe('versión 5 (validación en campo)', () => {
+    it('migra proyectos v4 sin fieldValidation con los valores por defecto', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      delete p.fieldValidation;
+      const q = deserializeProject(serializeProject(p as never).replace('"version":5', '"version":4'));
+      expect(q.fieldValidation).toEqual({ intervalH: 1, startDateTime: '', scenario: 'conEnfriamiento', sensorIds: [], includeWater: false, toleranceC: 3, readings: [] });
+    });
+    it('el escenario por defecto es sinEnfriamiento si no hay enfriamiento', () => {
+      const p = syntheticProject() as unknown as Record<string, unknown>;
+      delete p.fieldValidation;
+      (p.cooling as { enabled: boolean }).enabled = false;
+      expect(deserializeProject(serializeProject(p as never)).fieldValidation!.scenario).toBe('sinEnfriamiento');
+      expect(defaultFieldValidation(false).scenario).toBe('sinEnfriamiento');
+    });
+    it('ida y vuelta conserva lecturas y ajustes; completa campos faltantes', () => {
+      const p = syntheticProject();
+      p.fieldValidation = { ...defaultFieldValidation(true), intervalH: 2, startDateTime: '2026-12-10T08:00', toleranceC: 4, sensorIds: ['tc-1'], readings: [{ sensorId: 'tc-1', timeH: 2, temperature: 31.5 }] };
+      expect(deserializeProject(serializeProject(p)).fieldValidation).toEqual(p.fieldValidation);
+      const partial = syntheticProject() as unknown as Record<string, unknown>;
+      partial.fieldValidation = { intervalH: 4 };
+      expect(deserializeProject(serializeProject(partial as never)).fieldValidation).toEqual({ ...defaultFieldValidation(true), intervalH: 4 });
     });
   });
 });

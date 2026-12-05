@@ -5,6 +5,7 @@ import { GeometryPanel } from './GeometryPanel';
 import { MixPanel } from './MixPanel';
 import { OptimizerPanel } from './OptimizerPanel';
 import { StressPanel } from './StressPanel';
+import { FieldValidationPanel } from './FieldValidationPanel';
 import { SensorsPanel } from './SensorsPanel';
 import { StagesPanel } from './StagesPanel';
 
@@ -22,6 +23,7 @@ export function LeftPanel() {
       <StagesPanel />
       <OptimizerPanel />
       <StressPanel />
+      <FieldValidationPanel />
     </div>
   );
 }

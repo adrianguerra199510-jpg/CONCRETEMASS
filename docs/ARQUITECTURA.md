@@ -101,6 +101,8 @@ Agua: ρ_w = 998 kg/m³, c_w = 4186 J/(kg·K), μ = 1.0e-3 Pa·s, k_w = 0.60 W/(
 ### 3.7 calcLog (memoria de cálculo), mínimo
 Composición (C_c, w/cm, p's), α_u, H_u, Q_∞ = H_u·C_c·α_u, ΔT_ad, T_0 + ΔT_ad, ecuación de edad equivalente, ecuación de α(t_e), h por velocidad de viento, U efectivo de cada cara, ṁ, Re, Pr, Nu y la correlación usada, h_i, cada término de R', longitud total de tubería, T_máx, diferencial, f_t, E_eff, σ_t, I_cr en el instante crítico, y cada criterio con cumple / no cumple. Cada entrada lleva fórmula LaTeX, sustitución numérica LaTeX, resultado, unidad y referencia.
 
+**Estructura de la memoria (`src/core/calcSections.ts`, `CALC_SECTIONS`).** Las entradas se ordenan por sección en el orden de una memoria de ingeniería: 1 Datos y propiedades; 2 Hidratación; 3 Propiedades térmicas y método numérico (ecuación de calor, FV, Euler implícito, PCG, Δx, Δt, Fourier, balance global de energía); 4 Contornos; 5 Etapas (también para vaciado único); 6 Enfriamiento (hidráulica, R', NTU, balance de agua, calor y energía removidos); 7 Resultados térmicos; 8 Termocuplas; 9 Esfuerzos (incluye la estimación simplificada ACI 207.2R); 10 Retracción; 11 Ancho de fisura; 12 Verificación de criterios; 13 Optimizador (`optimizerCalcLog`, `src/core/optimizerLog.ts`, solo en el reporte). En el reporte se numeran 2.1, 2.2, … (sin huecos), las entradas idénticas en ambos escenarios se muestran una vez y las demás en subsecciones por escenario; las secciones temáticas remiten a la memoria («ver 2.9»). Tras la sección 12 se agrega la tabla resumen de criterios (T máx, ΔT, I_cr simplificado, I_cr FEM, w_k, A_s,min).
+
 ### 3.8 Ubicación automática de termocuplas (`src/core/sensors.ts`)
 Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT). Se instrumentan el punto más caliente (núcleo) y las superficies más frías cercanas para medir el diferencial, con redundancia.
 
@@ -269,6 +271,13 @@ Se calcula después del análisis FEM en cada escenario, a partir de los resulta
 - **calcLog**, sección 'Ancho de fisura': en el punto crítico, fórmulas y sustitución de ε_r, ε_ctu, ε_cr, h_c,eff, ρ_p,eff, s_r,max, w_k y A_s,min, más la tabla resumen por zona. Referencias: CIRIA C660 (Bamforth 2007), EN 1992-1-1 §7.3 y EN 1992-3.
 - Limitación declarada: es una estimación a partir de un análisis elástico sin fisuración explícita. La fisura real redistribuye esfuerzos, y w_k es un valor característico de diseño, no una predicción exacta.
 - **Pruebas:** cálculo a mano de s_r,max y w_k con φ = 16, s = 150, c = 50, ε_cr = 100 µε; A_s,min con h = 2500, h_c,eff, k = 0.65; zona no fisurada → w_k = 0; sin armadura y fisurado → NaN y no cumple.
+
+### 3.14 Validación en campo (teórico vs medido)
+`FieldValidationSettings` (types.ts) y `src/renderer/validation/`: `fieldValidation.ts` (funciones puras), `fieldCsv.ts` (plantilla e importación), `validationCharts.ts`.
+- Instantes t_k = k·Δ (Δ = intervalH) hasta la duración. T_teo = interpolación lineal de `sensorSeries` del escenario elegido; T_med = lectura con |Δt| ≤ Δ/2 más cercana (empate: la más temprana); e = T_med − T_teo; cumple si |e| ≤ tolerancia.
+- Estadísticos por sensor y global: n, error medio, RMSE, |e| máx., % dentro de tolerancia; T máx medida vs teórica (serie completa predicha) y desfase del pico (h, positivo = el medido llega después).
+- Plantilla CSV: `Fecha/hora; Hora (h); TC-01 teórico (°C); TC-01 medido (°C); …` (UTF-8 con BOM, separador ';' y decimal ',' por defecto; configurables, con ',' como separador el decimal es '.'). Importación: plantilla llena, formato largo (sensor;hora;temperatura) o ancho (hora;TC-01;…), con detección de separador y decimal; acepta fecha/hora en lugar de hora si hay fecha de inicio.
+- Panel «10. Validación en campo»; la acción `field/patch` no marca los resultados como desactualizados. Resultados: tarjeta y gráfica por termocupla. Reporte: «Anexo A» (tablas de hasta 4 termocuplas, thead repetido, columnas en blanco para llenar en obra si no hay lecturas, resumen estadístico, gráficas y firma). `projectIO` versión 5 migra proyectos anteriores a los valores por defecto sin lecturas.
 
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.

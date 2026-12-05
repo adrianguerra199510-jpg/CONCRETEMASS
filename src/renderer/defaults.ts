@@ -1,5 +1,5 @@
 /** Proyecto por defecto (docs/ARQUITECTURA.md §5) y presets de mezcla. */
-import type { FaceBC, FaceId, MixDesign, OptimizerSettings, ProjectInput, SensorSettings, StageSettings } from '../shared/types';
+import type { FaceBC, FaceId, FieldValidationSettings, MixDesign, OptimizerSettings, ProjectInput, SensorSettings, StageSettings } from '../shared/types';
 import { FORMWORK_PRESETS } from '../shared/types';
 import { makeBox } from '../core/box';
 import { defaultStressSettings } from '../core/mechanical';
@@ -78,6 +78,19 @@ export const DEFAULT_SENSOR_SETTINGS: SensorSettings = {
 /** Etapas de vaciado por defecto (§5): vaciado único; generador de capas de 1.25 m cada 72 h. */
 export function defaultStageSettings(): StageSettings {
   return { mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72 };
+}
+
+/** Validación en campo por defecto: tabla cada hora, escenario según haya enfriamiento, tolerancia 3 °C, sin lecturas. */
+export function defaultFieldValidation(coolingEnabled: boolean): FieldValidationSettings {
+  return {
+    intervalH: 1,
+    startDateTime: '',
+    scenario: coolingEnabled ? 'conEnfriamiento' : 'sinEnfriamiento',
+    sensorIds: [],
+    includeWater: false,
+    toleranceC: 3,
+    readings: [],
+  };
 }
 
 /** Optimizador por defecto (§5). Costos unitarios en $ (supuestos de partida; ajustar a precios del proyecto). */
@@ -178,5 +191,6 @@ export function createDefaultProject(): ProjectInput {
     optimizer: defaultOptimizerSettings(),
     // Esfuerzos FEM (§5): enabled true, everyH 3, coarsen 0, ν 0.18, suelo 50 MPa / 0.30, balasto 50, ψ 0.42/0.65/3/5.
     stress: defaultStressSettings(),
+    fieldValidation: defaultFieldValidation(true),
   };
 }

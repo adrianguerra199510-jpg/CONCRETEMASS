@@ -186,10 +186,15 @@ export function CheckField({
   );
 }
 
+import { SectionIcon, iconForTitle } from '../icons/SectionIcon';
+
 export function Section({ title, children, open = false }: { title: string; children: ReactNode; open?: boolean }) {
   return (
     <details className="acc" open={open}>
-      <summary>{title}</summary>
+      <summary>
+        {iconForTitle(title) && <SectionIcon name={iconForTitle(title)!} />}
+        {title}
+      </summary>
       <div className="acc-body">{children}</div>
     </details>
   );

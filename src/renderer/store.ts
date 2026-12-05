@@ -22,10 +22,11 @@ import type {
   ScenarioResult,
   Sensor,
   SensorSettings,
+  FieldValidationSettings,
   SoilProps,
   StressSettings,
 } from '../shared/types';
-import { createDefaultProject, defaultFaces, defaultStressSettings } from './defaults';
+import { createDefaultProject, defaultFaces, defaultFieldValidation, defaultStressSettings } from './defaults';
 import { deserializeProject, serializeProject } from './projectIO';
 import { runAnalysis } from './analysisClient';
 import type { RunHandle } from './analysisClient';
@@ -74,6 +75,7 @@ export const initialOptState = (): OptState => ({ running: false, done: 0, total
 export type Action =
   | { type: 'project/replace'; project: ProjectInput }
   | { type: 'project/update'; fn: (p: ProjectInput) => ProjectInput }
+  | { type: 'field/patch'; patch: Partial<FieldValidationSettings> }
   | { type: 'view/scenario'; scenario: ScenarioId }
   | { type: 'view/snapshot'; index: number }
   | { type: 'pick/set'; mode: PickMode }
@@ -132,6 +134,9 @@ export function reducer(s: AppState, a: Action): AppState {
         stale: Object.keys(s.results).length > 0 ? true : s.stale,
         opt: s.opt.result && !s.opt.stale ? { ...s.opt, stale: true } : s.opt,
       };
+    case 'field/patch':
+      // La validación en campo no altera el cálculo: no marca los resultados como desactualizados.
+      return { ...s, project: { ...s.project, fieldValidation: { ...(s.project.fieldValidation ?? defaultFieldValidation(s.project.cooling.enabled)), ...a.patch } } };
     case 'view/scenario':
       return { ...s, visibleScenario: a.scenario, snapshotIndex: peakIndex(s.results[a.scenario]) };
     case 'view/snapshot':

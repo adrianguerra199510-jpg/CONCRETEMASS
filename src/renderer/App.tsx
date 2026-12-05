@@ -5,6 +5,8 @@ import { LeftPanel } from './panels/LeftPanel';
 import { ResultsPanel } from './panels/ResultsPanel';
 import { StoreProvider, openProjectFile, saveProjectFile, useProjectActions, useStore } from './store';
 import { concreteBBox } from './sensorUi';
+import { SectionIcon } from './icons/SectionIcon';
+import logoMark from './icons/logo-mark.svg';
 import { ViewerPanel } from './viewer/ViewerPanel';
 
 function TopBar() {
@@ -14,6 +16,7 @@ function TopBar() {
   const [err, setErr] = useState<string | null>(null);
   return (
     <header className="topbar">
+      <img src={logoMark} alt="" className="brand-logo" width={28} height={28} />
       <span className="brand">CONCRETEMASS</span>
       <input
         className="project-name"
@@ -28,12 +31,15 @@ function TopBar() {
             dispatch({ type: 'project/replace', project: createDefaultProject() });
         }}
       >
+        <SectionIcon name="nuevo" />
         Nuevo
       </button>
       <button className="btn-top" onClick={() => fileRef.current?.click()}>
+        <SectionIcon name="abrir" />
         Abrir
       </button>
       <button className="btn-top" onClick={() => saveProjectFile(state.project)}>
+        <SectionIcon name="guardar" />
         Guardar
       </button>
       <input

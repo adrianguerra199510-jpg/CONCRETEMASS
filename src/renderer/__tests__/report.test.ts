@@ -115,7 +115,7 @@ describe('buildReportHtml', () => {
     const h = buildReportHtml(syntheticProject(), { sinEnfriamiento: syntheticResultWithStress('sinEnfriamiento', 1.2), conEnfriamiento: syntheticResultWithStress('conEnfriamiento', 1.8) }, imgs);
     it('contiene la sección con método, fórmulas, restricciones, punto crítico, gráficas, conclusión y recomendaciones', () => {
       expect(h).toContain('4. Análisis de esfuerzos y verificación de agrietamiento');
-      for (const t of ['4.1 Método e hipótesis', '4.2 Formulación y memoria de cálculo', '4.3 Retracción (fib Model Code 2010)', '4.4 Estimación del ancho de fisura', '4.5 Restricciones y solución numérica', '4.6 Punto crítico por escenario', '4.7 Gráficas', '4.8 Conclusión', '4.9 Recomendaciones'])
+      for (const t of ['4.1 Método e hipótesis', '4.2 Formulación', '4.3 Retracción (fib Model Code 2010)', '4.4 Estimación del ancho de fisura', '4.5 Restricciones y solución numérica', '4.6 Punto crítico por escenario', '4.7 Gráficas', '4.8 Conclusión', '4.9 Recomendaciones'])
         expect(h).toContain(t);
       expect(h).toContain('Índice de fisuración en el punto crítico');
       expect(h).toContain('Nota de prueba de ancho de fisura.');
@@ -131,8 +131,9 @@ describe('buildReportHtml', () => {
       expect(h).toContain('CUMPLE');
       expect(h).toContain('armadura de control de fisuras');
     });
-    it('fórmulas de Esfuerzos solo en la sección de esfuerzos y fila FEM en la comparación', () => {
-      expect((h.match(/Índice de fisuración en el punto crítico/g) ?? []).length).toBe(2); // una por escenario
+    it('fórmulas de Esfuerzos solo en la memoria (una por escenario porque difieren) y la sección temática remite a ella', () => {
+      expect((h.match(/Índice de fisuración en el punto crítico/g) ?? []).length).toBe(2);
+      expect(h).toMatch(/Ver la memoria de cálculo, sección <b>2\.\d+<\/b> \(Esfuerzos\)/);
       expect(h).toContain('mínimo FEM');
     });
     it('sin esfuerzos no hay sección', () => {

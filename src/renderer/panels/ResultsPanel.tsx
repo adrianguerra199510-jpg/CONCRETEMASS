@@ -1,3 +1,4 @@
+import { SectionIcon } from '../icons/SectionIcon';
 import { useEffect, useMemo, useState } from 'react';
 import type { CriteriaCheck, ScenarioId, ScenarioResult } from '../../shared/types';
 import { ResultCharts } from '../charts/ResultCharts';
@@ -10,6 +11,9 @@ import { placementNote, stageColor, stageMarks } from '../stageUi';
 import { useStore } from '../store';
 import { OptimizerResults } from './OptimizerResults';
 import { RepresentativityNotice } from './RepresentativityNotice';
+import { FieldValidationResults } from './FieldValidationResults';
+import { buildValidationImages } from '../validation/validationCharts';
+import { computeValidation } from '../validation/fieldValidation';
 
 const NAMES: Record<ScenarioId, string> = {
   sinEnfriamiento: 'Sin enfriamiento',
@@ -264,6 +268,10 @@ export function ResultsPanel() {
       }
       const mi = buildMinIcrSeries(results);
       if (mi) images['icr-fem'] = drawLineChart({ title: 'Mín I_cr (FEM) frente a los niveles JCI', xLabel: 'Tiempo (h)', yLabel: 'I_cr (máx. 6)', x: mi.x, series: mi.series, width: 1000, height: 420 }).toDataURL('image/png');
+      if (project.fieldValidation?.readings.length) {
+        const fv = project.fieldValidation;
+        Object.assign(images, buildValidationImages(project, results[fv.scenario], computeValidation(project, results[fv.scenario], fv).sensors, fv));
+      }
       await exportReportPdf(buildReportHtml(project, results, images, state.opt.result), project.name);
     } finally {
       setBusy(false);
@@ -348,7 +356,9 @@ export function ResultsPanel() {
       </div>
       <h3>Gráficas</h3>
       <ResultCharts project={project} results={results} visibleScenario={visibleScenario} marks={marks} />
+      <FieldValidationResults />
       <button className="btn big primary" disabled={busy} onClick={() => void report()}>
+        <SectionIcon name="reporte" />
         {busy ? 'Generando…' : 'Generar reporte PDF'}
       </button>
     </div>

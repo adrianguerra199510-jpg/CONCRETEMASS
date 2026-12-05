@@ -129,7 +129,7 @@ describe('termocuplas: serie en el análisis', () => {
     // superficie superior más fría que el núcleo en el pico
     const ip = sin.series.timeH.indexOf(sin.peak.timeH);
     expect(get(sin, idOf('superficieSuperior'))[ip]).toBeLessThan(core[ip]);
-    const tc = sin.calcLog.filter((e) => e.section === 'Termocuplas');
+    const tc = sin.calcLog.filter((e) => e.section === 'Termocuplas' && e.pass !== undefined); // verificación de representatividad
     expect(tc.length).toBe(1);
     expect(tc[0].pass).toBe(true);
 

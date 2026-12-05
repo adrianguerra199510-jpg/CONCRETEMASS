@@ -212,7 +212,7 @@ describe('5. enfriamiento reduce el pico', () => {
     expect(new Set(times).size).toBe(times.length);
     expect(times.some((x) => Math.abs(x - con.peak.timeH) < 1e-9)).toBe(true);
     expect(con.checks.length).toBe(3);
-    expect(con.calcLog.some((e) => e.section === 'Tuberías')).toBe(true);
+    expect(con.calcLog.some((e) => e.section === 'Enfriamiento')).toBe(true);
     for (const e of con.calcLog) {
       expect(e.formulaTex.length).toBeGreaterThan(0);
       expect(Number.isFinite(e.result)).toBe(true);

@@ -1,5 +1,5 @@
 import type { CalcEntry, OptimizerCandidate, StressResult, OptimizerResult, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
-import { defaultOptimizerSettings, defaultStageSettings, defaultStressSettings, makeFaceBC } from '../defaults';
+import { defaultFieldValidation, defaultOptimizerSettings, defaultStageSettings, defaultStressSettings, makeFaceBC } from '../defaults';
 
 export function syntheticProject(): ProjectInput {
   const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]);
@@ -32,6 +32,7 @@ export function syntheticProject(): ProjectInput {
     stages: defaultStageSettings(),
     optimizer: defaultOptimizerSettings(),
     stress: defaultStressSettings(),
+    fieldValidation: defaultFieldValidation(true),
   };
 }
 

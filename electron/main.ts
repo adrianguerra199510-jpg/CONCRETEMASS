@@ -50,6 +50,7 @@ function createWindow(): void {
     width: 1600,
     height: 1000,
     title: 'CONCRETEMASS',
+    icon: path.join(__dirname, '..', 'dist', 'icon.png'),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,

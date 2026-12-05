@@ -3,6 +3,9 @@ import katex from 'katex';
 import katexCss from 'katex/dist/katex.min.css?inline';
 import type { CalcEntry, FaceBC, OptimizerCandidate, OptimizerResult, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
+import { coarsenWarning, sectionOrder } from '../../core/calcSections';
+import { optimizerCalcLog } from '../../core/optimizerLog';
+import { fieldAnnexHtml } from './fieldAnnex';
 import { ADJUST_NOTE } from '../sensorAdjust';
 import { buildElevationSvg, buildPlanSvg } from './plans';
 import { buildStageElevationSvg } from './stageSvg';
@@ -133,20 +136,133 @@ function entryHtml(e: CalcEntry): string {
 </div>`;
 }
 
-function memoryHtml(r: ScenarioResult, skip: string[] = []): string {
-  const groups = new Map<string, CalcEntry[]>();
-  for (const e of r.calcLog) {
-    if (skip.includes(e.section)) continue;
-    const g = groups.get(e.section) ?? [];
-    g.push(e);
-    groups.set(e.section, g);
-  }
-  let out = '';
-  for (const [section, list] of groups) out += `<h4>${esc(section)}</h4>${list.map(entryHtml).join('')}`;
-  return out || '<p>Sin entradas de cálculo.</p>';
+const entryKey = (e: CalcEntry) => JSON.stringify([e.title, e.formulaTex, e.substitutionTex, e.result, e.unit, e.pass ?? null]);
+
+interface Memory {
+  html: string;
+  /** Número de subsección de la memoria ('2.9') o '' si la sección no existe. */
+  num: (section: string) => string;
 }
 
-function resultsHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>): string {
+const SCENARIO_LIST: ScenarioId[] = ['sinEnfriamiento', 'conEnfriamiento'];
+
+/** Tabla resumen de verificación de criterios por escenario (T máx, ΔT, I_cr simplificado, I_cr FEM, w_k, A_s,min). */
+function criteriaSummaryHtml(results: Partial<Record<ScenarioId, ScenarioResult>>): string {
+  const list = SCENARIO_LIST.filter((s) => results[s]);
+  if (!list.length) return '';
+  type Row = { label: string; unit: string; op: string; get: (r: ScenarioResult) => { value: number; limit: number; pass: boolean } | null };
+  const chk = (id: string) => (r: ScenarioResult) => {
+    const c = r.checks.find((x) => x.id === id);
+    return c ? { value: c.value, limit: c.limit, pass: c.pass } : null;
+  };
+  const rows: Row[] = [
+    { label: 'Temperatura máxima T<sub>máx</sub>', unit: '°C', op: '≤', get: chk('maxTemperature') },
+    { label: 'Diferencial núcleo–superficie ΔT<sub>máx</sub>', unit: '°C', op: '≤', get: chk('maxDifferential') },
+    { label: 'I<sub>cr</sub> mín. — estimación simplificada (ACI 207.2R)', unit: '–', op: '≥', get: chk('crackIndex') },
+    { label: 'I<sub>cr</sub> mín. — FEM (JCI)', unit: '–', op: '≥', get: chk('crackIndexFEM') },
+    { label: 'Ancho de fisura w<sub>k</sub> máx.', unit: 'mm', op: '≤', get: chk('crackWidth') },
+    {
+      label: 'Armadura mínima: A<sub>s,prov</sub> ≥ A<sub>s,min</sub> (por cara)', unit: 'mm²/m', op: '≥',
+      get: (r) => {
+        const a = r.stress?.crackWidth?.asMin;
+        return a ? { value: a.AsProvided, limit: a.AsMin, pass: a.pass } : null;
+      },
+    },
+  ];
+  const head = list.map((s) => `<th colspan="3">${SCENARIO_NAMES[s]}</th>`).join('');
+  const sub = list.map(() => '<th>Valor</th><th>Límite</th><th>Estado</th>').join('');
+  const body = rows
+    .map((row) => {
+      const cells = list
+        .map((sc) => {
+          const v = row.get(results[sc]!);
+          if (!v) return '<td>—</td><td>—</td><td>No evaluado</td>';
+          return `<td>${num(v.value)}</td><td>${row.op} ${num(v.limit)}</td><td class="${v.pass ? 'pass' : 'fail'}">${v.pass ? 'CUMPLE' : 'NO CUMPLE'}</td>`;
+        })
+        .join('');
+      return `<tr><td>${row.label}</td><td>${row.unit}</td>${cells}</tr>`;
+    })
+    .join('');
+  const concl = list
+    .map((sc) => {
+      const r = results[sc]!;
+      const fails = rows.filter((row) => { const v = row.get(r); return v && !v.pass; }).map((row) => row.label);
+      return `<li><b>${SCENARIO_NAMES[sc]}:</b> ${fails.length ? `<span class="fail">no cumple</span> — ${fails.join('; ')}.` : '<span class="pass">cumple todos los criterios evaluados</span>.'}</li>`;
+    })
+    .join('');
+  return `<h4>Tabla resumen de verificación de criterios</h4>
+<table class="grid"><tr><th rowspan="2">Criterio</th><th rowspan="2">Unidad</th>${head}</tr><tr>${sub}</tr>${body}</table>
+<ul class="lim">${concl}</ul>`;
+}
+
+/**
+ * Memoria de cálculo completa: todas las secciones del calcLog numeradas (2.1, 2.2, …) en el orden canónico.
+ * Las entradas idénticas en ambos escenarios se muestran una vez; las específicas, en subsecciones por escenario.
+ */
+function buildMemory(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, optimizer: OptimizerResult | null): Memory {
+  const scenarios = SCENARIO_LIST.filter((s) => results[s]);
+  const optLog = optimizer ? optimizerCalcLog(p, optimizer) : [];
+  const logs = scenarios.map((s) => results[s]!.calcLog);
+  const found: string[] = [];
+  for (const e of [...logs.flat(), ...optLog]) if (!found.includes(e.section)) found.push(e.section);
+  const names = found.map((n, i) => ({ n, i })).sort((a, b) => sectionOrder(a.n) - sectionOrder(b.n) || a.i - b.i).map((x) => x.n);
+  const numMap = new Map(names.map((n, i) => [n, `2.${i + 1}`]));
+  if (!names.length) return { html: '<p>Sin entradas de cálculo.</p>', num: () => '' };
+  let html = `<p>La memoria presenta, en el orden de una memoria de ingeniería, cada fórmula con su sustitución numérica, resultado, unidad y referencia. ${
+    scenarios.length > 1
+      ? 'Las entradas idénticas en ambos escenarios se muestran una sola vez; las que difieren se agrupan en las subsecciones «Sin enfriamiento» y «Con enfriamiento».'
+      : `Escenario calculado: ${SCENARIO_NAMES[scenarios[0]]}.`
+  } Las secciones temáticas del reporte remiten a estos números.</p>`;
+  for (const name of names) {
+    html += `<h3>${numMap.get(name)} ${esc(name)}</h3>`;
+    if (name === 'Optimizador' || scenarios.length === 0) {
+      html += optLog.filter((e) => e.section === name).map(entryHtml).join('');
+    } else {
+      const per = logs.map((l) => l.filter((e) => e.section === name));
+      const withData = per.map((l, i) => ({ sc: scenarios[i], list: l })).filter((x) => x.list.length > 0);
+      if (withData.length === 1) {
+        html += scenarios.length > 1 ? `<p class="hint">Aplica solo al escenario «${SCENARIO_NAMES[withData[0].sc]}».</p>` : '';
+        html += withData[0].list.map(entryHtml).join('');
+      } else if (withData.length === 2) {
+        const k0 = new Set(per[0].map(entryKey));
+        const k1 = new Set(per[1].map(entryKey));
+        const common = per[0].filter((e) => k1.has(entryKey(e)));
+        const only = [per[0].filter((e) => !k1.has(entryKey(e))), per[1].filter((e) => !k0.has(entryKey(e)))];
+        const hasSpec = only[0].length > 0 || only[1].length > 0;
+        if (!hasSpec) html += common.map(entryHtml).join('');
+        else {
+          let sub = 0;
+          const m = numMap.get(name);
+          if (common.length) html += `<h4>${m}.${++sub} Común a ambos escenarios</h4>${common.map(entryHtml).join('')}`;
+          only.forEach((l, i) => {
+            if (l.length) html += `<h4>${m}.${++sub} ${SCENARIO_NAMES[scenarios[i]]}</h4>${l.map(entryHtml).join('')}`;
+          });
+        }
+      }
+    }
+    if (name === 'Verificación de criterios') html += criteriaSummaryHtml(results);
+  }
+  return { html, num: (s) => numMap.get(s) ?? '' };
+}
+
+/** Índice (tabla de contenido): asigna ids a los encabezados h2/h3 numerados y devuelve el cuerpo con ids y la lista. */
+function withToc(body: string): { body: string; toc: string } {
+  const items: { level: 2 | 3; id: string; text: string }[] = [];
+  let n = 0;
+  const out = body.replace(/<h([23])( class="[^"]*")?>([\s\S]*?)<\/h\1>/g, (m, lv: string, cls: string | undefined, inner: string) => {
+    const text = inner.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+    if (!/^(\d+(\.\d+)*[.\s]|Anexo|A\.\d)/.test(text)) return m;
+    const id = `sec-${++n}`;
+    items.push({ level: lv === '2' ? 2 : 3, id, text });
+    return `<h${lv} id="${id}"${cls ?? ''}>${inner}</h${lv}>`;
+  });
+  const toc = `<section class="toc"><h1 class="toc-title">Índice</h1>${items
+    .map((it) => `<div class="toc${it.level}"><a href="#${it.id}">${esc(it.text)}</a></div>`)
+    .join('')}</section>`;
+  return { body: out, toc };
+}
+
+function resultsHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, ref: (section: string) => string = () => ''): string {
   const list = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
   let out = '<h2>3. Resultados</h2>';
   for (const id of list) {
@@ -159,7 +275,7 @@ ${r.checks
       `<tr><td>${esc(c.label)}</td><td>${num(c.value)}</td><td>${num(c.limit)}</td><td>${num(c.atTimeH)}</td><td class="${c.pass ? 'pass' : 'fail'}">${c.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`,
   )
   .join('')}</table>
-<p>T máx. = ${num(r.peak.temperature)} °C a las ${num(r.peak.timeH)} h; ΔT máx. = ${num(r.maxDifferential.value)} °C a las ${num(r.maxDifferential.timeH)} h.</p>`;
+<p>T máx. = ${num(r.peak.temperature)} °C a las ${num(r.peak.timeH)} h; ΔT máx. = ${num(r.maxDifferential.value)} °C a las ${num(r.maxDifferential.timeH)} h.${ref('Verificación de criterios') ? ` Verificación completa y tabla resumen en la memoria de cálculo, sección ${ref('Verificación de criterios')}.` : ''}</p>`;
   }
   const a = results.sinEnfriamiento;
   const b = results.conEnfriamiento;
@@ -188,6 +304,7 @@ function instrumentationHtml(
   results: Partial<Record<ScenarioId, ScenarioResult>>,
   chartImages: Record<string, string>,
   n = 4,
+  ref: (section: string) => string = () => '',
 ): string {
   const sensors = p.sensors ?? [];
   const box = concreteBBox(p.bodies);
@@ -216,10 +333,13 @@ function instrumentationHtml(
   const peakSub = scenarios.map(() => '<th>T máx (°C)</th><th>t (h)</th>').join('');
   const rep = scenarios
     .map((sc) => {
-      const list = results[sc]!.calcLog.filter((e) => e.section === 'Termocuplas');
-      return list.length ? `<h4>${SCENARIO_NAMES[sc]}</h4>${list.map(entryHtml).join('')}` : '';
+      const list = results[sc]!.calcLog.filter((e) => e.section === 'Termocuplas' && e.pass !== undefined);
+      if (!list.length) return '';
+      const ok = list.filter((e) => e.pass).length;
+      return `<li><b>${SCENARIO_NAMES[sc]}:</b> ${ok} de ${list.length} sensores de núcleo son representativos (|T<sub>máx,TC</sub> − T<sub>máx</sub>| ≤ 2 °C)${ok < list.length ? ' — <span class="fail">reubicar los restantes</span>' : ' — <span class="pass">CUMPLE</span>'}.</li>`;
     })
     .join('');
+  const repRef = ref('Termocuplas');
   const tcFig = (key: string, name: string) =>
     chartImages[key]
       ? `<figure><img src="${esc(chartImages[key])}" alt="termocuplas ${esc(name)}" /><figcaption>Temperatura predicha en las termocuplas — ${esc(name)}. Las curvas siguen el orden y el color de la columna “Curva / TC” de la tabla siguiente.</figcaption></figure>`
@@ -248,13 +368,13 @@ ${sensors.some((x) => x.description.includes(ADJUST_NOTE)) ? '<li><b>Ubicación 
 <figure class="plan">${buildElevationSvg(sensors, box)}<figcaption>Figura: elevación de ubicación de termocuplas con cotas desde el fondo (derecha del punto) y desde la cara superior (p, izquierda).</figcaption></figure>
 ${scenarios.length ? `<h3>${n}.4 Temperatura predicha en las termocuplas</h3>${chart}
 <table class="grid"><tr><th rowspan="2">Curva / TC</th><th rowspan="2">Rol</th>${peakHead}</tr><tr>${peakSub}</tr>${peakRows}</table>
-<h3>${n}.5 Verificación de representatividad</h3>${rep || '<p>Sin verificación en la memoria de cálculo.</p>'}` : ''}`;
+<h3>${n}.5 Verificación de representatividad</h3>${rep ? `<ul class="lim">${rep}</ul>` : '<p>Sin verificación en la memoria de cálculo.</p>'}${repRef ? `<p>El detalle de cada verificación está en la memoria de cálculo, sección <b>${repRef}</b> (Termocuplas).</p>` : ''}` : ''}`;
 }
 
 const STRESS_SCENARIOS: ScenarioId[] = ['sinEnfriamiento', 'conEnfriamiento'];
 
 /** Sección "Análisis de esfuerzos y verificación de agrietamiento" (ARQUITECTURA §4.3). '' si ningún escenario trae `stress`. */
-function stressHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, chartImages: Record<string, string>, n: number): string {
+function stressHtml(p: ProjectInput, results: Partial<Record<ScenarioId, ScenarioResult>>, chartImages: Record<string, string>, n: number, ref: (section: string) => string): string {
   const list = STRESS_SCENARIOS.filter((sc) => results[sc]?.stress);
   if (!list.length) return '';
   const st = p.stress;
@@ -272,12 +392,13 @@ Los elementos son hexaedros trilineales de 8 nodos con integración 2×2×2 sobr
 <li>Índice de fisuración I<sub>cr</sub> = f<sub>t</sub>/σ<sub>1</sub> con σ<sub>1</sub> = esfuerzo principal máximo (tracción +); I<sub>cr</sub> = 99 si σ<sub>1</sub> ≤ 0. Probabilidad de fisuración (JCI 2016): P = 1 − exp[−(I<sub>cr</sub>/0.92)<sup>−4.29</sup>]; los coeficientes deben verificarse contra la edición vigente de la guía antes de emplear P como criterio de aceptación.</li>
 <li>Criterio de verificación: mín I<sub>cr</sub> (t &gt; 12 h) ≥ ${num(crit)}. Niveles JCI de referencia: ${JCI_LEVELS.map((l) => `${l.short} (${l.label.toLowerCase()})`).join('; ')}.</li>
 </ul>`;
-  const formulas = list
-    .map((sc) => {
-      const es = results[sc]!.calcLog.filter((e) => e.section === 'Esfuerzos');
-      return `<h4>${SCENARIO_NAMES[sc]}</h4>${es.length ? es.map(entryHtml).join('') : '<p>Sin entradas de cálculo de esfuerzos.</p>'}`;
-    })
-    .join('');
+  const refTxt = (sec: string, what: string) => {
+    const r = ref(sec);
+    return r ? `<p>${what} Ver la memoria de cálculo, sección <b>${r}</b> (${esc(sec)}).</p>` : `<p>${what}</p>`;
+  };
+  const formulas =
+    refTxt('Esfuerzos', 'Las ecuaciones con su sustitución numérica y resultados (propiedades con la edad, factor ψ, ecuación incremental, σ₁, I<sub>cr</sub>, probabilidad de fisuración, restricciones y solución numérica) se presentan una sola vez en la memoria.') +
+    (eg.coarsen === 2 ? `<p class="msg-warn"><b>Advertencia:</b> ${esc(coarsenWarning(eg.size))}</p>` : '');
   const faceKinds = p.faces
     .map((f) => {
       const how =
@@ -300,7 +421,6 @@ ${p.soil.enabled ? '<li>Suelo modelado: base del dominio empotrada y caras later
       return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${ss.elements}</td><td>${ss.steps}</td><td>${num(ss.avgIterations, 3)}</td><td>${num(ss.elapsedS, 3)}</td></tr>`;
     })
     .join('')}</table>`;
-  const shrEntries = list.map((sc) => ({ sc, es: results[sc]!.calcLog.filter((e) => e.section === 'Retracción') }));
   const shrOn = !!st && (st.includeAutogenous || st.includeDrying);
   const shr = `<h3>${n}.3 Retracción (fib Model Code 2010)</h3>${
     shrOn
@@ -309,7 +429,7 @@ ${p.soil.enabled ? '<li>Suelo modelado: base del dominio empotrada y caras later
 ${st!.includeAutogenous ? '<li><b>Autógena</b> (todo elemento activo): ε<sub>cbs0</sub> = −α<sub>bs</sub>·[0.1·f<sub>cm</sub>/(6 + 0.1·f<sub>cm</sub>)]<sup>2.5</sup>·10<sup>−6</sup>, β<sub>bs</sub>(t) = 1 − exp(−0.2·√t) con t = edad equivalente en días; solo se acumula desde la fragua (α ≥ 0.05).</li>' : '<li>Retracción autógena no considerada.</li>'}
 ${st!.includeDrying ? '<li><b>Secado</b> (solo elementos de superficie con alguna cara seca: expuesta sin manta vigente o encofrado ya retirado; las caras de concreto existente, suelo y adiabáticas no secan): ε<sub>cds0</sub> = (220 + 110·α<sub>ds1</sub>)·exp(−α<sub>ds2</sub>·f<sub>cm</sub>)·10<sup>−6</sup>, β<sub>RH</sub> = −1.55·[1 − (HR/100)³]·β<sub>s1</sub>, β<sub>ds</sub> = √[(t − t<sub>s</sub>)/(0.035·h² + (t − t<sub>s</sub>))].</li><li><b>Hipótesis de secado superficial:</b> el espesor nocional local es h = 2·V/u = 2·(lado del elemento)/(n.º de caras secas), en mm; cada elemento de superficie se trata como un miembro que seca por sus caras expuestas y los elementos interiores no secan. Es una simplificación del modelo MC2010 para miembros prismáticos.</li>' : '<li>Retracción por secado no considerada.</li>'}
 </ul>
-${shrEntries.map(({ sc, es }) => `<h4>${SCENARIO_NAMES[sc]}</h4>${es.length ? es.map(entryHtml).join('') : '<p>Sin entradas de cálculo de retracción.</p>'}`).join('')}
+${refTxt('Retracción', 'Las fórmulas de retracción autógena y por secado con su sustitución numérica en el punto crítico están en la memoria de cálculo.')}
 <table class="grid"><tr><th>Escenario</th><th>Autógena final promedio (µm/m)</th><th>Secado máx. en superficie (µm/m)</th></tr>${list.map((sc) => { const ss = results[sc]!.stress!.shrinkageSummary; return `<tr><td>${SCENARIO_NAMES[sc]}</td><td>${ss ? num(ss.autogenousFinal) : '—'}</td><td>${ss ? num(ss.dryingSurfaceMax) : '—'}</td></tr>`; }).join('')}</table>
 ${list.map((sc) => (chartImages[`deformacion-${sc}`] ? `<figure><img src="${esc(chartImages[`deformacion-${sc}`])}" alt="deformaciones" /><figcaption>Deformación libre en el punto crítico (térmica, autógena, secado y total) — ${SCENARIO_NAMES[sc]}</figcaption></figure>` : '')).join('')}`
       : '<p>La retracción autógena y la de secado están desactivadas en este análisis.</p>'
@@ -326,17 +446,17 @@ ${list
   .map((sc) => {
     const cw = results[sc]!.stress!.crackWidth;
     if (!cw) return '';
-    const es = results[sc]!.calcLog.filter((e) => e.section === 'Ancho de fisura');
     const rows = cw.zones
       .map((z) => `<tr><td>${esc(z.label)}</td><td>${num(z.minCrackIndex)}</td><td>${num(z.sigma1)}</td><td>${num(z.epsR)}</td><td>${num(z.epsCtu)}</td><td>${num(z.epsCr)}</td><td>${num(z.srMax)}</td><td>${num(z.wk)}</td><td>${num(z.wLimit)}</td><td class="${z.pass ? 'pass' : 'fail'}">${z.pass ? 'CUMPLE' : 'NO CUMPLE'}</td></tr>`)
       .join('');
     const a = cw.asMin;
-    return `<h4>${SCENARIO_NAMES[sc]}</h4>${es.map(entryHtml).join('')}
+    return `<h4>${SCENARIO_NAMES[sc]}</h4>
 <table class="grid"><tr><th>Zona</th><th>I<sub>cr</sub> mín</th><th>σ<sub>1</sub> (MPa)</th><th>ε<sub>r</sub> (µm/m)</th><th>ε<sub>ctu</sub> (µm/m)</th><th>ε<sub>cr</sub> (µm/m)</th><th>s<sub>r,max</sub> (mm)</th><th>w<sub>k</sub> (mm)</th><th>w<sub>lim</sub> (mm)</th><th>Estado</th></tr>${rows}</table>
 <table class="kv"><tr><th>A<sub>s,min</sub> requerida (mm²/m por cara)</th><td>${num(a.AsMin)} (k<sub>c</sub> = ${num(a.kc)}, k = ${num(a.k)}, f<sub>ct,eff</sub> = ${num(a.fctEff)} MPa, h<sub>c,eff</sub> = ${num(a.hcEff)} mm)</td></tr><tr><th>A<sub>s,prov</sub> (mm²/m por cara)</th><td>${num(a.AsProvided)} — <span class="${a.pass ? 'pass' : 'fail'}">${a.pass ? 'CUMPLE' : 'NO CUMPLE'}</span></td></tr></table>
 ${cw.notes.length ? `<ul class="lim">${cw.notes.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}`;
   })
   .join('')}
+${refTxt('Ancho de fisura', 'Las fórmulas con su sustitución numérica (ε<sub>r</sub>, ε<sub>ctu</sub>, ε<sub>cr</sub>, h<sub>c,eff</sub>, ρ<sub>p,eff</sub>, s<sub>r,max</sub>, w<sub>k</sub> y A<sub>s,min</sub>) están en la memoria de cálculo.')}
 <p><i>Limitación:</i> es una estimación a partir de un análisis elástico sin fisuración explícita; la fisura real redistribuye esfuerzos y w<sub>k</sub> es un valor característico de diseño, no una predicción exacta.</p>`
     : '';
   const crow = (sc: ScenarioId) => {
@@ -380,7 +500,7 @@ ${cw.notes.length ? `<ul class="lim">${cw.notes.map((t) => `<li>${esc(t)}</li>`)
   return `
 <h2 class="pagebreak">${n}. Análisis de esfuerzos y verificación de agrietamiento</h2>
 <h3>${n}.1 Método e hipótesis</h3>${method}
-<h3>${n}.2 Formulación y memoria de cálculo</h3>${formulas}
+<h3>${n}.2 Formulación</h3>${formulas}
 ${shr}
 ${cwSec}
 <h3>${n}.5 Restricciones y solución numérica</h3>${restr}
@@ -429,7 +549,7 @@ ${box ? `<h3>${n}.2 Elevación de las etapas</h3><figure class="plan">${buildSta
 }
 
 /** Sección "Optimización del sistema de enfriamiento". */
-function optimizerHtml(p: ProjectInput, r: OptimizerResult, n: number): string {
+function optimizerHtml(p: ProjectInput, r: OptimizerResult, n: number, ref: (section: string) => string): string {
   const o = p.optimizer;
   const list = (a: (number | string)[]) => a.join('; ');
   const chosen: OptimizerCandidate | null = r.best ?? r.closest;
@@ -439,15 +559,8 @@ function optimizerHtml(p: ProjectInput, r: OptimizerResult, n: number): string {
   const st = (c: OptimizerCandidate) => (c.pass ? '<td class="pass">CUMPLE</td>' : `<td class="fail">NO CUMPLE (${GOVERNING_LABELS[c.governing]} +${(c.violation * 100).toFixed(1)} %)</td>`);
   const trow = (c: OptimizerCandidate, i: number) =>
     `<tr><td>${i + 1}</td><td>${num(c.spacing)}</td><td>${num(c.flowLpm)}</td><td>${num(c.inletTemperature)}</td><td>${MODE_LABELS[c.circuitMode]}</td><td>${num(c.insulationR)}</td><td>${num(c.placementTemperature)}</td><td>${num(c.pipeLength, 4)}</td><td>${num(c.Tmax, 3)}</td><td>${num(c.dTmax, 3)}</td><td>${num(c.IcrMin, 3)}</td><td>${fmtMoney(c.cost)}</td>${st(c)}<td>${c.verified ? 'sí' : 'no'}</td></tr>`;
-  const costTex = [
-    ['C_{tub} = c_{t}\\,L', 'USD', 'Tubería instalada: longitud total L de los circuitos (m)'],
-    ['C_{ais} = c_{a}\\,A_{ais}\\quad (R_{ais}>0)', 'USD', 'Aislamiento: A_ais = área de caras de concreto con condición encofrado o expuesta (m²)'],
-    ['C_{enf} = c_{e}\\sum_{k}\\dot m_k\\,c_w\\,\\max(0,\\,T_{amb}-T_{ent})\\,(t_f-t_i)\\,\\frac{3600}{3.6\\times10^{6}}', 'USD', 'Enfriamiento del agua por debajo de la T ambiente media (kWh térmicos; c_w = 4186 J/(kg·K))'],
-    ['C_{pre} = c_{p}\\,\\max(0,\\,T_{base}-T_{col})\\,V', 'USD', 'Pre-enfriamiento del concreto, V = volumen de concreto (m³)'],
-    ['C = C_{tub}+C_{ais}+C_{enf}+C_{pre}', 'USD', 'Costo total del candidato'],
-  ]
-    .map(([f, u, d]) => `<div class="entry"><div class="entry-title">${esc(d)}</div><div class="tex">${tex(f, true)}</div><div class="res">Unidades: <b>${u}</b></div></div>`)
-    .join('');
+  const costRef = ref('Optimizador');
+  const costTex = `<p>Costo total del candidato: C = C<sub>tub</sub> + C<sub>ais</sub> + C<sub>enf</sub> + C<sub>pre</sub> (tubería instalada, aislamiento, enfriamiento del agua y pre-enfriamiento).${costRef ? ` Las fórmulas con la sustitución numérica del diseño elegido están en la memoria de cálculo, sección <b>${costRef}</b> (Optimizador).` : ''}</p>`;
   const cb = chosen?.costBreakdown;
   const why = !chosen
     ? '<p>El optimizador no produjo candidatos.</p>'
@@ -549,6 +662,28 @@ figure img { max-width: 100%; }
 figcaption { font-size: 9pt; color: #52606d; }
 ul.lim li { margin-bottom: 3pt; }
 .pagebreak { page-break-before: always; }
+.toc { page-break-after: always; }
+.toc-title { font-size: 20pt; color: #1f3a5f; margin: 0 0 8pt; }
+.toc2 { margin-top: 5pt; font-weight: 600; }
+.toc3 { margin-left: 16pt; font-size: 9.5pt; }
+.toc a { color: #1b2733; text-decoration: none; }
+.msg-warn { background: #fff7e0; border: 1px solid #f0d58a; padding: 4pt 8pt; border-radius: 3pt; }
+.hint { color: #52606d; font-size: 9pt; }
+/* Anexo A: tablas de validación en campo */
+table.fv { table-layout: fixed; font-size: 7pt; margin: 3pt 0 10pt; }
+table.fv th, table.fv td { border: 1px solid #9aa5b1; padding: 1pt 2pt; text-align: center; overflow: hidden; }
+table.fv th { background: #eaf0f7; font-weight: 600; }
+table.fv th.tcname small { display: block; font-weight: 400; color: #52606d; font-size: 6pt; }
+table.fv td.dt { width: 21mm; white-space: nowrap; font-size: 6.5pt; } table.fv th.dt { width: 21mm; }
+table.fv td.tt, table.fv th.tt { width: 9mm; }
+table.fv thead { display: table-header-group; }
+table.fv tr { page-break-inside: avoid; }
+table.fv.blank td { height: 6.5mm; }
+table.fv.blank td.w { background-image: linear-gradient(to bottom, transparent calc(100% - 1px), #aab4be 0); }
+table.fvs { font-size: 8.5pt; }
+.fvfigs { display: flex; flex-wrap: wrap; gap: 6pt; }
+figure.fvfig { width: 100%; margin: 4pt 0; }
+table.sign { margin-top: 12pt; } table.sign td { width: 50%; padding: 4pt 6pt; vertical-align: top; } table.sign .line { border-bottom: 1px solid #1b2733; height: 16pt; }
 `;
 
 export function buildReportHtml(
@@ -559,27 +694,41 @@ export function buildReportHtml(
 ): string {
   const date = new Date().toLocaleDateString('es', { year: 'numeric', month: 'long', day: 'numeric' });
   const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
-  const hasStress = scenarios.some((s) => results[s]?.stress);
-  const memory = scenarios
-    .map((s, i) => `<h3>2.${i + 1} ${SCENARIO_NAMES[s]}</h3>${memoryHtml(results[s]!, hasStress ? ['Esfuerzos'] : [])}`)
-    .join('');
+  const mem = buildMemory(input, results, optimizer);
+  const ref = mem.num;
   let next = 4;
   const stg = stagesHtml(input, results, next);
   if (stg) next++;
-  const stressSec = stressHtml(input, results, chartImages, next);
+  const stressSec = stressHtml(input, results, chartImages, next, ref);
   if (stressSec) next++;
-  const instr = instrumentationHtml(input, results, chartImages, next);
+  const instr = instrumentationHtml(input, results, chartImages, next, ref);
   if (instr) next++;
-  const opt = optimizer ? optimizerHtml(input, optimizer, next) : '';
+  const opt = optimizer ? optimizerHtml(input, optimizer, next, ref) : '';
   if (opt) next++;
   const figures = Object.entries(chartImages)
     .filter(([id]) => !(id.startsWith('termocuplas') && instr))
+    .filter(([id]) => !id.startsWith('validacion-'))
     .filter(([id]) => !((id.startsWith('esfuerzo-') || id.startsWith('icr-') || id.startsWith('deformacion')) && stressSec))
     .map(
       ([id, url]) =>
         `<figure><img src="${esc(url)}" alt="${esc(id)}" /><figcaption>${esc(CHART_CAPTIONS[id] ?? id)}</figcaption></figure>`,
     )
     .join('');
+  const annex = fieldAnnexHtml(input, results, chartImages);
+  const bodyMain = `${inputTables(input)}
+<h2 class="pagebreak">2. Memoria de cálculo</h2>
+${mem.html}
+<div class="pagebreak"></div>
+${resultsHtml(input, results, ref)}
+${figures ? `<h3>Gráficas</h3>${figures}` : ''}
+${stg}
+${stressSec}
+${instr}
+${opt}
+<h2>${next}. Hipótesis y limitaciones</h2>
+<ul class="lim">${[...LIMITATIONS.slice(0, -1), ...(stg ? [STAGE_LIMITATION] : []), ...(stressSec ? [STRESS_LIMITATION] : []), ...(opt ? [OPT_LIMITATION] : []), LIMITATIONS[LIMITATIONS.length - 1]].map((l) => `<li>${l}</li>`).join('')}</ul>
+${annex}`;
+  const { body, toc } = withToc(bodyMain);
   return `<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><title>Reporte — ${esc(input.name)}</title>
 <style>${katexCss}</style><style>${CSS}</style></head>
@@ -589,18 +738,8 @@ export function buildReportHtml(
 <div class="sub">Análisis térmico de concreto masivo y sistema de enfriamiento</div>
 <div class="meta"><b>Proyecto:</b> ${esc(input.name)}<br><b>Fecha:</b> ${esc(date)}<br><b>Software:</b> CONCRETEMASS</div>
 </section>
-${inputTables(input)}
-<h2 class="pagebreak">2. Memoria de cálculo</h2>
-${memory || '<p>Sin resultados calculados.</p>'}
-<div class="pagebreak"></div>
-${resultsHtml(input, results)}
-${figures ? `<h3>Gráficas</h3>${figures}` : ''}
-${stg}
-${stressSec}
-${instr}
-${opt}
-<h2>${next}. Hipótesis y limitaciones</h2>
-<ul class="lim">${[...LIMITATIONS.slice(0, -1), ...(stg ? [STAGE_LIMITATION] : []), ...(stressSec ? [STRESS_LIMITATION] : []), ...(opt ? [OPT_LIMITATION] : []), LIMITATIONS[LIMITATIONS.length - 1]].map((l) => `<li>${l}</li>`).join('')}</ul>
+${toc}
+${body}
 </body></html>`;
 }
 

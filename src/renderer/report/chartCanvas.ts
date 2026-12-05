@@ -10,6 +10,10 @@ export interface ChartLine {
   dash?: number[];
   /** Valores y (null/NaN = hueco), mismo largo que x. */
   y: (number | null)[];
+  /** x propio de la serie (si difiere del de la gráfica). */
+  x?: number[];
+  /** Dibuja círculos en lugar de línea (valores medidos). */
+  points?: boolean;
 }
 
 export interface LineChartSpec {
@@ -108,6 +112,7 @@ export function drawLineChart(spec: LineChartSpec): HTMLCanvasElement {
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
   for (const v of spec.x) if (Number.isFinite(v)) { xmin = Math.min(xmin, v); xmax = Math.max(xmax, v); }
   for (const s of spec.series) for (const v of s.y) if (v !== null && Number.isFinite(v)) { ymin = Math.min(ymin, v); ymax = Math.max(ymax, v); }
+  for (const s of spec.series) if (s.x) for (const v of s.x) if (Number.isFinite(v)) { xmin = Math.min(xmin, v); xmax = Math.max(xmax, v); }
   if (!Number.isFinite(xmin)) { xmin = 0; xmax = 1; }
   if (!Number.isFinite(ymin)) { ymin = 0; ymax = 1; }
   if (ymax === ymin) { ymax += 1; ymin -= 1; }
@@ -156,12 +161,26 @@ export function drawLineChart(spec: LineChartSpec): HTMLCanvasElement {
   for (const s of spec.series) {
     g.strokeStyle = s.color;
     g.setLineDash(s.dash ?? []);
+    const xs = s.x ?? spec.x;
+    if (s.points) {
+      g.setLineDash([]);
+      g.fillStyle = s.color;
+      g.strokeStyle = '#ffffff';
+      g.lineWidth = 1.2;
+      for (let i = 0; i < xs.length; i++) {
+        const v = s.y[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        g.beginPath(); g.arc(sx(xs[i]), sy(v), 4, 0, 2 * Math.PI); g.fill(); g.stroke();
+      }
+      g.lineWidth = 2;
+      continue;
+    }
     g.beginPath();
     let pen = false;
-    for (let i = 0; i < spec.x.length; i++) {
+    for (let i = 0; i < xs.length; i++) {
       const v = s.y[i];
       if (v === null || v === undefined || !Number.isFinite(v)) { pen = false; continue; }
-      if (pen) g.lineTo(sx(spec.x[i]), sy(v)); else g.moveTo(sx(spec.x[i]), sy(v));
+      if (pen) g.lineTo(sx(xs[i]), sy(v)); else g.moveTo(sx(xs[i]), sy(v));
       pen = true;
     }
     g.stroke();

@@ -11,6 +11,7 @@ import { FIELD_LABELS, JCI_BELOW_COLOR, JCI_LEVELS, sigmaCssGradient, sigmaRange
 import type { FieldKind } from '../stressUi';
 import { colormapCssGradient } from './colormap';
 import './viewer.css';
+import { SectionIcon } from '../icons/SectionIcon';
 
 export interface ViewerPanelProps {
   bodies: ConcreteBody[];
@@ -406,21 +407,27 @@ export function ViewerPanel(props: ViewerPanelProps) {
           <div className="cmv-sep" />
           <div className="cmv-views">
             <button type="button" onClick={() => view('iso')}>
+              <SectionIcon name="vista-iso" size={14} />
               Iso
             </button>
             <button type="button" onClick={() => view('top')}>
+              <SectionIcon name="vista-planta" size={14} />
               Planta
             </button>
             <button type="button" onClick={() => view('front')}>
+              <SectionIcon name="vista-frontal" size={14} />
               Frontal
             </button>
             <button type="button" onClick={() => view('side')}>
+              <SectionIcon name="vista-lateral" size={14} />
               Lateral
             </button>
             <button type="button" onClick={() => viewerRef.current?.fitToModel()}>
+              <SectionIcon name="ajustar" size={14} />
               Ajustar
             </button>
             <button type="button" className={wire ? 'cmv-active' : ''} onClick={() => setWire((w) => !w)} title="Mostrar la malla del concreto">
+              <SectionIcon name="alambre" size={14} />
               Alambre
             </button>
           </div>

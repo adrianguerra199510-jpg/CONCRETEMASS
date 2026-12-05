@@ -227,7 +227,10 @@ describe('element birth', () => {
     expect(two.peak.temperature).toBeLessThan(one.peak.temperature);
     expect(Math.max(...two.stagePeaks.map((p) => p.temperature))).toBeCloseTo(two.peak.temperature, 9);
     expect(two.calcLog.some((e) => e.section === 'Etapas')).toBe(true);
-    expect(one.calcLog.some((e) => e.section === 'Etapas')).toBe(false);
+    // Vaciado único: una sola entrada de etapa (la memoria conserva la sección 'Etapas')
+    const ones = one.calcLog.filter((e) => e.section === 'Etapas');
+    expect(ones).toHaveLength(1);
+    expect(ones[0].title).toMatch(/^Vaciado único/);
     console.log(`2 capas: pico ${two.peak.temperature.toFixed(2)} °C vs único ${one.peak.temperature.toFixed(2)} °C`);
   });
 

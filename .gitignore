@@ -3,3 +3,4 @@ dist
 dist-electron
 public/wasm
 *.log
+release

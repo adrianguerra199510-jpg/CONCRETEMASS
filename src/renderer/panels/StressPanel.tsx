@@ -1,6 +1,7 @@
 import type { CrackWidthSettings, StressSettings } from '../../shared/types';
 import { JCI_BELOW_COLOR, JCI_LEVELS, estimateElements, estimateStressSeconds } from '../stressUi';
 import { fmtDuration } from '../optimizerUi';
+import { coarsenWarning } from '../../core/calcSections';
 import { useProjectActions, useStore } from '../store';
 import { CheckField, NumField, SelectField, Section } from './fields';
 
@@ -38,6 +39,7 @@ export function StressPanel() {
         ]}
         onChange={(v) => patch({ coarsen: Number(v) as StressSettings['coarsen'] })}
       />
+      {s.enabled && s.coarsen === 2 && <p className="msg-warn" data-testid="coarsen-warning">{coarsenWarning(2 * p.settings.dx)}</p>}
       <h4>Concreto y suelo</h4>
       <NumField label="Poisson del concreto ν" unit="–" value={s.poissonConcrete} disabled={off} max={0.49} onChange={(v) => patch({ poissonConcrete: v })} />
       <NumField label="Módulo E del suelo" unit="MPa" value={s.soilE} minExclusive disabled={off} onChange={(v) => patch({ soilE: v })} />
