@@ -1,5 +1,14 @@
 # Registro de cambios
 
+## 0.1.2
+
+- Tuberías sin cruces internos: el serpentín se planifica para empezar en la cara de entrada y terminar en la de salida; despeje mínimo entre tuberías max(0.5·s, 3·Do, 0.15 m) en tramos, retornos, subidas y acometidas; la validación detecta cruces. Si no hay salida libre, la acometida cambia de cara con aviso.
+- IFC (Tekla y otros): se ignoran barras, mallas y tendones de refuerzo (se informa cuántos), se lee material y fase, y los modelos lejanos se trasladan al origen.
+- Trazado más robusto en circuitos en serie (no se pierden capas al ubicar acometidas) y rutas enderezadas.
+- Panel de resultados y panel de datos redimensionables (arrastrar el divisor), maximizar y desacoplar el panel de resultados.
+- Gráficas adaptadas al ancho del panel, con leyenda compacta y decimales por unidad; botón Ampliar en ventana flotante con zoom y exportar PNG.
+- Vista previa del reporte dentro de la aplicación: índice, zoom, páginas A4, imprimir, exportar PDF.
+
 ## 0.1.1
 
 Correcciones y mejoras sobre 0.1.0.
