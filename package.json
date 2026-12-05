@@ -1,6 +1,10 @@
 {
   "name": "concretemass",
   "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adrianguerra199510-jpg/CONCRETEMASS.git"
+  },
   "private": true,
   "description": "Análisis térmico de concreto masivo",
   "main": "dist-electron/main.js",
@@ -12,8 +16,8 @@
     "start": "electron .",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p electron/tsconfig.json",
-    "dist:win": "npm run build && electron-builder --win",
-    "dist:linux": "npm run build && electron-builder --linux"
+    "dist:win": "npm run build && electron-builder --win --publish never",
+    "dist:linux": "npm run build && electron-builder --linux --publish never"
   },
   "dependencies": {
     "katex": "^0.19.1",
