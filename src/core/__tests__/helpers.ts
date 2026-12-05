@@ -1,4 +1,4 @@
-import { CELL_CONCRETE, type FaceBC, type FaceId, type MixDesign, type ProjectInput, type VoxelGrid } from '../../shared/types';
+import { CELL_CONCRETE, type FaceBC, type FaceId, type FaceKind, type MixDesign, type ProjectInput, type SensorSettings, type VoxelGrid } from '../../shared/types';
 
 export function makeMix(over: Partial<MixDesign> = {}): MixDesign {
   return {
@@ -8,10 +8,22 @@ export function makeMix(over: Partial<MixDesign> = {}): MixDesign {
   };
 }
 
-export function makeFaces(types: Partial<Record<FaceId, 'ambient' | 'adiabatic'>>): FaceBC[] {
-  return (['-x', '+x', '-y', '+y', '-z', '+z'] as FaceId[]).map((f) => ({
-    face: f, type: types[f] ?? 'adiabatic', formworkR: 0, formworkRemovalH: Infinity,
-  }));
+export type FaceSpec = FaceKind | Partial<FaceBC>;
+
+/** Seis FaceBC; por defecto 'adiabatica'. Cada cara admite un FaceKind o un FaceBC parcial. */
+export function makeFaces(spec: Partial<Record<FaceId, FaceSpec>>): FaceBC[] {
+  return (['-x', '+x', '-y', '+y', '-z', '+z'] as FaceId[]).map((f) => {
+    const sp = spec[f];
+    const over: Partial<FaceBC> = typeof sp === 'string' ? { kind: sp } : sp ?? {};
+    return {
+      face: f, kind: 'adiabatica' as FaceKind, formworkMaterial: 'triplay18' as const, formworkR: 0, formworkRemovalH: Infinity,
+      insulationR: 0, insulationRemovalH: Infinity, contactTemperature: 20, ...over,
+    };
+  });
+}
+
+export function makeSensorSettings(over: Partial<SensorSettings> = {}): SensorSettings {
+  return { autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true, ...over };
 }
 
 export function makeInput(over: Partial<ProjectInput> = {}): ProjectInput {
@@ -27,6 +39,8 @@ export function makeInput(over: Partial<ProjectInput> = {}): ProjectInput {
     },
     settings: { durationH: 72, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
+    sensors: [],
+    sensorSettings: makeSensorSettings(),
     ...over,
   };
 }

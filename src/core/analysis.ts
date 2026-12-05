@@ -4,7 +4,11 @@
  */
 import {
   CELL_AIR,
+  FORMWORK_PRESETS,
+  CONTACT_LENGTH_CONCRETE,
+  CONTACT_LENGTH_SOIL,
   type CalcEntry,
+  type Sensor,
   type PipeCircuit,
   type ProjectInput,
   type RunScenarioFn,
@@ -13,7 +17,7 @@ import {
   type TimeSeries,
   type VoxelGrid,
 } from '../shared/types';
-import { ambientTemperature, faceU, hCombined } from './boundary';
+import { addedResistance, ambientTemperature, faceU, hCombined } from './boundary';
 import { buildChecks, CRACK_EVAL_FROM_H, crackIndexAt, CREEP_PHI, K_RESTRAINT } from './criteria';
 import {
   adiabaticRise,
@@ -50,7 +54,44 @@ export function computeAdiabaticEstimate(input: ProjectInput): { Cc: number; alp
   return { Cc: cc, alphaU: au, Hu: hu, Qinf, dTad, Tpeak: input.placementTemperature + dTad };
 }
 
-const FACE_NAME: Record<string, string> = { '-x': '-x', '+x': '+x', '-y': '-y', '+y': '+y', '-z': '-z', '+z': '+z' };
+/** Pesos de interpolación trilineal sobre celdas activas (ARQUITECTURA 3.8 punto 10). */
+function interpolationWeights(grid: VoxelGrid, pos: [number, number, number]): { cells: number[]; w: number[] } {
+  const { nx, ny, nz, dx, origin, mask } = grid;
+  const u = (pos[0] - origin[0]) / dx - 0.5;
+  const v = (pos[1] - origin[1]) / dx - 0.5;
+  const w = (pos[2] - origin[2]) / dx - 0.5;
+  const i0 = Math.floor(u), j0 = Math.floor(v), k0 = Math.floor(w);
+  const fx = u - i0, fy = v - j0, fz = w - k0;
+  const cells: number[] = [];
+  const ws: number[] = [];
+  let sum = 0;
+  for (let c = 0; c < 2; c++)
+    for (let b = 0; b < 2; b++)
+      for (let a = 0; a < 2; a++) {
+        const i = i0 + a, j = j0 + b, k = k0 + c;
+        if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) continue;
+        const idx = i + nx * (j + ny * k);
+        if (mask[idx] === CELL_AIR) continue;
+        const wt = (a ? fx : 1 - fx) * (b ? fy : 1 - fy) * (c ? fz : 1 - fz);
+        if (wt <= 0) continue;
+        cells.push(idx);
+        ws.push(wt);
+        sum += wt;
+      }
+  if (sum > 1e-12) return { cells, w: ws.map((x) => x / sum) };
+  // Fallback: celda activa más cercana.
+  let best = -1;
+  let bd = Infinity;
+  for (let k = 0; k < nz; k++)
+    for (let j = 0; j < ny; j++)
+      for (let i = 0; i < nx; i++) {
+        const idx = i + nx * (j + ny * k);
+        if (mask[idx] === CELL_AIR) continue;
+        const d = (origin[0] + (i + 0.5) * dx - pos[0]) ** 2 + (origin[1] + (j + 0.5) * dx - pos[1]) ** 2 + (origin[2] + (k + 0.5) * dx - pos[2]) ** 2;
+        if (d < bd) { bd = d; best = idx; }
+      }
+  return best >= 0 ? { cells: [best], w: [1] } : { cells: [], w: [] };
+}
 
 export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onProgress): ScenarioResult => {
   const { mix, settings, cooling, climate, criteria } = input;
@@ -65,6 +106,12 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   const n = grid.nx * grid.ny * grid.nz;
   const { nx, ny } = grid;
   const T = solver.T;
+
+  // Termocuplas: pesos precalculados una vez.
+  const sensors: Sensor[] = input.sensors ?? [];
+  const sensorW = sensors.map((sn) => (sn.role === 'ambiente' || sn.role === 'aguaEntrada' || sn.role === 'aguaSalida' ? null : interpolationWeights(grid, sn.position)));
+  const sensorCirc = sensors.map((sn) => (sn.circuitId !== undefined ? circuits.findIndex((c) => c.id === sn.circuitId) : -1));
+  const sensorSeries: { sensorId: string; temperature: number[] }[] = sensors.map((sn) => ({ sensorId: sn.id, temperature: [] }));
 
   const series: TimeSeries = { timeH: [], maxConcrete: [], surfaceMean: [], differential: [], ambient: [], pipeHeatRemoval: [], waterOutlet: [], crackIndex: [] };
   const teSurfDays: number[] = [];
@@ -120,6 +167,28 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     if (cmin >= 0) diff = tmax - smin;
     const teD = cmin >= 0 ? solver.te[cmin] / 24 : 0;
     const ci = crackIndexAt(teD, mix.fc28, mix.alphaThermal, diff);
+    for (let q = 0; q < sensors.length; q++) {
+      const sn = sensors[q];
+      let val = NaN;
+      if (sn.role === 'ambiente') val = ambientTemperature(tH, climate);
+      else if (sn.role === 'aguaEntrada' || sn.role === 'aguaSalida') {
+        const ci = sensorCirc[q];
+        if (net && active && ci >= 0 && ci < net.nCircuits && net.circStart[ci + 1] > net.circStart[ci]) {
+          const a0 = net.circStart[ci];
+          const b0 = net.circStart[ci + 1] - 1;
+          // Agua en el vértice geométrico: primer vértice (a0) o último (b0); invertido: entra por b0 y sale por a0.
+          if (sn.role === 'aguaEntrada') val = rev ? net.Tout[a0] : net.Tin[a0];
+          else val = rev ? net.Tin[b0] : net.Tout[b0];
+        }
+      } else {
+        const iw = sensorW[q];
+        if (iw && iw.cells.length > 0) {
+          val = 0;
+          for (let m = 0; m < iw.cells.length; m++) val += iw.w[m] * T[iw.cells[m]];
+        }
+      }
+      sensorSeries[q].temperature.push(val);
+    }
     series.timeH.push(tH);
     series.maxConcrete.push(tmax);
     series.surfaceMean.push(smean);
@@ -213,6 +282,9 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     series,
     teSurfDays,
     checks,
+    sensors,
+    sensorSeries,
+    peakCell: peak.cell,
   });
 
   return {
@@ -224,6 +296,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     peak,
     maxDifferential: { value: maxDiff, timeH: maxDiffTime },
     checks,
+    sensorSeries,
     calcLog,
   };
 };
@@ -237,6 +310,9 @@ interface LogCtx {
   series: TimeSeries;
   teSurfDays: number[];
   checks: ScenarioResult['checks'];
+  sensors: Sensor[];
+  sensorSeries: ScenarioResult['sensorSeries'];
+  peakCell: [number, number, number];
 }
 
 function buildCalcLog(
@@ -293,15 +369,50 @@ function buildCalcLog(
   const hw = hCombined(climate.wind);
   add('Contornos', 'Coeficiente combinado convección+radiación', climate.wind <= 5 ? 'h = 5.6 + 3.9\\,v' : 'h = 7.2\\,v^{0.78}',
     climate.wind <= 5 ? `h = 5.6 + 3.9\\cdot${t(climate.wind)}` : `h = 7.2\\cdot${t(climate.wind)}^{0.78}`, hw, 'W/(m²·K)', 'Jürges (1924); ACI 207.2R');
+  const kSoil = input.soil.conductivity;
+  const dxm = settings.dx;
   for (const d of FACE_ORDER) {
     const bc = faces.find((b) => b.face === d);
     if (!bc) continue;
     const kc = mix.conductivity;
-    const dxm = settings.dx;
-    const U = faceU(bc, climate.wind, 0, kc, dxm);
-    const ad = bc.type !== 'ambient';
-    add('Contornos', `U efectivo cara ${FACE_NAME[d]}${ad ? ' (adiabática)' : ''}`, 'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + R_f + \\dfrac{1}{h}}',
-      ad ? 'U = 0\\ (\\text{adiabática})' : `U = \\dfrac{1}{\\dfrac{${t(dxm)}}{2\\cdot${t(kc)}} + ${t(bc.formworkR)} + \\dfrac{1}{${t(hw)}}}`, U, 'W/(m²·K)', 'ARQUITECTURA 3.3; ACI 207.2R');
+    const half = `\\dfrac{${t(dxm)}}{2\\cdot${t(kc)}}`;
+    const U0 = faceU(bc, climate.wind, 0, kc, dxm, kc, kSoil);
+    const ref = 'ARQUITECTURA 3.3b; ACI 207.2R';
+    switch (bc.kind) {
+      case 'encofrado': {
+        const mat = bc.formworkMaterial === 'personalizado' ? 'personalizado' : FORMWORK_PRESETS[bc.formworkMaterial]?.label ?? bc.formworkMaterial;
+        const R0 = addedResistance(bc, 0);
+        add('Contornos', `U efectivo cara ${d} (encofrado ${mat}, R_f = ${t(bc.formworkR)} m²K/W, aislamiento R = ${t(bc.insulationR)} m²K/W; t = 0)`,
+          'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + R_f + R_{ins} + \\dfrac{1}{h}}',
+          `U = \\dfrac{1}{${half} + ${t(bc.formworkR)} + ${t(bc.insulationR)} + \\dfrac{1}{${t(hw)}}}\\ (R(0) = ${t(R0)})`, U0, 'W/(m²·K)', ref);
+        if (Number.isFinite(bc.formworkRemovalH) || Number.isFinite(bc.insulationRemovalH)) {
+          const Ua = faceU(bc, climate.wind, Infinity, kc, dxm, kc, kSoil);
+          add('Contornos', `U efectivo cara ${d} tras retirar encofrado (${t(bc.formworkRemovalH)} h) y aislamiento (${t(bc.insulationRemovalH)} h): se comporta como expuesta`,
+            'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + \\dfrac{1}{h}}', `U = \\dfrac{1}{${half} + \\dfrac{1}{${t(hw)}}}`, Ua, 'W/(m²·K)', ref);
+        }
+        break;
+      }
+      case 'expuesta': {
+        add('Contornos', `U efectivo cara ${d} (expuesta${bc.insulationR > 0 ? `, manta R = ${t(bc.insulationR)} m²K/W` : ', sin manta'}; t = 0)`,
+          'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + R_{ins} + \\dfrac{1}{h}}', `U = \\dfrac{1}{${half} + ${t(addedResistance(bc, 0))} + \\dfrac{1}{${t(hw)}}}`, U0, 'W/(m²·K)', ref);
+        if (bc.insulationR > 0 && Number.isFinite(bc.insulationRemovalH)) {
+          const Ua = faceU(bc, climate.wind, Infinity, kc, dxm, kc, kSoil);
+          add('Contornos', `U efectivo cara ${d} tras retirar la manta (${t(bc.insulationRemovalH)} h)`,
+            'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + \\dfrac{1}{h}}', `U = \\dfrac{1}{${half} + \\dfrac{1}{${t(hw)}}}`, Ua, 'W/(m²·K)', ref);
+        }
+        break;
+      }
+      case 'concretoExistente':
+        add('Contornos', `U efectivo cara ${d} (contacto con concreto existente a ${t(bc.contactTemperature)} °C)`,
+          'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + \\dfrac{L_c}{k_c}}', `U = \\dfrac{1}{${half} + \\dfrac{${t(CONTACT_LENGTH_CONCRETE)}}{${t(kc)}}}`, U0, 'W/(m²·K)', ref);
+        break;
+      case 'suelo':
+        add('Contornos', `U efectivo cara ${d} (contacto con suelo/roca a ${t(bc.contactTemperature)} °C)`,
+          'U = \\dfrac{1}{\\dfrac{\\Delta x}{2k} + \\dfrac{L_s}{k_s}}', `U = \\dfrac{1}{${half} + \\dfrac{${t(CONTACT_LENGTH_SOIL)}}{${t(kSoil)}}}`, U0, 'W/(m²·K)', ref);
+        break;
+      default:
+        add('Contornos', `U efectivo cara ${d} (adiabática)`, 'U = 0', 'U = 0\\ (\\text{adiabática})', 0, 'W/(m²·K)', ref);
+    }
   }
 
   // ── Tuberías ──
@@ -348,6 +459,17 @@ function buildCalcLog(
     add('Criterios', `${c.label}: ${c.pass ? 'cumple' : 'no cumple'}`, isMin ? 'I_{cr,min} \\ge I_{lim}' : c.id === 'maxTemperature' ? 'T_{max} \\le T_{lim}' : '\\Delta T_{max} \\le \\Delta T_{lim}',
       `${t(c.value)} ${isMin ? '\\ge' : '\\le'} ${t(c.limit)}`, c.value, c.id === 'maxTemperature' ? '°C' : c.id === 'maxDifferential' ? 'K' : '–', 'ACI 301 / JCI', c.pass);
   }
+  // ── Termocuplas ──
+  const gMax = Math.max(...ctx.series.maxConcrete);
+  ctx.sensors.forEach((sn, q) => {
+    if (sn.role !== 'nucleo') return;
+    const tmax = Math.max(...ctx.sensorSeries[q].temperature.filter((x) => Number.isFinite(x)));
+    const diff = Math.abs(tmax - gMax);
+    const ok = diff <= 2;
+    const [pi, pj, pk] = ctx.peakCell;
+    add('Termocuplas', `${sn.label} (set ${sn.set}): T máx predicha vs T máx global — ${ok ? 'representativa' : `reubicar; celda del pico (${pi}, ${pj}, ${pk})`}`,
+      '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(gMax)}\\right| = ${t(diff)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
+  });
   void scenario;
   void rhoc;
   return log;

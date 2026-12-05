@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hCombined } from '../boundary';
+import { faceConductance, faceU, hCombined } from '../boundary';
 import { adiabaticRise, alphaU, arrheniusFactor, Cc, degreeOfHydration, effectiveAlphaU, Hu } from '../hydration';
 import { PipeNetwork, pipeHydraulics } from '../pipes';
 import { ThermalSolver } from '../thermal';
@@ -83,7 +83,7 @@ describe('2. conducción 1D vs erf', () => {
     const input = makeInput({
       mix, placementTemperature: 40,
       climate: { ambientMean: 20, ambientAmplitude: 0, wind: 1000, solarPeak: 0, solarAbsorptivity: 0.65, placementHour: 0 },
-      faces: makeFaces({ '+z': 'ambient' }),
+      faces: makeFaces({ '+z': 'expuesta' }),
     });
     const grid = makeGrid(1, 1, N, dx);
     const solver = new ThermalSolver(input, grid);
@@ -119,7 +119,7 @@ describe('3. conservación de energía', () => {
     const input = makeInput({
       mix, placementTemperature: 30,
       climate: { ambientMean: 18, ambientAmplitude: 5, wind: 3, solarPeak: 600, solarAbsorptivity: 0.65, placementHour: 7 },
-      faces: makeFaces({ '+x': 'ambient', '-x': 'ambient', '+y': 'ambient', '-y': 'ambient', '+z': 'ambient', '-z': 'adiabatic' }),
+      faces: makeFaces({ '+x': 'expuesta', '-x': 'expuesta', '+y': 'expuesta', '-y': 'expuesta', '+z': 'expuesta', '-z': 'adiabatica' }),
     });
     const circuit: PipeCircuit = { id: 'c', points: [[0.75, 0.75, 1.75], [2.25, 0.75, 1.75], [2.25, 1.75, 1.75], [0.75, 1.75, 1.75]] };
     const hyd = pipeHydraulics(input.cooling.pipe, 20, dx, mix.conductivity);
@@ -192,7 +192,7 @@ describe('5. enfriamiento reduce el pico', () => {
     const nx = 8, ny = 8, nz = 8, dx = 0.5;
     const grid = makeGrid(nx, ny, nz, dx);
     const input = makeInput({
-      mix, faces: makeFaces({ '+z': 'ambient', '-x': 'ambient' }),
+      mix, faces: makeFaces({ '+z': 'expuesta', '-x': 'expuesta' }),
       settings: { durationH: 96, dtH: 0.5, dx, snapshotEveryH: 12 },
     });
     input.cooling.enabled = true;
@@ -224,7 +224,7 @@ describe('rendimiento', () => {
   it('168 h, dt 0.5 h, 40×32×20 en < 30 s', () => {
     const grid = makeGrid(40, 32, 20, 0.25);
     const input = makeInput({
-      faces: makeFaces({ '+z': 'ambient', '+x': 'ambient', '-x': 'ambient', '+y': 'ambient', '-y': 'ambient' }),
+      faces: makeFaces({ '+z': 'expuesta', '+x': 'expuesta', '-x': 'expuesta', '+y': 'expuesta', '-y': 'expuesta' }),
       settings: { durationH: 168, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
     });
     const t0 = performance.now();
@@ -232,5 +232,70 @@ describe('rendimiento', () => {
     const sec = (performance.now() - t0) / 1000;
     console.log(`rendimiento: ${sec.toFixed(2)} s, pico ${res.peak.temperature.toFixed(1)} °C`);
     expect(sec).toBeLessThan(30);
+  });
+});
+
+describe('contornos por FaceKind', () => {
+  const A = (dx: number) => dx * dx;
+  const dry = () => makeMix({ Hcem: 0, flyAsh: 0, slag: 0 });
+  const climate = { ambientMean: 20, ambientAmplitude: 0, wind: 2, solarPeak: 0, solarAbsorptivity: 0.65, placementHour: 0 };
+
+  it('concretoExistente a T0 sin hidratación mantiene T constante', () => {
+    const faces = makeFaces({ '-x': { kind: 'concretoExistente', contactTemperature: 25 }, '+x': { kind: 'concretoExistente', contactTemperature: 25 },
+      '-y': { kind: 'concretoExistente', contactTemperature: 25 }, '+y': { kind: 'concretoExistente', contactTemperature: 25 },
+      '-z': { kind: 'suelo', contactTemperature: 25 }, '+z': { kind: 'concretoExistente', contactTemperature: 25 } });
+    const solver = new ThermalSolver(makeInput({ mix: dry(), faces, placementTemperature: 25, climate }), makeGrid(3, 3, 3, 0.5));
+    for (let i = 0; i < 20; i++) solver.step(i * 0.5, 0.5);
+    for (let c = 0; c < 27; c++) expect(solver.T[c]).toBeCloseTo(25, 9);
+  });
+
+  it('G de concretoExistente y suelo = A/(dx/(2k) + L/k)', () => {
+    const bc = makeFaces({ '+z': { kind: 'concretoExistente' }, '-z': { kind: 'suelo' } });
+    expect(faceU(bc[5], 2, 0, 2, 0.25)).toBeCloseTo(1 / (0.25 / 4 + 0.5 / 2), 12);
+    expect(faceU(bc[4], 2, 0, 2, 0.25, 2, 1.5)).toBeCloseTo(1 / (0.25 / 4 + 1.0 / 1.5), 12);
+    expect(faceConductance(bc[5], 2, 0, A(0.25), 2, 0.25)).toBeCloseTo(A(0.25) / (0.25 / 4 + 0.25), 12);
+  });
+
+  it('encofrado: G cambia al retirar el encofrado y el aislamiento (solución analítica de 1 celda)', () => {
+    const dx = 0.5, k = 2, h = hCombined(2);
+    const bcz = { kind: 'encofrado' as const, formworkR: 0.14, formworkRemovalH: 10, insulationR: 0.1, insulationRemovalH: 20 };
+    const oneStep = (t0: number) => {
+      const input = makeInput({ mix: dry(), faces: makeFaces({ '+z': bcz }), placementTemperature: 40, climate });
+      const s = new ThermalSolver(input, makeGrid(1, 1, 1, dx));
+      s.step(t0, 0.5);
+      return s.T[0];
+    };
+    const expected = (R: number) => {
+      const G = A(dx) / (dx / (2 * k) + R + 1 / h);
+      const C = (2400 * 950 * dx ** 3) / 1800;
+      return (C * 40 + G * 20) / (C + G);
+    };
+    expect(oneStep(0)).toBeCloseTo(expected(0.24), 9); // ambos presentes
+    expect(oneStep(10)).toBeCloseTo(expected(0.1), 9); // sin encofrado, con manta
+    expect(oneStep(20)).toBeCloseTo(expected(0), 9); // expuesta
+    expect(oneStep(0)).toBeGreaterThan(oneStep(10));
+    expect(oneStep(10)).toBeGreaterThan(oneStep(20));
+  });
+
+  it('adiabatica: flujo nulo (toda la energía generada queda almacenada)', () => {
+    const solver = new ThermalSolver(makeInput({ mix: makeMix(), faces: makeFaces({}), placementTemperature: 20, climate }), makeGrid(3, 3, 3, 0.5));
+    let gen = 0, stored = 0, bnd = 0;
+    for (let i = 0; i < 48; i++) {
+      const s = solver.step(i * 0.5, 0.5);
+      gen += s.generatedJ; stored += s.storedJ; bnd += s.boundaryJ + s.deepJ;
+    }
+    expect(gen).toBeGreaterThan(0);
+    expect(bnd).toBe(0);
+    expect(Math.abs(gen - stored) / gen).toBeLessThan(1e-6); // tolerancia PCG 1e-8
+  });
+
+  it('calcLog: una entrada de U por cara con su tipo', () => {
+    const faces = makeFaces({ '+z': { kind: 'expuesta', insulationR: 0.1, insulationRemovalH: 100 }, '-x': { kind: 'encofrado', formworkMaterial: 'triplay18', formworkR: 0.14, formworkRemovalH: 72 },
+      '-z': { kind: 'suelo', contactTemperature: 15 }, '+x': { kind: 'concretoExistente', contactTemperature: 22 } });
+    const input = makeInput({ faces, settings: { durationH: 4, dtH: 1, dx: 0.5, snapshotEveryH: 1 } });
+    const log = runScenario(input, makeGrid(2, 2, 2, 0.5), [], 'sinEnfriamiento').calcLog.filter((e) => e.section === 'Contornos' && e.title.startsWith('U efectivo'));
+    expect(log.length).toBe(8); // 6 caras + 1 tras retiro (encofrado) + 1 tras retiro (manta)
+    expect(log.some((e) => e.title.includes('Triplay 18 mm'))).toBe(true);
+    expect(log.some((e) => e.title.includes('adiabática'))).toBe(true);
   });
 });

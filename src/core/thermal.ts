@@ -5,7 +5,7 @@
  * Referencias: ACI 207.2R (modelo térmico), Schindler & Folliard (2005) (hidratación), Peaceman (1978) (tubería).
  */
 import { CELL_AIR, CELL_CONCRETE, CELL_SOIL, type FaceId, type ProjectInput, type VoxelGrid } from '../shared/types';
-import { ambientTemperature, faceU, formworkResistance, solarFlux } from './boundary';
+import { faceExternalTemperature, faceSolar, faceU, isAirFace } from './boundary';
 import { arrheniusFactor, Cc, degreeOfHydration, effectiveAlphaU, Hu } from './hydration';
 import type { PipeNetwork } from './pipes';
 
@@ -40,7 +40,7 @@ export class ThermalSolver {
   readonly cap: Float64Array;
   readonly act: Int32Array;
   readonly conc: Int32Array;
-  /** Celdas de concreto con al menos una cara en BC 'ambient'. */
+  /** Celdas de concreto con al menos una cara libre en BC 'encofrado' o 'expuesta' (en contacto con el aire). */
   readonly surface: Int32Array;
 
   private readonly input: ProjectInput;
@@ -57,6 +57,7 @@ export class ThermalSolver {
   private readonly bcCell: Int32Array;
   private readonly bcBits: Uint8Array;
   private readonly gB: Float64Array;
+  /** Σ (G·T_ext + q_sol·A) por celda de contorno, W. */
   private readonly qB: Float64Array;
   private readonly diagBase: Float64Array;
   private readonly dg: Float64Array;
@@ -133,7 +134,10 @@ export class ThermalSolver {
     const bcBits: number[] = [];
     const deep: number[] = [];
     const surf: number[] = [];
-    const faceAmbient = FACE_ORDER.map((f) => input.faces.find((b) => b.face === f)?.type === 'ambient');
+    const faceAmbient = FACE_ORDER.map((f) => {
+      const b = input.faces.find((x) => x.face === f);
+      return !!b && isAirFace(b);
+    });
     for (let k = 0; k < nz; k++) {
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
@@ -200,20 +204,21 @@ export class ThermalSolver {
     const act = this.act;
     const T = this.T;
 
-    // Contornos en t_new (Euler implícito).
-    const Tamb = ambientTemperature(tNew, climate);
+    // Contornos en t_new (Euler implícito). ARQUITECTURA 3.3b.
     const dxc = this.grid.dx;
-    const U = [0, 0, 0, 0, 0, 0]; // concreto
+    const U = [0, 0, 0, 0, 0, 0]; // concreto, W/(m²K)
     const Us = [0, 0, 0, 0, 0, 0]; // suelo (solo la cara +z se usa)
-    const qs = [0, 0, 0, 0, 0, 0];
+    const Te = [0, 0, 0, 0, 0, 0]; // T externa por cara, °C
+    const qs = [0, 0, 0, 0, 0, 0]; // sol, W/m²
+    const kC = this.input.mix.conductivity;
     for (let d = 0; d < 6; d++) {
       const bc = faces.find((b) => b.face === FACE_ORDER[d]);
       if (!bc) continue;
-      // G_bc = A/(dx/(2k) + R_f + 1/h): k de la celda (concreto o suelo), ARQUITECTURA 3.3.
-      U[d] = faceU(bc, climate.wind, tNew, this.input.mix.conductivity, dxc);
-      Us[d] = faceU(bc, climate.wind, tNew, soil.conductivity, dxc);
-      // Sol solo en +z y solo sin encofrado (R_f = 0).
-      if (d === 5 && U[d] > 0 && formworkResistance(bc, tNew) === 0) qs[d] = solarFlux(tNew, climate);
+      // G_bc = A·U, U = 1/(dx/(2k) + R + 1/h) o con contacto L/k; k de la celda (concreto o suelo).
+      U[d] = faceU(bc, climate.wind, tNew, kC, dxc, kC, soil.conductivity);
+      Us[d] = faceU(bc, climate.wind, tNew, soil.conductivity, dxc, kC, soil.conductivity);
+      Te[d] = U[d] > 0 || Us[d] > 0 ? faceExternalTemperature(bc, tNew, climate) : 0;
+      qs[d] = faceSolar(bc, tNew, climate);
     }
 
     for (let a = 0; a < act.length; a++) {
@@ -231,13 +236,13 @@ export class ThermalSolver {
       for (let d = 0; d < 6; d++) {
         if (bits & (1 << d)) {
           g += A * Uc[d];
-          qa += A * qs[d];
+          qa += A * Uc[d] * Te[d] + A * qs[d];
         }
       }
       this.gB[b] = g;
       this.qB[b] = qa;
       this.dg[c] += g;
-      this.rhsBase[c] += g * Tamb + qa;
+      this.rhsBase[c] += qa;
     }
     for (let b = 0; b < this.deepList.length; b++) {
       const c = this.deepList[b];
@@ -293,7 +298,7 @@ export class ThermalSolver {
     }
     let boundaryJ = 0;
     for (let b = 0; b < this.bcCell.length; b++) {
-      boundaryJ += (this.gB[b] * (T[this.bcCell[b]] - Tamb) - this.qB[b]) * dt;
+      boundaryJ += (this.gB[b] * T[this.bcCell[b]] - this.qB[b]) * dt;
     }
     let deepJ = 0;
     for (let b = 0; b < this.deepList.length; b++) {
