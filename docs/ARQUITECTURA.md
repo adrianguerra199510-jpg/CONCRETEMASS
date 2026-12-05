@@ -121,6 +121,44 @@ Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT).
 10. **Registro en el análisis.** En cada paso se interpola trilinealmente la T de las celdas activas en la posición de cada sensor; si el punto cae en aire, se usa la celda activa más cercana. Para `ambiente` se usa T_amb(t); para agua, la T de entrada o salida del circuito (NaN si está inactivo).
 11. **Verificación de representatividad** (calcLog, sección 'Termocuplas'): |T_máx(sensor de núcleo) − T_máx global| ≤ 2 °C → el sensor es representativo; si no, se recomienda reubicarlo y se informa la celda del pico.
 
+### 3.9 Vaciado por capas o etapas (`src/core/stages.ts` + solver)
+- **Modos** (`StageSettings.mode`):
+  - `unico`: una etapa a t = 0 con input.placementTemperature. Es el comportamiento anterior y debe dar resultados idénticos.
+  - `capas`: capas horizontales [zMin, zMax). `makeLiftStages` divide [zMin, zMax] del concreto en capas de liftHeight (la última absorbe el resto si es menor que 0.5·liftHeight), colocadas cada liftIntervalH con la misma T.
+  - `elementos`: cada ConcreteBody pertenece a la etapa que lo lista en bodyIds. Los cuerpos no listados van a una etapa implícita a t = 0.
+- **voxelize** registra `grid.bodyOf`. **assignStages** llena `grid.stageOf` y devuelve las etapas ordenadas por placementTimeH. En `capas` se usa el z del centro de la celda.
+- **Activación de elementos (element birth).** Una celda de concreto está activa si su etapa ya se colocó: placementTimeH ≤ t_new del paso. Antes de eso se trata como aire (sin conducción ni contorno). Al activarse, T = placementTemperature, t_e = 0, α = 0. El suelo siempre está activo.
+- **Contornos dinámicos.** Las caras de una celda activa que tocan una celda aún no colocada son contorno con la FaceBC de su orientación (normalmente la cara superior de una capa queda expuesta con la BC '+z' hasta la siguiente colocación). Las celdas de superficie se recalculan en cada activación.
+- **Tuberías.** El circuito de la etapa s está activo entre placement_s + startH y placement_s + endH. La inversión de flujo se cuenta desde placement_s + startH.
+- **Trazado.** Con grid.stageOf y modo ≠ `unico`, generatePipeLayout se aplica por etapa sobre el bbox de las celdas de esa etapa (recubrimiento respecto a ese bbox). Ids: `E{s+1}-C{n}`, con circuit.stage = s.
+- **Termocuplas.** Se ubican por etapa: la EDT se restringe a las celdas de la etapa, y las interfaces con otras etapas cuentan como fuente de pérdida con peso 1. Hay sets de núcleo, superficie superior, lateral y fondo por etapa, y una esquina por etapa. El sensor de ambiente es uno solo, y los de agua uno por circuito. Las etiquetas son continuas y cada sensor lleva su etapa.
+- **Resultados.** Se agrega `stagePeaks` (pico de cada etapa). Las series usan solo celdas activas. En el calcLog, sección 'Etapas': tabla de etapas (nombre, cotas, hora, T de colocación, volumen) y ΔT_ad de cada una. Si alguna T de colocación difiere, T_pico adiabático por etapa.
+- La duración del análisis se cuenta desde t = 0. La UI avisa si durationH < última colocación + 120 h.
+
+### 3.10 Optimizador del sistema de enfriamiento (`src/core/optimizer.ts` + pool de workers)
+- **Candidatos.** Producto cartesiano de spacings × flows × inletTemperatures × circuitModes × insulationOptions × placementTemperatures. Se usa layerSpacing = spacing, y el resto del trazado (recubrimiento, eje, caras de entrada y salida, stub) se toma del proyecto. Si hay más de 400 candidatos, la UI avisa.
+- **Aplicar un candidato.** Se copia el input con los campos del candidato y cooling.enabled = true.
+  - insulationR se suma al de las caras `encofrado`/`expuesta` y deja insulationRemovalH = Infinity si R > 0.
+  - placementTemperature se aplica al input, y a las etapas con el mismo desplazamiento respecto a la T base.
+- **Cribado.** Malla gruesa: dx = min(screeningDx, spacing/2), dtH = screeningDtH, un solo snapshot. Corre solo el escenario `conEnfriamiento`. Los sensores no se recalculan (sensors = [], porque no afectan el resultado).
+- **Costo.**
+  - Tubería: pipePerM·L.
+  - Aislamiento: insulationPerM2·A_aisl si R > 0, con A_aisl = área de las caras de concreto con kind encofrado o expuesta, calculada desde las celdas de superficie de la malla.
+  - Enfriamiento del agua: chillingPerKWh·Σ_circuitos ṁ·c_w·max(0, ambientMean − T_in)·(endH − startH)·3600/3.6e6.
+  - Pre-enfriamiento: precoolingPerDegM3·max(0, T_base − T_colocación)·Volumen.
+- **Violación relativa.** Por criterio: (T − lím)/lím para T máx y ΔT; (lím − I_cr)/lím para I_cr. violation = máximo de las tres, y governing = el criterio que da ese máximo. Cumple si violation ≤ 0.
+- **Orden.** Primero los que cumplen, por costo ascendente. Después los que no, por violación ascendente.
+- **Verificación.** Los verifyTop primeros que cumplen (o, si ninguno cumple, los 3 de menor violación) se re-evalúan con dx y dt del análisis, y quedan con verified = true. best = el más barato verificado que cumple. closest = el de menor violación si best es null. baseline = `sinEnfriamiento` con la malla fina.
+- **Recomendaciones** (texto):
+  - Si gobierna maxDifferential: aumentar el aislamiento de superficie o retrasar el retiro del encofrado. El enfriamiento interno reduce el núcleo, pero el diferencial depende de la superficie.
+  - Si gobierna maxTemperature: reducir la T de colocación, el contenido de cemento o usar adiciones, menor espaciamiento o agua más fría.
+  - Si gobierna crackIndex: aislamiento y control del diferencial.
+  - Si ningún candidato cumple, se indica cuál fue el más cercano y por cuánto.
+- **Ejecución.**
+  - Las funciones son puras en optimizer.ts: `enumerateCandidates`, `applyCandidate`, `evaluateCandidate(input, spec, mode: 'screen'|'verify')`, `candidateCost`, `rankCandidates`, `buildRecommendations`.
+  - El pool tiene N = clamp(hardwareConcurrency − 1, 1, 6) workers `optimizer.worker.ts`. Reporta progreso (evaluados/total) y permite cancelar.
+  - El cliente es `src/renderer/optimizerClient.ts`: `runOptimizer(input, handlers) → { cancel() }`, con handlers onProgress(done, total, candidate?), onResult(OptimizerResult) y onError.
+
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
 
@@ -173,5 +211,42 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 - **Colorear por condición** (activado por defecto antes del análisis): los triángulos del concreto se tiñen según el kind de su orientación. Encofrado: ocre/madera; metálico: gris acero; expuesta: gris concreto; concreto existente: gris oscuro; suelo: marrón; adiabática: blanco con rayado o tono azulado. Se muestra una leyenda pequeña.
 - **Termocuplas**: esferas pequeñas (tamaño visual mínimo legible) con color por rol y etiqueta sprite "TC-01", siempre visibles por encima del concreto transparente. Se activan con la casilla "Termocuplas". Al pasar el mouse se muestra un tooltip con etiqueta, rol, coordenadas y medidas. Con resultados, el tooltip incluye la T predicha en el snapshot actual.
 
+### 4.2 Etapas y optimizador en la UI
+- **Panel "7. Etapas de vaciado".**
+  - Selector de modo.
+  - En `capas`: altura de capa, intervalo y T, con botón "Generar capas" y tabla editable (nombre, zMin, zMax, hora, T).
+  - En `elementos`: tabla de cuerpos con etapa, hora y T.
+  - Aviso de duración insuficiente.
+- **Visor.**
+  - Con resultados, las celdas o capas no colocadas en el tiempo del snapshot no se dibujan como concreto: solo se muestra su contorno en alambre tenue. Para `capas` se usa el cuerpo recortado con dos planos de clipping por capa. Para `elementos`, el cuerpo completo según su etapa.
+  - Casilla "Colorear por etapa" con leyenda.
+  - El deslizador de tiempo muestra "Capa 2 colocada a las 48 h" cuando corresponde.
+- **Resultados.**
+  - Tabla de picos por etapa.
+  - Líneas verticales punteadas en las gráficas en cada colocación.
+- **Panel "8. Optimizador del enfriamiento".**
+  - Listas editables separadas por comas: espaciamientos, caudales, T de agua, modos, aislamiento y T de colocación.
+  - Costos unitarios, malla de cribado y número de candidatos a verificar.
+  - Estimación de número de corridas y tiempo.
+  - Botones Ejecutar / Cancelar, con barra de progreso.
+- **Resultados del optimizador.**
+  - Tarjeta del mejor diseño: parámetros, costo y criterios.
+  - Tabla ordenable con cumple / no cumple, criterio gobernante y la marca "verificado".
+  - Gráfica de dispersión longitud de tubería vs T máx, coloreada por cumple / no cumple.
+  - Botón "Aplicar este diseño", que escribe el candidato en el proyecto (enfriamiento, aislamiento y T de colocación).
+  - Recomendaciones.
+- **Reporte.**
+  - Sección "Etapas de vaciado": tabla y elevación SVG con las capas acotadas y la hora de colocación.
+  - Sección "Optimización del sistema de enfriamiento": rango explorado, modelo de costos con fórmulas en KaTeX, los 10 mejores candidatos, el diseño elegido y su justificación, y las recomendaciones.
+
 ## 5. Proyecto por defecto (demo)
 Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con encofrado de triplay 18 mm retirado a las 72 h; +z expuesta con manta R = 0.1 retirada a las 168 h; −z suelo (modelado). Termocuplas: autoPlace, profundidad 0.05 m, redundancia 2, separación de núcleos 10 m, esquina, fondo y agua activados. Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
+Etapas: modo `unico`, liftHeight 1.25 m, liftIntervalH 72 h. Optimizador:
+- spacings [0.75, 1.0, 1.25]
+- flows [15, 25, 40]
+- inletTemperatures [12, 18, 24]
+- circuitModes ['perLayer']
+- insulationOptions [0, 0.5]
+- placementTemperatures [25, 20]
+- costos: pipePerM 4, insulationPerM2 6, chillingPerKWh 0.05, precoolingPerDegM3 1.5
+- screeningDx 0.375, screeningDtH 1.0, verifyTop 3

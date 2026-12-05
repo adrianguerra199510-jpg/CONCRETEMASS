@@ -50,7 +50,14 @@ export interface VoxelGrid {
   mask: Uint8Array; // CELL_AIR | CELL_CONCRETE | CELL_SOIL
   /** Número de celdas de suelo añadidas debajo del concreto (0 si no hay suelo). */
   soilLayers: number;
+  /** Índice del cuerpo seleccionado que contiene cada celda (NO_BODY si no es concreto). */
+  bodyOf?: Uint16Array;
+  /** Índice de etapa de vaciado de cada celda de concreto (NO_STAGE si no es concreto). */
+  stageOf?: Uint8Array;
 }
+
+export const NO_BODY = 65535;
+export const NO_STAGE = 255;
 
 // ───────────────────────────── Materiales ─────────────────────────────
 
@@ -188,6 +195,8 @@ export interface PipeLayoutParams {
 export interface PipeCircuit {
   id: string;
   points: Vec3[];
+  /** Etapa a la que pertenece (0 si vaciado único). startH/endH del enfriamiento son relativos a su colocación. */
+  stage?: number;
 }
 
 // ───────────────────────────── Termocuplas ─────────────────────────────
@@ -219,6 +228,8 @@ export interface Sensor {
   set: number;
   /** Para sensores de agua. */
   circuitId?: string;
+  /** Etapa de vaciado a la que pertenece (0 si vaciado único). */
+  stage?: number;
 }
 
 export interface SensorSettings {
@@ -240,6 +251,92 @@ export interface SensorDimensions {
   fromMinY: number; // m desde la cara −Y
   fromBottom: number; // m sobre el fondo
   depthFromTop: number; // m bajo la cara superior
+}
+
+// ───────────────────────────── Etapas de vaciado ─────────────────────────────
+
+/** 'unico': un solo vaciado. 'capas': capas horizontales por cota. 'elementos': por elemento IFC/bloque. */
+export type StageMode = 'unico' | 'capas' | 'elementos';
+
+export interface PourStage {
+  id: string;
+  name: string; // 'Capa 1', 'Etapa 2 — Pedestal', ...
+  /** Hora de colocación desde t = 0 del análisis. */
+  placementTimeH: number;
+  placementTemperature: number; // °C
+  /** Solo 'capas': rango de cotas [zMin, zMax) en coordenadas del modelo. */
+  zMin?: number;
+  zMax?: number;
+  /** Solo 'elementos': ids de ConcreteBody de esta etapa. */
+  bodyIds?: string[];
+}
+
+export interface StageSettings {
+  mode: StageMode;
+  stages: PourStage[];
+  /** Solo 'capas': parámetros del generador de capas (para regenerar en la UI). */
+  liftHeight: number; // m
+  liftIntervalH: number; // h entre capas
+}
+
+// ───────────────────────────── Optimizador de enfriamiento ─────────────────────────────
+
+export interface OptimizerSettings {
+  spacings: number[]; // m (layerSpacing = spacing)
+  flows: number[]; // L/min por circuito
+  inletTemperatures: number[]; // °C
+  circuitModes: ('perLayer' | 'series')[];
+  /** R adicional de aislamiento en caras encofrado/expuesta, m²K/W (0 = ninguno). */
+  insulationOptions: number[];
+  /** Temperaturas de colocación a evaluar (pre-enfriamiento), °C. */
+  placementTemperatures: number[];
+  costs: {
+    pipePerM: number; // $/m de tubería instalada
+    insulationPerM2: number; // $/m² por aplicación de aislamiento (si R > 0)
+    chillingPerKWh: number; // $/kWh térmico de enfriar agua por debajo de la T ambiente media
+    precoolingPerDegM3: number; // $/(°C·m³) de reducir la T de colocación
+  };
+  /** Malla gruesa para el cribado. */
+  screeningDx: number;
+  screeningDtH: number;
+  /** Candidatos que se verifican con la malla del análisis. */
+  verifyTop: number;
+}
+
+export interface CandidateSpec {
+  spacing: number;
+  flowLpm: number;
+  inletTemperature: number;
+  circuitMode: 'perLayer' | 'series';
+  insulationR: number;
+  placementTemperature: number;
+}
+
+export interface OptimizerCandidate extends CandidateSpec {
+  id: string;
+  pipeLength: number; // m
+  nCircuits: number;
+  Tmax: number;
+  dTmax: number;
+  IcrMin: number;
+  pass: boolean;
+  /** Criterio que gobierna (el de mayor violación relativa, o el más cercano al límite si cumple). */
+  governing: 'maxTemperature' | 'maxDifferential' | 'crackIndex';
+  /** Violación relativa máxima (≤ 0 si cumple). */
+  violation: number;
+  cost: number;
+  costBreakdown: { pipe: number; insulation: number; chilling: number; precooling: number };
+  verified: boolean; // evaluado con la malla fina
+}
+
+export interface OptimizerResult {
+  candidates: OptimizerCandidate[];
+  best: OptimizerCandidate | null; // el de menor costo que cumple (verificado)
+  closest: OptimizerCandidate | null; // si ninguno cumple: el de menor violación
+  baseline: { Tmax: number; dTmax: number; IcrMin: number }; // sin enfriamiento, malla fina
+  evaluations: number;
+  elapsedS: number;
+  recommendations: string[]; // texto en español
 }
 
 // ───────────────────────────── Análisis ─────────────────────────────
@@ -271,6 +368,8 @@ export interface ProjectInput {
   criteria: Criteria;
   sensors: Sensor[];
   sensorSettings: SensorSettings;
+  stages: StageSettings;
+  optimizer: OptimizerSettings;
 }
 
 export type ScenarioId = 'sinEnfriamiento' | 'conEnfriamiento';
@@ -318,6 +417,8 @@ export interface ScenarioResult {
   peak: { temperature: number; timeH: number; cell: Vec3 };
   maxDifferential: { value: number; timeH: number };
   checks: CriteriaCheck[];
+  /** Pico por etapa de vaciado. */
+  stagePeaks: { stage: number; name: string; temperature: number; timeH: number }[];
   /** Temperatura predicha en cada termocupla, una muestra por paso (mismo eje que series.timeH). */
   sensorSeries: { sensorId: string; temperature: number[] }[];
   /** Valores intermedios para el reporte (ΔTad, αu, Hu, Re, hi, R', etc.). */
@@ -368,5 +469,15 @@ export type PlaceSensorsFn = (
   settings: SensorSettings,
 ) => Sensor[];
 export type SensorDimensionsFn = (position: Vec3, concreteBox: BBox) => SensorDimensions;
+// src/core/stages.ts
+export type MakeLiftStagesFn = (
+  zMin: number,
+  zMax: number,
+  liftHeight: number,
+  liftIntervalH: number,
+  placementTemperature: number,
+) => PourStage[];
+/** Asigna grid.stageOf según input.stages (y grid.bodyOf para 'elementos'). Devuelve los stages efectivos ordenados. */
+export type AssignStagesFn = (grid: VoxelGrid, bodies: ConcreteBody[], input: ProjectInput) => PourStage[];
 // src/core/box.ts
 export type MakeBoxFn = (name: string, size: Vec3, origin?: Vec3) => ConcreteBody;
