@@ -105,14 +105,43 @@ export interface Climate {
   placementHour: number;
 }
 
-/** Condición en una cara del volumen (aplica a todas las caras expuestas con esa orientación). */
+/** Tipo de condición de una cara (se asigna con clic derecho en el visor o en el panel). */
+export type FaceKind =
+  | 'encofrado' // encofrado (+ aislamiento opcional) hasta su retiro; luego queda expuesta
+  | 'expuesta' // concreto al aire (con manta de curado opcional)
+  | 'concretoExistente' // contacto con concreto ya vaciado a contactTemperature
+  | 'suelo' // contacto con suelo/roca no modelado a contactTemperature
+  | 'adiabatica'; // sin flujo (simetría)
+
+export type FormworkMaterial = 'triplay18' | 'madera25' | 'metalico' | 'personalizado';
+
+/** Resistencia térmica típica del encofrado, m²K/W (k_madera ≈ 0.13 W/mK; acero ≈ 0). */
+export const FORMWORK_PRESETS: Record<Exclude<FormworkMaterial, 'personalizado'>, { label: string; R: number }> = {
+  triplay18: { label: 'Triplay 18 mm', R: 0.14 },
+  madera25: { label: 'Madera 25 mm', R: 0.19 },
+  metalico: { label: 'Metálico', R: 0.0003 },
+};
+
+/** Espesores equivalentes para contactos no modelados (ver ARQUITECTURA §3.3). */
+export const CONTACT_LENGTH_CONCRETE = 0.5; // m
+export const CONTACT_LENGTH_SOIL = 1.0; // m
+
+/** Condición en una cara del volumen (aplica a todas las caras con esa orientación). */
 export interface FaceBC {
   face: FaceId;
-  type: 'ambient' | 'adiabatic';
-  /** Resistencia térmica de encofrado + aislamiento, m²K/W (0 = expuesto). */
+  kind: FaceKind;
+  /** Solo 'encofrado'. */
+  formworkMaterial: FormworkMaterial;
+  /** R del encofrado, m²K/W (= preset, o valor del usuario si 'personalizado'). */
   formworkR: number;
-  /** Hora de retiro del encofrado/aislamiento (después pasa a R=0). Infinity = nunca. */
+  /** Hora de retiro del encofrado. Infinity = nunca. */
   formworkRemovalH: number;
+  /** R de aislamiento / manta de curado, m²K/W (encofrado o expuesta). 0 = sin aislamiento. */
+  insulationR: number;
+  /** Hora de retiro del aislamiento. Infinity = nunca. */
+  insulationRemovalH: number;
+  /** Temperatura del medio en contacto ('concretoExistente' | 'suelo'), °C. */
+  contactTemperature: number;
 }
 
 // ───────────────────────────── Enfriamiento ─────────────────────────────
@@ -161,6 +190,58 @@ export interface PipeCircuit {
   points: Vec3[];
 }
 
+// ───────────────────────────── Termocuplas ─────────────────────────────
+
+export type SensorRole =
+  | 'nucleo'
+  | 'superficieSuperior'
+  | 'superficieLateral'
+  | 'fondo'
+  | 'esquina'
+  | 'ambiente'
+  | 'aguaEntrada'
+  | 'aguaSalida';
+
+export interface Sensor {
+  id: string;
+  /** Etiqueta de obra: 'TC-01', 'TC-02', ... */
+  label: string;
+  role: SensorRole;
+  /** Coordenadas del modelo, m. */
+  position: Vec3;
+  /** Número de termocuplas en ese punto (redundancia). */
+  redundancy: number;
+  /** true = ubicada automáticamente; false = editada por el usuario. */
+  auto: boolean;
+  /** Descripción para el reporte, p.ej. 'Núcleo — punto más alejado de superficies con pérdida'. */
+  description: string;
+  /** Grupo (set) al que pertenece: 1, 2, ... (un set por núcleo). */
+  set: number;
+  /** Para sensores de agua. */
+  circuitId?: string;
+}
+
+export interface SensorSettings {
+  autoPlace: boolean;
+  /** Profundidad de los sensores de superficie, m (≈0.05). */
+  surfaceDepth: number;
+  /** Termocuplas por punto (≈2). */
+  redundancy: number;
+  /** Separación máxima entre sets de núcleo a lo largo del eje largo, m (≈10). */
+  maxCoreSpacing: number;
+  includeCorner: boolean;
+  includeBottom: boolean;
+  includeWater: boolean;
+}
+
+/** Medidas de ubicación para el reporte (referidas al bbox del concreto). */
+export interface SensorDimensions {
+  fromMinX: number; // m desde la cara −X
+  fromMinY: number; // m desde la cara −Y
+  fromBottom: number; // m sobre el fondo
+  depthFromTop: number; // m bajo la cara superior
+}
+
 // ───────────────────────────── Análisis ─────────────────────────────
 
 export interface AnalysisSettings {
@@ -188,6 +269,8 @@ export interface ProjectInput {
   cooling: CoolingDesign;
   settings: AnalysisSettings;
   criteria: Criteria;
+  sensors: Sensor[];
+  sensorSettings: SensorSettings;
 }
 
 export type ScenarioId = 'sinEnfriamiento' | 'conEnfriamiento';
@@ -235,6 +318,8 @@ export interface ScenarioResult {
   peak: { temperature: number; timeH: number; cell: Vec3 };
   maxDifferential: { value: number; timeH: number };
   checks: CriteriaCheck[];
+  /** Temperatura predicha en cada termocupla, una muestra por paso (mismo eje que series.timeH). */
+  sensorSeries: { sensorId: string; temperature: number[] }[];
   /** Valores intermedios para el reporte (ΔTad, αu, Hu, Re, hi, R', etc.). */
   calcLog: CalcEntry[];
 }
@@ -275,5 +360,13 @@ export type RunScenarioFn = (
 ) => ScenarioResult;
 // src/ifc/importIfc.ts
 export type ImportIfcFn = (data: Uint8Array, wasmPath: string) => Promise<ConcreteBody[]>;
+// src/core/sensors.ts
+export type PlaceSensorsFn = (
+  grid: VoxelGrid,
+  faces: FaceBC[],
+  circuits: PipeCircuit[],
+  settings: SensorSettings,
+) => Sensor[];
+export type SensorDimensionsFn = (position: Vec3, concreteBox: BBox) => SensorDimensions;
 // src/core/box.ts
 export type MakeBoxFn = (name: string, size: Vec3, origin?: Vec3) => ConcreteBody;

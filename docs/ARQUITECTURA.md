@@ -55,6 +55,22 @@ Euler implícito (θ = 1), paso `dtH`. Por celda P:
 - Suelo: celdas de suelo con propiedades SoilProps; la cara inferior del dominio de suelo tiene T fija = deepTemperature (G = A·k/(dx/2)). Las caras laterales del suelo que tocan el borde de la malla son adiabáticas; las caras superiores del suelo que tocan aire usan la BC de '+z'.
 - La T inicial del suelo es deepTemperature y la del concreto es placementTemperature.
 
+### 3.3b Tipos de cara (FaceKind) — reemplaza `ambient/adiabatic`
+Para la cara de una celda activa que toca aire o el borde de la malla, con orientación f y FaceBC = faces[f]:
+
+| kind | Conductancia G_bc | T externa | Sol |
+|---|---|---|---|
+| `encofrado` | A / (dx/(2k) + R(t) + 1/h), donde R(t) = formworkR·[t < formworkRemovalH] + insulationR·[t < insulationRemovalH] | T_amb(t) | solo si R(t) = 0 y f = '+z' |
+| `expuesta` | A / (dx/(2k) + insulationR·[t < insulationRemovalH] + 1/h) | T_amb(t) | si la R es 0 y f = '+z' |
+| `concretoExistente` | A / (dx/(2k) + L_c/k_concreto), L_c = 0.5 m | contactTemperature | no |
+| `suelo` | A / (dx/(2k) + L_s/k_suelo), L_s = 1.0 m | contactTemperature | no |
+| `adiabatica` | 0 | — | no |
+
+- Si soil.enabled, las celdas de suelo modeladas tienen prioridad: una cara de concreto que toca una celda de suelo es conducción interna, no un contorno.
+- Presets de encofrado: `FORMWORK_PRESETS` en types.ts.
+- Un encofrado retirado se comporta como `expuesta`.
+- Migración de proyectos antiguos: `type: 'adiabatic'` → `adiabatica`. `type: 'ambient'` con R > 0 → `encofrado` personalizado. `type: 'ambient'` con R = 0 → `expuesta`.
+
 ### 3.4 Tuberías de enfriamiento (solo en el escenario `conEnfriamiento` y entre startH y endH)
 Agua: ρ_w = 998 kg/m³, c_w = 4186 J/(kg·K), μ = 1.0e-3 Pa·s, k_w = 0.60 W/(m·K), Pr = c_w·μ/k_w.
 - ṁ = ρ_w·Q (Q = flowLpm/60000 m³/s). Re = 4ṁ/(π·D_i·μ).
@@ -84,6 +100,24 @@ Agua: ρ_w = 998 kg/m³, c_w = 4186 J/(kg·K), μ = 1.0e-3 Pa·s, k_w = 0.60 W/(
 
 ### 3.7 calcLog (memoria de cálculo), mínimo
 Composición (C_c, w/cm, p's), α_u, H_u, Q_∞ = H_u·C_c·α_u, ΔT_ad, T_0 + ΔT_ad, ecuación de edad equivalente, ecuación de α(t_e), h por velocidad de viento, U efectivo de cada cara, ṁ, Re, Pr, Nu y la correlación usada, h_i, cada término de R', longitud total de tubería, T_máx, diferencial, f_t, E_eff, σ_t, I_cr en el instante crítico, y cada criterio con cumple / no cumple. Cada entrada lleva fórmula LaTeX, sustitución numérica LaTeX, resultado, unidad y referencia.
+
+### 3.8 Ubicación automática de termocuplas (`src/core/sensors.ts`)
+Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT). Se instrumentan el punto más caliente (núcleo) y las superficies más frías cercanas para medir el diferencial, con redundancia.
+
+1. **Campo de distancia.** Se calcula la distancia euclidiana 3D (EDT exacta separable, Felzenszwalb) desde cada celda de concreto a la cara de pérdida de calor más cercana, es decir, una cara que toca aire/borde con kind ≠ `adiabatica`, o una cara `concretoExistente`/`suelo`. Las celdas de suelo modeladas cuentan como pérdida reducida: su distancia se pondera ×2 (penetran menos el calor).
+2. **Sets de núcleo.** Sea L la dimensión horizontal mayor del concreto. Se usan n = max(1, ceil(L / maxCoreSpacing)) franjas iguales a lo largo de ese eje. En cada franja, el núcleo es la celda de concreto con la distancia máxima. En empate, gana la más cercana al centroide de la franja. Posición = centro de la celda.
+3. **Por cada set:**
+   - `superficieSuperior`: misma (x, y) que el núcleo, a surfaceDepth bajo la cara superior del concreto en esa columna.
+   - `superficieLateral`: a la cota z del núcleo, buscando en ±x/±y la cara vertical de pérdida más cercana; queda a surfaceDepth hacia adentro de esa cara.
+   - `fondo` (si includeBottom): misma (x, y), a surfaceDepth sobre la cara inferior del concreto.
+4. **`esquina`** (si includeCorner; uno por vaciado): arista vertical superior del bbox del concreto donde la suma de R de las dos caras laterales en t = 0 es mínima (la más expuesta). En empate, la esquina (−x, −y). Queda a surfaceDepth de cada una de las tres caras. Si ese punto no es concreto, se toma la celda de concreto más cercana.
+5. **`ambiente`**: 1.0 m fuera del centro de la cara −y, a la cota superior del concreto. Se registra T_amb.
+6. **Agua** (si includeWater y hay circuitos): `aguaEntrada` en el primer punto de cada circuito y `aguaSalida` en el último.
+7. **Etiquetas** TC-01, TC-02, ... ordenadas por set (núcleo, sup. superior, sup. lateral, fondo), luego esquina, ambiente y agua. redundancy = settings.redundancy (agua y ambiente = 1).
+8. **Posiciones exactas.** Las caras se toman de los límites de celda (con dx alineado al bbox coinciden con la geometría). Las coordenadas se redondean a mm.
+9. **Medidas para el reporte** (`sensorDimensions`): distancias a las caras −X y −Y del bbox del concreto, altura sobre el fondo y profundidad bajo la cara superior.
+10. **Registro en el análisis.** En cada paso se interpola trilinealmente la T de las celdas activas en la posición de cada sensor; si el punto cae en aire, se usa la celda activa más cercana. Para `ambiente` se usa T_amb(t); para agua, la T de entrada o salida del circuito (NaN si está inactivo).
+11. **Verificación de representatividad** (calcLog, sección 'Termocuplas'): |T_máx(sensor de núcleo) − T_máx global| ≤ 2 °C → el sensor es representativo; si no, se recomienda reubicarlo y se informa la celda del pico.
 
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
@@ -126,5 +160,16 @@ interface ViewerPanelProps {
 ```
 La barra de herramientas superpuesta del visor contiene opacidad del concreto, las 3 secciones (casilla + deslizador + invertir), las vistas, alambre y la leyenda. El rango de colores es min/max sobre todos los snapshots del resultado.
 
+### 4.1 Clic derecho en una cara y termocuplas en el visor
+- **Clic derecho** sobre el concreto: el raycast toma la normal del triángulo y la convierte en FaceId según su eje dominante. Aparece un menú contextual flotante junto al cursor.
+  - Título: "Cara +Z (superior)".
+  - Opciones: Encofrado / Expuesta / Concreto existente / Suelo / Adiabática.
+  - Si es Encofrado: material (Triplay 18 mm, Madera 25 mm, Metálico, Personalizado con R), aislamiento R y horas de retiro de encofrado y aislamiento.
+  - Si es Expuesta: manta R y su retiro. Si es contacto: T de contacto.
+  - Botones Aplicar / Cancelar. Mientras el menú está abierto, la cara queda resaltada.
+  - Nota visible en el menú: "Aplica a todas las caras con esta orientación".
+- **Colorear por condición** (activado por defecto antes del análisis): los triángulos del concreto se tiñen según el kind de su orientación. Encofrado: ocre/madera; metálico: gris acero; expuesta: gris concreto; concreto existente: gris oscuro; suelo: marrón; adiabática: blanco con rayado o tono azulado. Se muestra una leyenda pequeña.
+- **Termocuplas**: esferas pequeñas (tamaño visual mínimo legible) con color por rol y etiqueta sprite "TC-01", siempre visibles por encima del concreto transparente. Se activan con la casilla "Termocuplas". Al pasar el mouse se muestra un tooltip con etiqueta, rol, coordenadas y medidas. Con resultados, el tooltip incluye la T predicha en el snapshot actual.
+
 ## 5. Proyecto por defecto (demo)
-Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con triplay R = 0.1 retirado a las 72 h; +z expuesta con R = 0.1 (mantas). Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
+Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con encofrado de triplay 18 mm retirado a las 72 h; +z expuesta con manta R = 0.1 retirada a las 168 h; −z suelo (modelado). Termocuplas: autoPlace, profundidad 0.05 m, redundancia 2, separación de núcleos 10 m, esquina, fondo y agua activados. Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
