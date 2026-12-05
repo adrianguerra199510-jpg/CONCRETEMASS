@@ -15,6 +15,8 @@ import {
   type RunScenarioFn,
   type ScenarioResult,
   type Snapshot,
+  type StressResult,
+  type StressSettings,
   type TimeSeries,
   type VoxelGrid,
 } from '../shared/types';
@@ -29,6 +31,10 @@ import {
   Hu,
   mixFractions,
 } from './hydration';
+import {
+  betaBs, betaDs, betaRH, betaS1, concreteProps, crackProbability, defaultStressSettings, epsCbs0, epsCds0, fcm, JCI_P_A, JCI_P_B, SHRINKAGE_CLASS, StressRun,
+  type StressLogInfo,
+} from './mechanical';
 import { pipeHydraulics, PipeNetwork, waterProps } from './pipes';
 import { assignStages, stageBBox, stageVolumes } from './stages';
 import { FACE_ORDER, ThermalSolver } from './thermal';
@@ -120,6 +126,10 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   const useCooling = scenario === 'conEnfriamiento' && cooling.enabled && circuits.length > 0;
   const usedCircuits: PipeCircuit[] = scenario === 'conEnfriamiento' ? circuits : [];
   const solver = new ThermalSolver(input, grid, stages);
+  // Esfuerzos FEM (ARQUITECTURA 3.11): un paso mecánico cada everyH, acoplamiento térmico → mecánico en un solo sentido.
+  const stressSettings: StressSettings = input.stress ?? { ...defaultStressSettings(), enabled: false };
+  const stressRun = stressSettings.enabled && grid.nx > 0 ? new StressRun(input, grid, stressSettings, input.sensors ?? []) : null;
+  const mStride = Math.max(1, Math.round(stressSettings.everyH / settings.dtH));
   const hyd = useCooling ? pipeHydraulics(cooling.pipe, cooling.flowLpm, grid.dx, mix.conductivity) : null;
   // Una red por etapa con circuitos; circuito -> (grupo, índice local).
   const groups: StageNet[] = [];
@@ -306,6 +316,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   };
 
   sample(0, 0);
+  stressRun?.record(0, solver);
   for (let i = 1; i <= nSteps; i++) {
     const t0 = (i - 1) * dtH;
     const t1 = i * dtH;
@@ -337,6 +348,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
       g.lastRev = g.rev;
     }
     sample(t1, i);
+    if (stressRun && (i % mStride === 0 || i === nSteps)) stressRun.record(t1, solver);
     if (onProgress) {
       const pct = Math.floor((i / nSteps) * 100);
       if (pct !== lastPct) {
@@ -362,14 +374,30 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   }
   const crit = iMin >= 0 ? iMin : series.timeH.length - 1;
   const IcrMin = iMin >= 0 ? series.crackIndex[iMin] : 99;
-  const checks = buildChecks(criteria, {
-    Tmax: peakT,
-    tTmax: peakTime,
-    dTmax: maxDiff,
-    tDTmax: maxDiffTime,
-    Icr: IcrMin,
-    tIcr: series.timeH[crit],
-  });
+  const stressOut = stressRun ? stressRun.finalize(snapshots.map((sn) => sn.timeH)) : null;
+  const checks = buildChecks(
+    criteria,
+    {
+      Tmax: peakT,
+      tTmax: peakTime,
+      dTmax: maxDiff,
+      tDTmax: maxDiffTime,
+      Icr: IcrMin,
+      tIcr: series.timeH[crit],
+    },
+    stressOut ? { Icr: stressOut.result.critical.crackIndex, tIcr: stressOut.result.critical.timeH } : undefined,
+  );
+
+  const cwRes = stressOut?.result.crackWidth;
+  if (cwRes && cwRes.zones.length > 0) {
+    let worst = cwRes.zones[0];
+    for (const z of cwRes.zones) if (Number.isNaN(z.wk) || z.wk > (Number.isNaN(worst.wk) ? Infinity : worst.wk)) worst = z;
+    const anyNaN = cwRes.zones.some((z) => Number.isNaN(z.wk));
+    checks.push({
+      id: 'crackWidth', label: 'Ancho de fisura estimado w_k (CIRIA C660 / EN 1992-1-1)', value: anyNaN ? NaN : worst.wk,
+      limit: worst.wLimit, pass: cwRes.zones.every((z) => z.pass), atTimeH: worst.timeH,
+    });
+  }
 
   // Pico por etapa: con una sola etapa coincide con el pico global.
   if (nStages === 1) {
@@ -397,6 +425,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     sensors,
     sensorSeries,
     peakCell: peak.cell,
+    stress: stressOut ? { result: stressOut.result, info: stressOut.info, settings: stressSettings } : null,
   });
 
   return {
@@ -408,6 +437,7 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     peak,
     maxDifferential: { value: maxDiff, timeH: maxDiffTime },
     checks,
+    ...(stressOut ? { stress: stressOut.result } : {}),
     stagePeaks,
     sensorSeries,
     calcLog,
@@ -428,6 +458,7 @@ interface LogCtx {
   sensors: Sensor[];
   sensorSeries: ScenarioResult['sensorSeries'];
   peakCell: [number, number, number];
+  stress: { result: StressResult; info: StressLogInfo; settings: StressSettings } | null;
 }
 
 function buildCalcLog(
@@ -589,9 +620,130 @@ function buildCalcLog(
   add('Criterios', 'Esfuerzo térmico σ_t en el instante crítico', '\\sigma_t = K_r\\,E_{eff}\\,\\alpha\\,\\Delta T', `\\sigma_t = ${t(K_RESTRAINT)}\\cdot${t(ci.Eeff)}\\cdot${t(mix.alphaThermal)}\\cdot${t(dT)}`, ci.sigma, 'MPa', 'ACI 207.2R (simplificación, K_r = 0.5)');
   add('Criterios', 'Índice de fisuración en el instante crítico', 'I_{cr} = \\dfrac{f_t}{\\sigma_t}', `I_{cr} = \\dfrac{${t(ci.ft)}}{${t(ci.sigma)}}`, ci.Icr, '–', 'JCI (simplificación)');
   for (const c of ctx.checks) {
-    const isMin = c.id === 'crackIndex';
-    add('Criterios', `${c.label}: ${c.pass ? 'cumple' : 'no cumple'}`, isMin ? 'I_{cr,min} \\ge I_{lim}' : c.id === 'maxTemperature' ? 'T_{max} \\le T_{lim}' : '\\Delta T_{max} \\le \\Delta T_{lim}',
-      `${t(c.value)} ${isMin ? '\\ge' : '\\le'} ${t(c.limit)}`, c.value, c.id === 'maxTemperature' ? '°C' : c.id === 'maxDifferential' ? 'K' : '–', 'ACI 301 / JCI', c.pass);
+    const isMin = c.id === 'crackIndex' || c.id === 'crackIndexFEM';
+    const isWk = c.id === 'crackWidth';
+    add('Criterios', `${c.label}: ${c.pass ? 'cumple' : 'no cumple'}`, isMin ? 'I_{cr,min} \\ge I_{lim}' : isWk ? 'w_{k} \\le w_{lim}' : c.id === 'maxTemperature' ? 'T_{max} \\le T_{lim}' : '\\Delta T_{max} \\le \\Delta T_{lim}',
+      `${t(c.value)} ${isMin ? '\\ge' : '\\le'} ${t(c.limit)}`, c.value, c.id === 'maxTemperature' ? '°C' : c.id === 'maxDifferential' ? 'K' : isWk ? 'mm' : '–', isWk ? 'CIRIA C660 / EN 1992-1-1' : 'ACI 301 / JCI', c.pass);
+  }
+  // ── Esfuerzos (ARQUITECTURA 3.11) ──
+  if (ctx.stress) {
+    const { result: sr, info, settings: ss } = ctx.stress;
+    const cr = sr.critical;
+    const te = info.teDaysCritical;
+    const cp = concreteProps(te, mix, ss);
+    const JCI = 'JCI (2016), Guidelines for Control of Cracking of Mass Concrete; ARQUITECTURA 3.11';
+    const E28 = 4700 * Math.sqrt(mix.fc28);
+    add('Esfuerzos', `Resistencia a compresión f_c en el punto crítico (t_e = ${t(te)} d, t = ${t(cr.timeH)} h)`, 'f_c = \\dfrac{f_{c28}\\,t_e}{4+0.85\\,t_e}',
+      `f_c = \\dfrac{${t(mix.fc28)}\\cdot${t(te)}}{4+0.85\\cdot${t(te)}}`, cp.fc, 'MPa', 'ACI 209R');
+    add('Esfuerzos', 'Módulo de elasticidad E (mínimo 0.01·E_28)', 'E = \\max\\left(4700\\sqrt{f_c},\\ 0.01\\,E_{28}\\right)',
+      `E = \\max\\left(4700\\sqrt{${t(cp.fc)}},\\ 0.01\\cdot${t(E28)}\\right)`, cp.E, 'MPa', 'ACI 318; ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Resistencia a tracción f_t', 'f_t = 0.33\\sqrt{f_c}', `f_t = 0.33\\sqrt{${t(cp.fc)}}`, cp.ft, 'MPa', 'ACI 318 / ACI 207.2R');
+    add('Esfuerzos', `Factor de reducción por fluencia temprana ψ (t_e = ${t(te)} d)`,
+      '\\psi = \\begin{cases}\\psi_{e} & t_e \\le t_1\\\\ \\psi_{e} + (\\psi_{l}-\\psi_{e})\\dfrac{t_e-t_1}{t_2-t_1} & t_1 < t_e < t_2\\\\ \\psi_{l} & t_e \\ge t_2\\end{cases}',
+      `\\psi_e = ${t(ss.psiEarly)},\\ \\psi_l = ${t(ss.psiLate)},\\ t_1 = ${t(ss.psiT1)}\\ \\text{d},\\ t_2 = ${t(ss.psiT2)}\\ \\text{d}\\ \\Rightarrow\\ \\psi = ${t(cp.psi)}`, cp.psi, '–', JCI);
+    add('Esfuerzos', 'Módulo efectivo E_ef = ψ·E', 'E_{ef} = \\psi\\,E', `E_{ef} = ${t(cp.psi)}\\cdot${t(cp.E)}`, cp.Eef, 'MPa', JCI);
+    add('Esfuerzos', 'Ecuación de equilibrio incremental por paso mecánico (hexaedros trilineales de 8 nodos)',
+      'K(t_i)\\,\\Delta u = \\sum_e \\int_{V_e} B^{T} D_e\\,\\Delta\\varepsilon_{th,e}\\,dV,\\quad \\Delta\\varepsilon_{th,e} = \\alpha\\,\\Delta T_e\\,[1\\ 1\\ 1\\ 0\\ 0\\ 0]^{T}',
+      `\\alpha = ${t(mix.alphaThermal)}\\ \\text{K}^{-1},\\ \\nu_c = ${t(ss.poissonConcrete)},\\ E_{suelo} = ${t(ss.soilE)}\\ \\text{MPa},\\ \\nu_s = ${t(ss.soilPoisson)}`,
+      sr.solverStats.elements, 'elementos', 'Zienkiewicz & Taylor; ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Incremento de esfuerzo en el centro del elemento (acumulado en el tiempo)', '\\Delta\\sigma_e = D_e\\left(\\bar B\\,\\Delta u_e - \\Delta\\varepsilon_{th,e}\\right),\\quad \\sigma_e \\leftarrow \\sigma_e + \\Delta\\sigma_e',
+      `\\text{elementos nuevos: }\\sigma_e = 0\\ (\\alpha \\ge ${t(0.05)})`, 0, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', `Esfuerzo principal máximo σ₁ en el punto crítico (t = ${t(cr.timeH)} h, zona ${cr.zone})`, '\\sigma_1 = \\lambda_{max}(\\sigma)',
+      `\\sigma_1 = ${t(cr.sigma1)}\\ \\text{MPa}`, cr.sigma1, 'MPa', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Índice de fisuración FEM en el punto crítico', 'I_{cr} = \\dfrac{f_t}{\\sigma_1}', `I_{cr} = \\dfrac{${t(cr.ft)}}{${t(cr.sigma1)}}`, cr.crackIndex, '–', JCI);
+    add('Esfuerzos', 'Probabilidad de fisuración (JCI; verificar coeficientes antes de publicar)', 'P = 1 - \\exp\\left[-\\left(\\dfrac{I_{cr}}{0.92}\\right)^{-4.29}\\right]',
+      `P = 1 - \\exp\\left[-\\left(\\dfrac{${t(cr.crackIndex)}}{${t(JCI_P_A)}}\\right)^{-${t(JCI_P_B)}}\\right]`, crackProbability(cr.crackIndex), '–', JCI);
+    add('Esfuerzos', 'Fracción de volumen de concreto con mín I_cr < criterio', 'f_{riesgo} = \\dfrac{V(I_{cr,min} < I_{lim})}{V_{concreto}}',
+      `f_{riesgo} = ${t(sr.riskVolumeFraction)}\\ (I_{lim} = ${t(input.criteria.minCrackIndex)})`, sr.riskVolumeFraction, '–', 'ARQUITECTURA 3.11');
+    const rs = info.restraint;
+    add('Esfuerzos', `Restricciones: base del suelo empotrada y laterales deslizantes; ${rs.existingFaces} cara(s) de elemento en concreto existente empotradas; ${rs.springNodes} nodo(s) con resortes de balasto (normal k = k_s·A_trib, tangencial 0.5k)${rs.minimal321 ? '; sin restricciones: apoyos mínimos 3-2-1' : ''}`,
+      'k_n = k_s\\,A_{trib},\\quad k_t = 0.5\\,k_n', `k_s = ${t(ss.subgradeModulus)}\\ \\text{MPa/m},\\ A_{trib} = \\dfrac{(${t(info.size)})^{2}}{4}`, rs.fixedDofs, 'gdl fijados', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', `Solución: agrupación ${info.coarsen}×${info.coarsen}×${info.coarsen} celdas (elemento de ${t(info.size)} m), ${sr.solverStats.elements} elementos máx., ${sr.solverStats.steps} pasos, PCG con Jacobi por bloques 3×3 (tol. 1e-6): iteraciones medias`,
+      '\\bar n_{it} = \\dfrac{1}{N_{pasos}}\\sum_i n_{it,i}', `\\bar n_{it} = ${t(sr.solverStats.avgIterations)}\\ (${t(sr.solverStats.elapsedS)}\\ \\text{s})`, sr.solverStats.avgIterations, 'iter', 'ARQUITECTURA 3.11');
+    for (const w of info.warnings) add('Esfuerzos', `Advertencia: ${w}`, '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Hipótesis: peso propio y retracción no se consideran; acoplamiento térmico → mecánico en un solo sentido', '\\text{—}', '\\text{—}', 0, '', 'ARQUITECTURA 3.11');
+    add('Esfuerzos', 'Niveles de I_cr (JCI): ≥ 1.75 prevenir fisuras (alta exigencia); ≥ 1.45 prevenir fisuración; ≥ 1.0 limitar el ancho de fisura',
+      'I_{cr} \\ge 1.75,\\ 1.45,\\ 1.0', `I_{cr,min} = ${t(cr.crackIndex)}`, cr.crackIndex, '–', JCI,
+      cr.crackIndex >= input.criteria.minCrackIndex);
+  }
+  // ── Retracción (ARQUITECTURA 3.12) ──
+  if (ctx.stress) {
+    const { result: sr, info, settings: ss } = ctx.stress;
+    const MC = 'fib Model Code 2010, §5.1.9.4.4';
+    const kk = sr.series.timeH.findIndex((x) => Math.abs(x - sr.critical.timeH) < 1e-9);
+    const last = sr.series.timeH.length - 1;
+    const at = (a: number[], i: number) => (i >= 0 && i < a.length ? a[i] : 0);
+    const fm = fcm(mix);
+    const te = info.teDaysCritical;
+    const cls = SHRINKAGE_CLASS[ss.cementClass];
+    add('Retracción', `Resistencia media f_cm (clase de cemento ${ss.cementClass}; autógena ${ss.includeAutogenous ? 'incluida' : 'no incluida'}, secado ${ss.includeDrying ? 'incluido' : 'no incluido'})`,
+      'f_{cm} = f_{c28} + 8', `f_{cm} = ${t(mix.fc28)} + 8`, fm, 'MPa', MC);
+    if (ss.includeAutogenous) {
+      const e0 = epsCbs0(mix, ss);
+      add('Retracción', 'Retracción autógena básica final ε_cbs0', '\\varepsilon_{cbs0} = -\\alpha_{bs}\\left[\\dfrac{0.1 f_{cm}}{6 + 0.1 f_{cm}}\\right]^{2.5}\\times10^{-6}',
+        `\\varepsilon_{cbs0} = -${t(cls.alphaBs)}\\left[\\dfrac{0.1\\cdot${t(fm)}}{6 + 0.1\\cdot${t(fm)}}\\right]^{2.5}\\times10^{-6}`, e0, '–', MC);
+      add('Retracción', `Función de desarrollo β_bs en el punto crítico (t_e = ${t(te)} d)`, '\\beta_{bs}(t_e) = 1 - \\exp\\left(-0.2\\sqrt{t_e}\\right)',
+        `\\beta_{bs} = 1 - \\exp\\left(-0.2\\sqrt{${t(te)}}\\right)`, betaBs(te), '–', MC);
+      add('Retracción', 'Retracción autógena acumulada ε_cbs en el punto crítico', '\\varepsilon_{cbs} = f_{as}\\sum_i \\varepsilon_{cbs0}\\,\\Delta\\beta_{bs,i}',
+        `f_{as} = ${t(ss.autogenousFactor)},\\ \\varepsilon_{cbs} = ${t(at(sr.series.autogenousStrainCritical, kk))}\\ \\mu\\varepsilon`, at(sr.series.autogenousStrainCritical, kk), 'µm/m', MC);
+      add('Retracción', `Retracción autógena acumulada en el punto crítico a t = ${t(sr.series.timeH[last] ?? 0)} h y promedio final del concreto`, '\\varepsilon_{cbs}(t_{final})',
+        `\\varepsilon_{cbs} = ${t(at(sr.series.autogenousStrainCritical, last))}\\ \\mu\\varepsilon;\\ \\bar\\varepsilon_{cbs} = ${t(sr.shrinkageSummary.autogenousFinal)}\\ \\mu\\varepsilon`, sr.shrinkageSummary.autogenousFinal, 'µm/m', MC);
+    }
+    if (ss.includeDrying) {
+      const e0 = epsCds0(mix, ss);
+      const hMm = info.crit && info.crit.nDry > 0 ? ((2 * info.size) / info.crit.nDry) * 1000 : 0;
+      add('Retracción', 'Retracción por secado básica ε_cds0 (α_ds2 con f_cm en MPa)', '\\varepsilon_{cds0} = (220 + 110\\,\\alpha_{ds1})\\exp(-\\alpha_{ds2} f_{cm})\\times10^{-6}',
+        `\\varepsilon_{cds0} = (220 + 110\\cdot${t(cls.alphaDs1)})\\exp(-${t(cls.alphaDs2)}\\cdot${t(fm)})\\times10^{-6}`, e0, '–', MC);
+      add('Retracción', 'Coeficiente β_s1', '\\beta_{s1} = \\min\\left[\\left(\\dfrac{35}{f_{cm}}\\right)^{0.1},\\ 1\\right]', `\\beta_{s1} = \\left(\\dfrac{35}{${t(fm)}}\\right)^{0.1}`, betaS1(mix), '–', MC);
+      add('Retracción', `Coeficiente de humedad β_RH (HR = ${t(ss.relativeHumidity)} %)`, '\\beta_{RH} = -1.55\\left[1 - \\left(\\dfrac{RH}{100}\\right)^{3}\\right]\\beta_{s1}',
+        `\\beta_{RH} = -1.55\\left[1 - \\left(\\dfrac{${t(ss.relativeHumidity)}}{100}\\right)^{3}\\right]\\cdot${t(betaS1(mix))}`, betaRH(mix, ss), '–', MC);
+      add('Retracción', 'Espesor ficticio local del elemento crítico (h = 2V/u simplificado: 2·lado/n.º de caras que secan)', 'h = \\dfrac{2\\,\\ell_e}{n_{secas}}',
+        `h = \\dfrac{2\\cdot${t(info.size * 1000)}}{${info.crit?.nDry ?? 0}}\\ \\text{mm}`, hMm, 'mm', `${MC}; ARQUITECTURA 3.12`);
+      const ts = info.dryStartH;
+      const dtd = Number.isFinite(ts) ? Math.max(0, (sr.critical.timeH - ts) / 24) : 0;
+      add('Retracción', `Desarrollo del secado β_ds en el punto crítico (t − t_s = ${t(dtd)} d)`, '\\beta_{ds}(t-t_s) = \\sqrt{\\dfrac{t-t_s}{0.035\\,h^{2} + (t-t_s)}}',
+        `\\beta_{ds} = \\sqrt{\\dfrac{${t(dtd)}}{0.035\\cdot${t(hMm)}^{2} + ${t(dtd)}}}`, hMm > 0 ? betaDs(dtd, hMm) : 0, '–', MC);
+      add('Retracción', 'Retracción por secado acumulada ε_cds en el punto crítico', '\\varepsilon_{cds} = f_{ds}\\sum_i \\varepsilon_{cds0}\\,\\beta_{RH}\\,\\Delta\\beta_{ds,i}',
+        `f_{ds} = ${t(ss.dryingFactor)},\\ \\varepsilon_{cds} = ${t(at(sr.series.dryingStrainCritical, kk))}\\ \\mu\\varepsilon;\\ \\min_{elementos} = ${t(sr.shrinkageSummary.dryingSurfaceMax)}\\ \\mu\\varepsilon`, at(sr.series.dryingStrainCritical, kk), 'µm/m', MC);
+    }
+    const tot = at(sr.series.thermalStrainCritical, kk) + at(sr.series.autogenousStrainCritical, kk) + at(sr.series.dryingStrainCritical, kk);
+    add('Retracción', 'Deformación libre total acumulada en el punto crítico', '\\varepsilon_0 = \\alpha\\,\\Delta T + \\varepsilon_{cbs} + \\varepsilon_{cds}',
+      `\\varepsilon_0 = ${t(at(sr.series.thermalStrainCritical, kk))} + ${t(at(sr.series.autogenousStrainCritical, kk))} + ${t(at(sr.series.dryingStrainCritical, kk))}`, tot, 'µm/m', `${MC}; ARQUITECTURA 3.12`);
+  }
+  // ── Ancho de fisura (ARQUITECTURA 3.13) ──
+  if (ctx.stress?.result.crackWidth) {
+    const { result: sr, settings: ss } = ctx.stress;
+    const cw = sr.crackWidth!;
+    const cs = ss.crackWidth;
+    const REF = 'CIRIA C660 (Bamforth 2007); EN 1992-1-1 §7.3; EN 1992-3';
+    const z = cw.zones.find((q) => q.zone === 'critico') ?? cw.zones[0];
+    if (z) {
+      add('Ancho de fisura', `Deformación restringida ε_r en ${z.label} (t = ${t(z.timeH)} h)`, '\\varepsilon_r = \\dfrac{\\sigma_1}{E_{ef}}',
+        `\\varepsilon_r = ${t(z.epsR)}\\ \\mu\\varepsilon\\ (\\sigma_1 = ${t(z.sigma1)}\\ \\text{MPa})`, z.epsR, 'µm/m', `${REF}; JCI (2016)`);
+      add('Ancho de fisura', 'Capacidad de deformación a tracción ε_ctu', '\\varepsilon_{ctu} = \\dfrac{f_t}{E}', `\\varepsilon_{ctu} = ${t(z.epsCtu)}\\ \\mu\\varepsilon`, z.epsCtu, 'µm/m', REF);
+      add('Ancho de fisura', `Deformación que induce la fisura ε_cr (${z.cracked ? 'fisurado, I_cr < 1.0' : 'no fisurado'})`, '\\varepsilon_{cr} = \\max\\left(0,\\ \\varepsilon_r - 0.5\\,\\varepsilon_{ctu}\\right)',
+        `\\varepsilon_{cr} = \\max\\left(0,\\ ${t(z.epsR)} - 0.5\\cdot${t(z.epsCtu)}\\right)`, z.epsCr, 'µm/m', 'CIRIA C660');
+      add('Ancho de fisura', 'Altura efectiva de tracción h_c,eff', 'h_{c,eff} = \\min\\left[2.5\\left(c + \\dfrac{\\phi}{2}\\right),\\ \\dfrac{h}{2}\\right]',
+        `h_{c,eff} = \\min\\left[2.5\\left(${t(cs.cover)} + \\dfrac{${t(cs.barDiameter)}}{2}\\right),\\ \\dfrac{h}{2}\\right]`, z.hcEff, 'mm', 'EN 1992-1-1 §7.3.2');
+      if (cs.reinforced) {
+        add('Ancho de fisura', 'Cuantía efectiva ρ_p,eff', '\\rho_{p,eff} = \\dfrac{A_{s,prov}}{1000\\,h_{c,eff}},\\quad A_{s,prov} = \\dfrac{\\pi\\phi^{2}}{4}\\dfrac{1000}{s}',
+          `\\rho_{p,eff} = \\dfrac{${t(cw.asMin.AsProvided)}}{1000\\cdot${t(z.hcEff)}}`, z.rhoPEff, '–', 'EN 1992-1-1 §7.3.4');
+        add('Ancho de fisura', 'Separación máxima de fisuras s_r,max', 's_{r,max} = 3.4\\,c + 0.425\\,k_1\\,\\dfrac{\\phi}{\\rho_{p,eff}}',
+          `s_{r,max} = 3.4\\cdot${t(cs.cover)} + 0.425\\cdot${t(cs.k1)}\\cdot\\dfrac{${t(cs.barDiameter)}}{${t(z.rhoPEff)}}`, z.srMax, 'mm', 'EN 1992-1-1 ec. 7.11');
+        add('Ancho de fisura', `Ancho de fisura característico w_k: ${z.pass ? 'cumple' : 'no cumple'}`, 'w_k = s_{r,max}\\,\\varepsilon_{cr}\\ \\le\\ w_{lim}',
+          `w_k = ${t(z.srMax)}\\cdot${t(z.epsCr)}\\times10^{-6} = ${t(z.wk)}\\ \\text{mm}\\ \\le\\ ${t(z.wLimit)}`, z.wk, 'mm', REF, z.pass);
+      }
+    }
+    for (const q of cw.zones) {
+      add('Ancho de fisura', `Zona ${q.label}: I_cr = ${t(q.minCrackIndex)}, ε_r = ${t(q.epsR)} µε, ε_cr = ${t(q.epsCr)} µε, s_r,max = ${t(q.srMax)} mm, w_k = ${t(q.wk)} mm`,
+        'w_k = s_{r,max}\\,\\varepsilon_{cr}', `w_k = ${Number.isNaN(q.wk) ? '\\text{n/a}' : t(q.wk)}\\ \\text{mm}`, q.wk, 'mm', REF, q.pass);
+    }
+    const am = cw.asMin;
+    add('Ancho de fisura', `Armadura mínima de control de fisuras por cara (k = ${t(am.k)}, k_c = ${t(am.kc)}, f_ct,eff = ${t(am.fctEff)} MPa): A_s,prov = ${t(am.AsProvided)} mm²/m ${am.pass ? '≥' : '<'} A_s,min`,
+      'A_{s,min} = \\dfrac{k_c\\,k\\,f_{ct,eff}\\,A_{ct}}{\\sigma_s},\\ A_{ct} = 1000\\,h_{c,eff}',
+      `A_{s,min} = \\dfrac{${t(am.kc)}\\cdot${t(am.k)}\\cdot${t(am.fctEff)}\\cdot${t(1000 * am.hcEff)}}{${t(cs.fyk)}}`, am.AsMin, 'mm²/m', 'EN 1992-1-1 §7.3.2', am.pass);
+    for (const n of cw.notes) add('Ancho de fisura', `Nota: ${n}`, '\\text{—}', '\\text{—}', 0, '', REF);
+    add('Ancho de fisura', 'Limitación: estimación a partir de un análisis elástico sin fisuración explícita; w_k es un valor característico de diseño, no una predicción exacta', '\\text{—}', '\\text{—}', 0, '', REF);
   }
   // ── Termocuplas ──
   const gMax = Math.max(...ctx.series.maxConcrete);

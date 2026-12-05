@@ -15,6 +15,7 @@ import {
   type ProjectInput,
   type VoxelGrid,
 } from '../shared/types';
+import { defaultStressSettings } from './mechanical';
 import { runScenario } from './analysis';
 import { generatePipeLayout } from './pipeLayout';
 import { assignStages } from './stages';
@@ -216,6 +217,8 @@ function valuesOf(r: ReturnType<typeof runScenario>): { Tmax: number; dTmax: num
 export function evaluateCandidate(input: ProjectInput, spec: CandidateSpec, mode: Mode): OptimizerCandidate {
   const run = applyCandidate(input, spec);
   run.sensors = [];
+  // El cribado y la verificación del optimizador no usan el análisis de esfuerzos FEM (ARQUITECTURA 3.11).
+  run.stress = { ...(input.stress ?? defaultStressSettings()), enabled: false };
   const o = input.optimizer;
   if (mode === 'screen') {
     run.settings.dx = Math.min(o.screeningDx, spec.spacing / 2); // m
@@ -250,6 +253,7 @@ export function evaluateCandidate(input: ProjectInput, spec: CandidateSpec, mode
 /** Escenario `sinEnfriamiento` con la malla del análisis. */
 export function evaluateBaseline(input: ProjectInput): OptimizerResult['baseline'] {
   const run: ProjectInput = { ...input, settings: { ...input.settings }, sensors: [], cooling: { ...input.cooling, enabled: false } };
+  run.stress = { ...(input.stress ?? defaultStressSettings()), enabled: false };
   run.settings.snapshotEveryH = run.settings.durationH;
   const bodies = selectedBodies(run);
   const grid = voxelize(bodies, run.settings.dx, run.soil);
@@ -268,12 +272,29 @@ export function rankCandidates(cands: OptimizerCandidate[]): OptimizerCandidate[
   });
 }
 
-/** Candidatos a verificar: los verifyTop primeros que cumplen o, si ninguno cumple, los 3 de menor violación. */
-export function selectForVerification(screened: OptimizerCandidate[], verifyTop: number): CandidateSpec[] {
+/** Máximo de verificaciones totales = VERIFY_MAX_FACTOR · verifyTop. */
+export const VERIFY_MAX_FACTOR = 3;
+
+/**
+ * Siguiente lote de candidatos a verificar (malla fina).
+ *  - Primer lote (`verified` vacío): los verifyTop primeros que cumplen el cribado o, si ninguno cumple, los 3 de menor violación.
+ *  - Lotes siguientes: si ningún verificado cumple y aún hay candidatos que pasaron el cribado sin verificar, los siguientes
+ *    verifyTop (por costo ascendente), hasta que alguno verificado cumpla, se agoten los que pasaron el cribado o se llegue
+ *    al límite total de VERIFY_MAX_FACTOR·verifyTop verificaciones. Devuelve [] cuando no hay nada más que verificar.
+ */
+export function selectForVerification(screened: OptimizerCandidate[], verifyTop: number, verified: OptimizerCandidate[] = []): CandidateSpec[] {
+  const batch = Math.max(1, verifyTop);
+  const maxTotal = VERIFY_MAX_FACTOR * batch;
+  if (verified.some((c) => c.pass)) return [];
+  const done = new Set(verified.map((c) => c.id));
   const ranked = rankCandidates(screened);
-  const passing = ranked.filter((c) => c.pass);
-  const pick = passing.length > 0 ? passing.slice(0, Math.max(1, verifyTop)) : ranked.slice(0, VERIFY_FALLBACK);
-  return pick.map(specOf);
+  const passing = ranked.filter((c) => c.pass && !done.has(c.id));
+  const room = maxTotal - verified.length;
+  if (room <= 0) return [];
+  if (passing.length > 0) return passing.slice(0, Math.min(batch, room)).map(specOf);
+  // Ninguno pasó el cribado: solo se verifican los 3 de menor violación, una única vez.
+  if (verified.length === 0 && !ranked.some((c) => c.pass)) return ranked.slice(0, VERIFY_FALLBACK).map(specOf);
+  return [];
 }
 
 export function specOf(c: CandidateSpec): CandidateSpec {
@@ -355,13 +376,15 @@ export function runOptimizerSync(input: ProjectInput, onProgress?: ProgressFn): 
     screened.push(c);
     onProgress?.(++done, total, c);
   }
-  const toVerify = selectForVerification(screened, input.optimizer.verifyTop);
-  total += toVerify.length + 1;
   const verified: OptimizerCandidate[] = [];
-  for (const s of toVerify) {
-    const c = evaluateCandidate(input, s, 'verify');
-    verified.push(c);
-    onProgress?.(++done, total, c);
+  total += 1; // baseline
+  for (let batch = selectForVerification(screened, input.optimizer.verifyTop, verified); batch.length > 0; batch = selectForVerification(screened, input.optimizer.verifyTop, verified)) {
+    total += batch.length;
+    for (const s of batch) {
+      const c = evaluateCandidate(input, s, 'verify');
+      verified.push(c);
+      onProgress?.(++done, total, c);
+    }
   }
   const baseline = evaluateBaseline(input);
   onProgress?.(++done, total);

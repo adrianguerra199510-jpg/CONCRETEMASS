@@ -5,6 +5,7 @@ import {
   applyCandidate,
   buildRecommendations,
   candidateCost,
+  candidateId,
   enumerateCandidates,
   evaluateCandidate,
   rankCandidates,
@@ -150,6 +151,52 @@ describe('rankCandidates', () => {
     expect(selectForVerification(ok, 2).length).toBe(2);
     const bad = [fake('a', false, 3, 0.4), fake('b', false, 1, 0.1), fake('c', false, 2, 0.2), fake('d', false, 0, 0.3)];
     expect(selectForVerification(bad, 2).length).toBe(3);
+  });
+});
+
+describe('selectForVerification: lotes hasta encontrar un verificado que cumpla', () => {
+  /** Candidato con id coherente con su spec (el ranking/selección usa el id). */
+  const mk = (n: number, pass: boolean, cost: number, verified = false): OptimizerCandidate => {
+    const sp = spec({ spacing: 1 + n * 0.01 });
+    return { ...fake(candidateId(sp), pass, cost, pass ? -0.1 : 0.2), ...sp, verified };
+  };
+  const ids = (xs: CandidateSpec[]) => xs.map(candidateId);
+  // 10 candidatos que pasan el cribado, costos 1..10
+  const screened = Array.from({ length: 10 }, (_, i) => mk(i, true, i + 1));
+  const asVerified = (c: OptimizerCandidate, pass: boolean): OptimizerCandidate => ({ ...c, pass, verified: true });
+
+  it('primer lote: los verifyTop más baratos que pasaron el cribado', () => {
+    expect(ids(selectForVerification(screened, 3))).toEqual(screened.slice(0, 3).map((c) => c.id));
+  });
+  it('si los verificados no cumplen, continúa con los siguientes que pasaron el cribado (lotes de verifyTop)', () => {
+    const v1 = screened.slice(0, 3).map((c) => asVerified(c, false));
+    expect(ids(selectForVerification(screened, 3, v1))).toEqual(screened.slice(3, 6).map((c) => c.id));
+    const v2 = [...v1, ...screened.slice(3, 6).map((c) => asVerified(c, false))];
+    expect(ids(selectForVerification(screened, 3, v2))).toEqual(screened.slice(6, 9).map((c) => c.id));
+  });
+  it('se detiene en cuanto un verificado cumple', () => {
+    const v = [...screened.slice(0, 3).map((c) => asVerified(c, false)), asVerified(screened[3], true)];
+    expect(selectForVerification(screened, 3, v)).toEqual([]);
+  });
+  it('límite total 3·verifyTop verificaciones', () => {
+    const v = screened.slice(0, 9).map((c) => asVerified(c, false));
+    expect(selectForVerification(screened, 3, v)).toEqual([]);
+    // con verifyTop 4 el último lote se recorta a lo que falta (12 − 8 = 4, hay 2 sin verificar)
+    const v8 = screened.slice(0, 8).map((c) => asVerified(c, false));
+    expect(ids(selectForVerification(screened, 4, v8))).toEqual(screened.slice(8, 10).map((c) => c.id));
+  });
+  it('se detiene al agotar los que pasaron el cribado', () => {
+    const few = screened.slice(0, 4);
+    const v = few.map((c) => asVerified(c, false));
+    expect(selectForVerification(few, 3, v)).toEqual([]);
+    expect(ids(selectForVerification(few, 3, v.slice(0, 3)))).toEqual([few[3].id]);
+  });
+  it('si ninguno pasó el cribado: solo los 3 de menor violación, una vez', () => {
+    const bad = Array.from({ length: 6 }, (_, i) => mk(i, false, 1));
+    const first = selectForVerification(bad, 2);
+    expect(first.length).toBe(3);
+    const v = first.map((s) => asVerified(bad.find((c) => c.id === candidateId(s))!, false));
+    expect(selectForVerification(bad, 2, v)).toEqual([]);
   });
 });
 

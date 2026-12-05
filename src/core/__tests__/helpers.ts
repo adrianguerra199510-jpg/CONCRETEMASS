@@ -1,3 +1,5 @@
+import { defaultStressSettings } from '../mechanical';
+import type { StressSettings } from '../../shared/types';
 import { CELL_CONCRETE, type FaceBC, type FaceId, type FaceKind, type MixDesign, type OptimizerSettings, type ProjectInput, type StageSettings, type SensorSettings, type VoxelGrid } from '../../shared/types';
 
 export function makeMix(over: Partial<MixDesign> = {}): MixDesign {
@@ -64,4 +66,9 @@ export function makeInput(over: Partial<ProjectInput> = {}): ProjectInput {
 /** Malla totalmente de concreto, sin margen de aire. */
 export function makeGrid(nx: number, ny: number, nz: number, dx: number): VoxelGrid {
   return { origin: [0, 0, 0], dx, nx, ny, nz, mask: new Uint8Array(nx * ny * nz).fill(CELL_CONCRETE), soilLayers: 0 };
+}
+
+/** StressSettings para pruebas: valores por defecto con sobreescrituras (retracción desactivada por defecto). */
+export function makeStress(over: Partial<StressSettings> = {}): StressSettings {
+  return { ...defaultStressSettings(), coarsen: 1, includeAutogenous: false, includeDrying: false, ...over };
 }

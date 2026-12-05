@@ -53,11 +53,23 @@ export interface CriteriaSummary {
   tIcr: number;
 }
 
-/** Construye los CriteriaCheck[] (ACI 301 / JCI). */
-export function buildChecks(c: Criteria, s: CriteriaSummary): CriteriaCheck[] {
-  return [
+/** Construye los CriteriaCheck[] (ACI 301 / JCI). Con `fem` (análisis de esfuerzos, ARQUITECTURA 3.11) agrega 'crackIndexFEM'
+ *  y rotula el chequeo simplificado como estimación (ACI 207.2R). */
+export function buildChecks(c: Criteria, s: CriteriaSummary, fem?: { Icr: number; tIcr: number }): CriteriaCheck[] {
+  const out: CriteriaCheck[] = [
     { id: 'maxTemperature', label: 'Temperatura máxima del concreto', value: s.Tmax, limit: c.maxTemperature, pass: s.Tmax <= c.maxTemperature, atTimeH: s.tTmax },
     { id: 'maxDifferential', label: 'Diferencial núcleo–superficie', value: s.dTmax, limit: c.maxDifferential, pass: s.dTmax <= c.maxDifferential, atTimeH: s.tDTmax },
-    { id: 'crackIndex', label: 'Índice de fisuración mínimo', value: s.Icr, limit: c.minCrackIndex, pass: s.Icr >= c.minCrackIndex, atTimeH: s.tIcr },
+    {
+      id: 'crackIndex',
+      label: fem ? 'Índice de fisuración mínimo — Estimación simplificada (ACI 207.2R)' : 'Índice de fisuración mínimo',
+      value: s.Icr, limit: c.minCrackIndex, pass: s.Icr >= c.minCrackIndex, atTimeH: s.tIcr,
+    },
   ];
+  if (fem) {
+    out.push({
+      id: 'crackIndexFEM', label: 'Índice de fisuración mínimo (FEM, JCI)', value: fem.Icr, limit: c.minCrackIndex,
+      pass: fem.Icr >= c.minCrackIndex, atTimeH: fem.tIcr,
+    });
+  }
+  return out;
 }
