@@ -295,3 +295,42 @@ describe('placeSensors en formas no rectangulares', () => {
     expect(hole(core.position)).toBeGreaterThan(0.25);
   });
 });
+
+// Forma sintética equivalente a un cabezal de pilotes: losa 24×19×3.5 m + tronco de pirámide encima (base 19×16 m, tope 13.5×13 m,
+// 2.5 m). Reproduce dos defectos: (1) un circuito que no podía ubicar su salida perdía TODOS sus segmentos en silencio, porque el
+// segmento retirado seguía como obstáculo adyacente; (2) escalones de 0.125 m del BFS al empalmar con el tramo violaban el despeje.
+describe('cabezal sintético (losa + tronco de pirámide)', () => {
+  const g = voxelize([makeBox('Losa', [24, 19, 3.5]), makeTruncatedPyramid('Dado', 19, 16, 13.5, 13, 2.5, [2.5, 1.5, 3.5])], 0.25, noSoil);
+  const base: PipeLayoutParams = { spacing: 0.75, layerSpacing: 0.75, cover: 0.3, runAxis: 'x', inletFace: '-x', outletFace: '+x', circuitMode: 'series', stubLength: 1 };
+  const zLevels = (cs: PipeCircuit[]) => new Set(cs.flatMap((c) => c.points.map((p) => p[2].toFixed(2))));
+
+  it('series -x→+x: ninguna capa se pierde (longitud ≥ 90 % del modo perLayer) y valida', () => {
+    const series = generatePipeLayoutDetailed(g, base);
+    const per = generatePipeLayoutDetailed(g, { ...base, circuitMode: 'perLayer' });
+    expect(length(series.circuits)).toBeGreaterThan(0.9 * length(per.circuits));
+    expect(zLevels(series.circuits).size).toBeGreaterThanOrEqual(7);
+    expect(validatePipeLayout(g, series.circuits, base).ok).toBe(true);
+    // el recorte de circuitos queda informado
+    expect(series.warnings.some((w) => /recortó|desplazó/.test(w))).toBe(true);
+  });
+
+  it('series con entrada +z y salida -x: sin violaciones de despeje (escalones del BFS)', () => {
+    const p = { ...base, inletFace: '+z', outletFace: '-x' } as PipeLayoutParams;
+    const r = generatePipeLayoutDetailed(g, p);
+    expect(validatePipeLayout(g, r.circuits, p).violations).toEqual([]);
+    expect(length(r.circuits)).toBeGreaterThan(0.9 * length(generatePipeLayout(g, { ...p, circuitMode: 'perLayer' })));
+  });
+
+  it('matriz de ejes, caras y recubrimientos: todo válido y sin circuitos minúsculos', () => {
+    for (const runAxis of ['x', 'y'] as const)
+      for (const circuitMode of ['perLayer', 'series'] as const)
+        for (const [inletFace, outletFace] of [['-x', '+x'], ['-x', '-y'], ['-x', '-x']] as const)
+          for (const cover of [0.3, 0.5]) {
+            const p = { ...base, runAxis, circuitMode, inletFace, outletFace, cover } as PipeLayoutParams;
+            const cs = generatePipeLayout(g, p);
+            expect(cs.length).toBeGreaterThan(0);
+            expect(validatePipeLayout(g, cs, p).ok).toBe(true);
+            for (const c of cs) expect(length([c])).toBeGreaterThan(20);
+          }
+  });
+});

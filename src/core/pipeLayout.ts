@@ -365,7 +365,38 @@ function layoutRegion(env: Env, stage: number | undefined): Vec3[][] {
     const pts: Vec3[] = [from];
     for (const c of path.slice(1, -1)) pts.push([org[0] + (c[0] + 0.5) * dx, org[1] + (c[1] + 0.5) * dx, layer.z]);
     pts.push(to);
-    return joinOrtho(pts);
+    // Enderezado: el BFS por centros de celda deja escalones de ≤ dx/2 (p.ej. 0.125 m con dx = 0.25) al empalmar con los extremos
+    // reales (from/to); dos codos tan cercanos violan el despeje entre ejes no adyacentes. Se sustituyen tramos escalonados por
+    // conexiones rectas o en L siempre que cada punto muestreado (cada dx/4) esté en celda factible y a ≥ dmin de los tramos.
+    const okSeg = (p0: Vec3, p1: Vec3): boolean => {
+      const len = Math.abs(p1[a] - p0[a]) + Math.abs(p1[b] - p0[b]);
+      const n = Math.max(1, Math.ceil(len / (dx / 4)));
+      for (let m = 0; m <= n; m++) {
+        const t = m / n;
+        const ca = p0[a] + (p1[a] - p0[a]) * t, cb = p0[b] + (p1[b] - p0[b]) * t;
+        const ia = cellOf(ca, a), ib = cellOf(cb, b);
+        if (!feas(ia, ib, k)) return false;
+        if ((ia === sa && ib === sb) || (ia === ga && ib === gb)) continue;
+        if (!boxes.every((bx) => distTo(ca, cb, bx.lo, bx.hi, bx.y) >= dmin - EPS)) return false;
+      }
+      return true;
+    };
+    const mkAB = (pa: number, pb: number): Vec3 => { const o: Vec3 = [0, 0, layer.z]; o[a] = pa; o[b] = pb; return o; };
+    const straight: Vec3[] = [pts[0]];
+    for (let i = 0; i < pts.length - 1; ) {
+      let moved = false;
+      for (let j = pts.length - 1; j > i + 1 && !moved; j--) {
+        const P = pts[i], Q = pts[j];
+        const aligned = Math.abs(P[a] - Q[a]) < EPS || Math.abs(P[b] - Q[b]) < EPS;
+        const opts: Vec3[][] = aligned ? [[]] : [[mkAB(Q[a], P[b])], [mkAB(P[a], Q[b])]];
+        for (const mid of opts) {
+          const chain = [P, ...mid, Q];
+          if (chain.every((c, q) => q === 0 || okSeg(chain[q - 1], c))) { straight.push(...mid, Q); i = j; moved = true; break; }
+        }
+      }
+      if (!moved) { straight.push(pts[i + 1]); i++; }
+    }
+    return joinOrtho(straight);
   };
 
   /** Une una lista de puntos con esquinas ortogonales y devuelve solo los intermedios simplificados. */
@@ -629,7 +660,7 @@ function boxGap(a: { lo: Vec3; hi: Vec3 }, b: { lo: Vec3; hi: Vec3 }): number {
 }
 
 /** Stubs de entrada y salida (un segmento recto cada uno) sobre las polilíneas internas de todos los circuitos. */
-function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci: number; start: boolean; face: string }[] } {
+function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci: number; start: boolean; face: string }[]; trimmed: { ci: number; length: number }[]; dropped: number } {
   const { grid, p, ext, dmin } = env;
   const { nx, ny, nz, dx, origin: org } = grid;
   const segs: Seg[] = [];
@@ -660,6 +691,7 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
   };
 
   const moved: { ci: number; start: boolean; face: string }[] = [];
+  const trimmed = new Map<number, number>(); // longitud (m) recortada por circuito interno
   /**
    * Coloca el stub de un extremo. Si el extremo no tiene salida libre (ni por la cara pedida ni por otra), se recorta la
    * polilínea desde ese extremo hasta el primer vértice con salida libre. false si el circuito queda sin tramos.
@@ -703,6 +735,12 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
         }
       }
       if (!best) {
+        // Se retira el extremo Y su segmento de la lista de obstáculos: si no, el segmento retirado (adyacente, a distancia 0)
+        // bloquearía todo stub del nuevo extremo y el circuito completo se perdería en silencio.
+        const gone = segBox(P0, P1);
+        const si = segs.findIndex((sg) => sg.circuit === ci && sg.lo.every((v, i) => Math.abs(v - gone.lo[i]) < EPS) && sg.hi.every((v, i) => Math.abs(v - gone.hi[i]) < EPS));
+        if (si >= 0) segs.splice(si, 1);
+        trimmed.set(ci, (trimmed.get(ci) ?? 0) + len);
         if (atStart) pts.shift(); else pts.pop();
         continue;
       }
@@ -720,7 +758,12 @@ function addStubs(env: Env, inner: Vec3[][]): { circuits: Vec3[][]; moved: { ci:
     const c = pts.map((q) => [...q] as Vec3);
     if (stubFor(c, ci, true, p.inletFace) && stubFor(c, ci, false, p.outletFace) && c.length >= 4) { remap.set(ci, circuits.length); circuits.push(c); }
   });
-  return { circuits, moved: moved.filter((m) => remap.has(m.ci)).map((m) => ({ ...m, ci: remap.get(m.ci)! })) };
+  return {
+    circuits,
+    moved: moved.filter((m) => remap.has(m.ci)).map((m) => ({ ...m, ci: remap.get(m.ci)! })),
+    trimmed: [...trimmed].filter(([ci, l]) => remap.has(ci) && l > 1e-9).map(([ci, length]) => ({ ci: remap.get(ci)!, length })),
+    dropped: inner.length - circuits.length,
+  };
 }
 
 export interface PipeLayoutResult { circuits: PipeCircuit[]; warnings: string[]; }
@@ -741,9 +784,11 @@ export function generatePipeLayoutDetailed(grid: VoxelGrid, params: PipeLayoutPa
   for (const s of regions) {
     const stage = s !== undefined ? s : present.length === 1 ? present[0] : 0;
     const inner = layoutRegion(env, s);
-    const { circuits: withStubs, moved } = addStubs(env, inner);
+    const { circuits: withStubs, moved, trimmed, dropped } = addStubs(env, inner);
     const ids = withStubs.map((_, n) => (staged ? `E${stage + 1}-C${n + 1}` : `C${n + 1}`));
     withStubs.forEach((points, n) => out.push({ id: ids[n], points, stage }));
+    for (const t of trimmed) warnings.push(`El circuito ${ids[t.ci]} se recortó ${t.length.toFixed(1)} m para poder ubicar su entrada/salida sin cruces`);
+    if (dropped > 0) warnings.push(`${dropped} circuito(s)${staged ? ` de la etapa ${stage + 1}` : ''} no pudieron conectarse a la cara sin cruces y se omitieron`);
     for (const m of moved)
       warnings.push(`${m.start ? 'La entrada' : 'La salida'} del circuito ${ids[m.ci]} se desplazó a la cara ${m.face} para evitar cruces`);
   }

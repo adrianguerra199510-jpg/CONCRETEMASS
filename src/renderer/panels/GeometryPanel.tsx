@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ConcreteBody } from '../../shared/types';
-import { importIfc } from '../../ifc/importIfc';
+import { importIfcDetailed } from '../../ifc/importIfc';
 import { makeBox } from '../../core/box';
 import { makeHollowBox, makePrism, makeTruncatedPyramid } from '../../core/shapes';
 import zapataUrl from '../../../samples/zapata.ifc?url';
@@ -9,6 +9,16 @@ import { NumField, SelectField, Section } from './fields';
 
 // URL absoluta resuelta contra la página: válida en http(s) (vite dev/build) y bajo file:// (Electron).
 const wasmPath = () => new URL('./wasm/', document.baseURI).href;
+
+const IGNORED_LABEL: Record<string, string> = {
+  IFCREINFORCINGBAR: 'barras de refuerzo',
+  IFCREINFORCINGMESH: 'mallas de refuerzo',
+  IFCTENDON: 'tendones',
+  IFCTENDONANCHOR: 'anclajes de tendón',
+  IFCDISCRETEACCESSORY: 'accesorios',
+  IFCMECHANICALFASTENER: 'sujetadores',
+  IFCFASTENER: 'sujetadores',
+};
 
 type Shape = 'bloque' | 'piramide' | 'prisma' | 'hueco';
 
@@ -30,6 +40,8 @@ export function GeometryPanel() {
   const bodies = state.project.bodies;
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [ifcInfo, setIfcInfo] = useState<string[]>([]);
+  const [phases, setPhases] = useState<Record<string, string>>({});
   const [L, setL] = useState(8);
   const [B, setB] = useState(6);
   const [H, setH] = useState(2.5);
@@ -54,6 +66,7 @@ export function GeometryPanel() {
         : shape === 'hueco' ? makeHollowBox('Bloque con vacío', L, B, H, vL, vB, vH)
         : makeBox('Bloque', [L, B, H]);
       act.patch({ bodies: [body] });
+      setIfcInfo([]);
       setMsg(null);
     } catch (e) {
       setMsg(e instanceof Error ? e.message : String(e));
@@ -64,8 +77,12 @@ export function GeometryPanel() {
     setBusy(true);
     setMsg(null);
     try {
-      const list = await importIfc(await getData(), wasmPath());
+      const r = await importIfcDetailed(await getData(), wasmPath());
+      const list = r.bodies;
       if (list.length === 0) setMsg('El archivo no contiene elementos de concreto reconocibles.');
+      const info = Object.entries(r.ignored).map(([t, n]) => `Ignorados (no son concreto): ${n} ${IGNORED_LABEL[t] ?? t}`);
+      setIfcInfo([...info, ...r.warnings]);
+      setPhases(r.phases);
       act.patch({ bodies: list });
     } catch (e) {
       setMsg(`Error al importar IFC: ${e instanceof Error ? e.message : String(e)}`);
@@ -119,10 +136,14 @@ export function GeometryPanel() {
             </label>
             <span className="body-meta">
               {b.ifcType ?? (b.source === 'ifc' ? 'IFC' : 'Bloque')} · {dims(b)}
+              {phases[b.id] ? ` · fase ${phases[b.id]}` : ''}
             </span>
           </li>
         ))}
         {bodies.length === 0 && <li className="hint">Sin elementos.</li>}
+        {ifcInfo.map((t) => (
+          <li key={t} className="hint">{t}</li>
+        ))}
       </ul>
       <h4>Crear bloque paramétrico</h4>
       <SelectField
