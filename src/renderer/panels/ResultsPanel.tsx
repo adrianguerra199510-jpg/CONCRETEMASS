@@ -8,7 +8,10 @@ import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { buildMinIcrSeries, buildStrainSeries, buildSensorIcrSeries, buildSigmaFtSeries, maxSigma } from '../report/stressSeries';
 import { placementNote, stageColor, stageMarks } from '../stageUi';
 import { useStore } from '../store';
+import { usePanelLayout } from '../ui/PanelLayout';
+import { Eye, ExternalLink, Maximize2, Minimize2, PanelRightOpen } from 'lucide-react';
 import { formatTimeLabel, playbackSignal, timeAtPos } from '../viewer/animation';
+import { ReportPreview } from './ReportPreview';
 import { OptimizerResults } from './OptimizerResults';
 import { RepresentativityNotice } from './RepresentativityNotice';
 import { FieldValidationResults } from './FieldValidationResults';
@@ -226,6 +229,30 @@ function PlayerRow({ nSnap, times }: { nSnap: number; times: number[] }) {
   );
 }
 
+/** Cabecera «Resultados» con botones para maximizar el panel y desacoplarlo en una ventana flotante. */
+function ResultsHeader() {
+  const { maximized, detached, toggleMaximize, toggleDetach } = usePanelLayout();
+  return (
+    <div className="results-head">
+      <h2>Resultados</h2>
+      <span className="results-head-actions">
+        {!detached && (
+          <button className="icon-btn" onClick={toggleMaximize} title={maximized ? 'Restaurar el panel (Esc)' : 'Maximizar el panel (cubre el visor)'} data-testid="panel-maximize">
+            {maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            {maximized ? 'Restaurar' : 'Maximizar'}
+          </button>
+        )}
+        {!maximized && (
+          <button className="icon-btn" onClick={toggleDetach} title={detached ? 'Acoplar de nuevo al borde derecho' : 'Abrir el panel en una ventana flotante y liberar el área del visor'} data-testid="panel-detach">
+            {detached ? <PanelRightOpen size={15} /> : <ExternalLink size={15} />}
+            {detached ? 'Acoplar' : 'Desacoplar'}
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
 export function ResultsPanel() {
   const { state, dispatch } = useStore();
   const { results, project, visibleScenario, snapshotIndex } = state;
@@ -236,6 +263,7 @@ export function ResultsPanel() {
   const [busy, setBusy] = useState(false);
   const [reportMsg, setReportMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [fullTemplate, setFullTemplate] = useState(false);
+  const [preview, setPreview] = useState(false);
   const stages = state.previewStages;
   const marks = useMemo(() => stageMarks(stages), [stages]);
 
@@ -247,7 +275,7 @@ export function ResultsPanel() {
     return (
       <div>
         <OptimizerResults />
-        <h2>Resultados</h2>
+        <ResultsHeader />
         <p className="hint" data-testid="results-empty">
           {state.running ? `Calculando… ${pct} %` : cancelled ? 'Análisis cancelado.' : 'Ejecute un análisis para ver resultados.'}
         </p>
@@ -264,10 +292,8 @@ export function ResultsPanel() {
       : []),
   ];
 
-  const report = async () => {
-    setBusy(true);
-    setReportMsg(null);
-    try {
+  /** HTML completo del reporte (gráficas actuales + memoria); carga diferida del generador (KaTeX). */
+  const makeHtml = async (): Promise<string> => {
       const images = exportChartImages();
       // Termocuplas: una gráfica por escenario disponible, dibujada directamente en canvas 2D (no depende de la visible).
       delete images.termocuplas;
@@ -304,9 +330,17 @@ export function ResultsPanel() {
         const fv = project.fieldValidation;
         Object.assign(images, buildValidationImages(project, results[fv.scenario], computeValidation(project, results[fv.scenario], fv).sensors, fv));
       }
-      const { buildReportHtml, exportReportPdf } = await import('../report/report'); // carga diferida (KaTeX + generador)
+      const { buildReportHtml } = await import('../report/report'); // carga diferida (KaTeX + generador)
       const isElectron = !!window.concretemass?.exportPdf;
-      const html = buildReportHtml(project, results, images, state.opt.result, { fullFieldTemplate: fullTemplate, pageFooter: !isElectron });
+      return buildReportHtml(project, results, images, state.opt.result, { fullFieldTemplate: fullTemplate, pageFooter: !isElectron });
+  };
+
+  const report = async () => {
+    setBusy(true);
+    setReportMsg(null);
+    try {
+      const html = await makeHtml();
+      const { exportReportPdf } = await import('../report/report');
       const saved = await exportReportPdf(html, project.name);
       if (saved) setReportMsg({ kind: 'ok', text: `Guardado en ${saved}` });
     } catch (err) {
@@ -319,7 +353,7 @@ export function ResultsPanel() {
   return (
     <div className={state.stale ? 'results-root stale' : 'results-root'}>
       <OptimizerResults />
-      <h2>Resultados</h2>
+      <ResultsHeader />
       {state.stale && <p className="msg-warn stale-banner">Los datos de entrada cambiaron: los resultados están desactualizados.</p>}
       <RepresentativityNotice />
       {sin && <Card r={sin} minIcr={project.criteria.minCrackIndex} />}
@@ -381,10 +415,41 @@ export function ResultsPanel() {
       <label className="hint" style={{ display: 'block' }}>
         <input type="checkbox" checked={fullTemplate} onChange={(e) => setFullTemplate(e.target.checked)} /> Incluir plantilla de campo completa en el reporte
       </label>
-      <button className="btn big primary" disabled={busy || state.stale} title={state.stale ? 'Reejecute el análisis' : undefined} onClick={() => void report()}>
-        <SectionIcon name="reporte" />
-        {busy ? 'Generando…' : 'Generar reporte PDF'}
-      </button>
+      <div className="row" style={{ alignItems: 'stretch' }}>
+        <button
+          className="btn big primary"
+          style={{ flex: 1, margin: '6px 0' }}
+          disabled={busy || state.stale}
+          title={state.stale ? 'Reejecute el análisis' : undefined}
+          onClick={() => void report()}
+        >
+          <SectionIcon name="reporte" />
+          {busy ? 'Generando…' : 'Generar reporte PDF'}
+        </button>
+        <button
+          className="btn big"
+          style={{ flex: 'none', width: 'auto', margin: '6px 0', padding: '10px 14px' }}
+          disabled={busy || state.stale}
+          title={state.stale ? 'Reejecute el análisis para ver la vista previa' : 'Ver el reporte en una ventana grande antes de exportarlo'}
+          onClick={() => setPreview(true)}
+          data-testid="report-preview-btn"
+        >
+          <Eye size={16} style={{ marginRight: 6, verticalAlign: -3 }} />
+          Vista previa
+        </button>
+      </div>
+      {preview && (
+        <ReportPreview
+          makeHtml={makeHtml}
+          sourceKey={results}
+          onClose={() => setPreview(false)}
+          exportPdf={async (html) => {
+            const { exportReportPdf } = await import('../report/report');
+            const saved = await exportReportPdf(html, project.name);
+            if (saved) setReportMsg({ kind: 'ok', text: `Guardado en ${saved}` });
+          }}
+        />
+      )}
       {reportMsg && (
         <p className={reportMsg.kind === 'error' ? 'msg-error' : 'hint'} role={reportMsg.kind === 'error' ? 'alert' : 'status'} data-testid="report-msg">
           {reportMsg.text}

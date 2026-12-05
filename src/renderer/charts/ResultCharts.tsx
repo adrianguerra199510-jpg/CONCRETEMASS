@@ -96,7 +96,7 @@ export function ResultCharts({ project, results, visibleScenario, marks }: { pro
           yLabel="°C"
           series={tc.s}
           data={[tc.t, ...tc.d]}
-          height={260}
+          aspect={1.35}
           marks={marks}
         />
       )}
@@ -108,7 +108,7 @@ export function ResultCharts({ project, results, visibleScenario, marks }: { pro
       )}
       {minIcr && <UPlotChart id="icr-fem" title="Mín I_cr (FEM) y niveles JCI (máx. mostrado 6)" yLabel="I_cr" series={minIcr.s} data={[minIcr.t, ...minIcr.d]} />}
       {tcIcr && tcResult && (
-        <UPlotChart id="icr-termocuplas" title={`I_cr FEM en termocuplas (${SCENARIO_LABEL[tcResult.scenario]})`} yLabel="I_cr" series={tcIcr.s} data={[tcIcr.t, ...tcIcr.d]} height={240} />
+        <UPlotChart id="icr-termocuplas" title={`I_cr FEM en termocuplas (${SCENARIO_LABEL[tcResult.scenario]})`} yLabel="I_cr" series={tcIcr.s} data={[tcIcr.t, ...tcIcr.d]} aspect={1.45} />
       )}
       {water && <UPlotChart id="agua" title="Agua de enfriamiento" yLabel="°C" y2Label="kW" series={water.s} data={[t, ...water.d]} marks={marks} />}
     </div>
