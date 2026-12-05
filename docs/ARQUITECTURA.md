@@ -48,7 +48,7 @@ Euler implícito (θ = 1), paso `dtH`. Por celda P:
 ### 3.3 Contornos (caras de celdas activas que tocan aire o el borde de la malla)
 - La orientación de la cara (±x, ±y, ±z) decide qué FaceBC aplica.
 - `adiabatic` → G_bc = 0.
-- `ambient` → G_bc = A / (1/h + R_f), con R_f = formworkR mientras t < formworkRemovalH y 0 después.
+- `ambient` → G_bc = A / (dx/(2k) + R_f + 1/h), con R_f = formworkR mientras t < formworkRemovalH y 0 después. El término dx/(2k) es la media celda de conducción del centro a la cara (obligatorio: con dx = 0.25 m es comparable a 1/h).
 - h combinado convección + radiación (Jürges): h = 5.6 + 3.9v si v ≤ 5 m/s; h = 7.2·v^0.78 si v > 5. **No sumar radiación aparte** (ya está incluida).
 - T_amb(t) = mean + amp·sin(2π(hora − 9)/24), donde hora = (placementHour + t_h) mod 24 → máximo a las 15:00.
 - Sol solo en caras +z: q_sol = a·G_peak·max(0, sin(π(hora − 6)/12)) W/m², y solo si no hay encofrado (R_f = 0).
