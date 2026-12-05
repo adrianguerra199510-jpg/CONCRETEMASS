@@ -7,7 +7,11 @@ describe('proyecto por defecto', () => {
   it('cumple §5 y es serializable', () => {
     const p = createDefaultProject();
     expect(p.faces).toHaveLength(6);
-    expect(p.faces.find((f) => f.face === '-z')!.type).toBe('adiabatic');
+    expect(p.faces.find((f) => f.face === '-z')!.kind).toBe('suelo');
+    expect(p.faces.find((f) => f.face === '+x')).toMatchObject({ kind: 'encofrado', formworkMaterial: 'triplay18', formworkR: 0.14, formworkRemovalH: 72 });
+    expect(p.faces.find((f) => f.face === '+z')).toMatchObject({ kind: 'expuesta', insulationR: 0.1, insulationRemovalH: 168 });
+    expect(p.sensors).toEqual([]);
+    expect(p.sensorSettings).toEqual({ autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true });
     expect(p.bodies[0].bbox.max[2] - p.bodies[0].bbox.min[2]).toBeCloseTo(2.5);
     expect(validateProject(p)).toEqual([]);
     expect(deserializeProject(serializeProject(p)).faces).toEqual(p.faces);

@@ -2,10 +2,12 @@
  * Serialización del proyecto a JSON (Float32Array/Uint32Array ↔ arreglos, Infinity/NaN ↔ marcadores).
  * Sin dependencias de DOM ni de otros módulos de cálculo (probable en vitest/node).
  */
-import type { ProjectInput } from '../shared/types';
+import type { FaceBC, FaceId, FaceKind, FormworkMaterial, ProjectInput } from '../shared/types';
+import { FORMWORK_PRESETS } from '../shared/types';
+import { DEFAULT_SENSOR_SETTINGS, makeFaceBC } from './defaults';
 
 const FORMAT = 'concretemass';
-const VERSION = 1;
+const VERSION = 2;
 
 export function serializeProject(project: ProjectInput): string {
   return JSON.stringify({ format: FORMAT, version: VERSION, project }, (_k, v: unknown) => {
@@ -31,5 +33,52 @@ export function deserializeProject(json: string): ProjectInput {
   if (!Array.isArray(p.bodies) || !Array.isArray(p.faces) || p.faces.length !== 6 || !p.mix || !p.cooling || !p.settings) {
     throw new Error('El proyecto está incompleto o dañado.');
   }
-  return p;
+  return migrateProject(p);
+}
+
+const KINDS: FaceKind[] = ['encofrado', 'expuesta', 'concretoExistente', 'suelo', 'adiabatica'];
+const MATERIALS: FormworkMaterial[] = ['triplay18', 'madera25', 'metalico', 'personalizado'];
+
+/**
+ * Migración de caras antiguas (docs/ARQUITECTURA.md §3.3b): `type: 'adiabatic'` → adiabatica;
+ * `type: 'ambient'` con R > 0 → encofrado personalizado; con R = 0 → expuesta. Completa los campos nuevos.
+ */
+export function migrateFace(raw: Record<string, unknown>, deepTemperature: number): FaceBC {
+  const face = raw.face as FaceId;
+  const num = (v: unknown, d: number): number => (typeof v === 'number' ? v : d);
+  if (typeof raw.kind === 'string' && KINDS.includes(raw.kind as FaceKind)) {
+    const material = MATERIALS.includes(raw.formworkMaterial as FormworkMaterial)
+      ? (raw.formworkMaterial as FormworkMaterial)
+      : 'personalizado';
+    return makeFaceBC(face, {
+      kind: raw.kind as FaceKind,
+      formworkMaterial: material,
+      formworkR: num(raw.formworkR, material === 'personalizado' ? 0 : FORMWORK_PRESETS[material].R),
+      formworkRemovalH: num(raw.formworkRemovalH, Infinity),
+      insulationR: num(raw.insulationR, 0),
+      insulationRemovalH: num(raw.insulationRemovalH, Infinity),
+      contactTemperature: num(raw.contactTemperature, deepTemperature),
+    });
+  }
+  const R = num(raw.formworkR, 0);
+  const removal = num(raw.formworkRemovalH, Infinity);
+  if (raw.type === 'adiabatic') return makeFaceBC(face, { kind: 'adiabatica', contactTemperature: deepTemperature });
+  if (R > 0)
+    return makeFaceBC(face, {
+      kind: 'encofrado',
+      formworkMaterial: 'personalizado',
+      formworkR: R,
+      formworkRemovalH: removal,
+      contactTemperature: deepTemperature,
+    });
+  return makeFaceBC(face, { kind: 'expuesta', formworkR: 0, contactTemperature: deepTemperature });
+}
+
+/** Migra proyectos antiguos: caras con `type`, y proyectos sin `sensors` / `sensorSettings`. */
+export function migrateProject(p: ProjectInput): ProjectInput {
+  const deep = typeof p.soil?.deepTemperature === 'number' ? p.soil.deepTemperature : 22;
+  const faces = (p.faces as unknown as Record<string, unknown>[]).map((f) => migrateFace(f, deep));
+  const sensors = Array.isArray(p.sensors) ? p.sensors : [];
+  const sensorSettings = { ...DEFAULT_SENSOR_SETTINGS, ...(p.sensorSettings ?? {}) };
+  return { ...p, faces, sensors, sensorSettings };
 }

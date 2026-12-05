@@ -4,11 +4,15 @@
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { BBox, ConcreteBody, FaceId, PipeCircuit, Vec3, VoxelGrid } from '../../shared/types';
+import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, Sensor, Vec3, VoxelGrid } from '../../shared/types';
 import { CELL_AIR, CELL_SOIL } from '../../shared/types';
 import { temperatureColor } from './colormap';
+import { conditionColor } from '../faceUi';
+import { ROLE_COLORS } from '../sensorUi';
 
 type Axis = 'x' | 'y' | 'z';
+export type FaceContextCb = (face: FaceId, clientX: number, clientY: number) => void;
+export type SensorHoverCb = (h: { id: string; clientX: number; clientY: number } | null) => void;
 type ProbeCb = (p: { point: Vec3; temperature: number | null } | null) => void;
 const AXES: Axis[] = ['x', 'y', 'z'];
 const AX_IDX: Record<Axis, number> = { x: 0, y: 1, z: 2 };
@@ -67,6 +71,20 @@ export class ThermalViewer {
   private waterTemps: Float32Array[] | null = null;
   private waterRange: [number, number] = [0, 1];
   private inletOutlet: { inlet: FaceId; outlet: FaceId; bbox: BBox } | null = null;
+
+  // Condiciones de cara, resaltado y termocuplas
+  private bodyGeos: { geo: THREE.BufferGeometry; selected: boolean }[] = [];
+  private faceBCs: FaceBC[] | null = null;
+  private colorByCondition = false;
+  private highlightFace: FaceId | null = null;
+  private highlightMesh: THREE.Mesh | null = null;
+  private sensorGroup = new THREE.Group();
+  private sensorList: Sensor[] = [];
+  private sensorMeshes: THREE.Mesh[] = [];
+  private showSensors = true;
+  private faceContextCb: FaceContextCb | null = null;
+  private sensorHoverCb: SensorHoverCb | null = null;
+  private lastSensorHover: string | null = null;
 
   // Campo y secciones
   private grid: VoxelGrid | null = null;
@@ -132,6 +150,8 @@ export class ThermalViewer {
     this.controls.dampingFactor = 0.12;
     this.controls.zoomToCursor = true;
     this.controls.screenSpacePanning = true;
+    // Botón derecho reservado para el menú contextual de caras; desplazar con botón medio o Shift+izquierdo.
+    this.controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: null as unknown as THREE.MOUSE };
     this.controls.addEventListener('change', this.markDirty);
     this.controls.addEventListener('start', this.cancelAnim);
 
@@ -149,6 +169,7 @@ export class ThermalViewer {
       roughness: 0.9,
       metalness: 0,
       side: THREE.DoubleSide,
+      vertexColors: true,
       polygonOffset: true,
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
@@ -159,7 +180,8 @@ export class ThermalViewer {
     this.edgeUnsel = new THREE.LineBasicMaterial({ color: 0x8a8f98, transparent: true });
 
     this.concreteGroup.renderOrder = 1;
-    this.scene.add(this.concreteGroup, this.pipeGroup, this.arrowGroup, this.capGroup);
+    this.sensorGroup.renderOrder = 11;
+    this.scene.add(this.concreteGroup, this.pipeGroup, this.arrowGroup, this.capGroup, this.sensorGroup);
 
     this.buildGizmo();
     this.applyOpacity();
@@ -168,6 +190,7 @@ export class ThermalViewer {
     el.addEventListener('pointerleave', this.onPointerLeave);
     el.addEventListener('pointerdown', this.onPointerDown);
     el.addEventListener('pointerup', this.onPointerUp);
+    el.addEventListener('contextmenu', this.onContextMenu);
 
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(container);
@@ -187,6 +210,7 @@ export class ThermalViewer {
         if (m.geometry) m.geometry.dispose();
       });
     }
+    this.bodyGeos = [];
     const bb = new THREE.Box3();
     for (const b of bodies) {
       const g = new THREE.BufferGeometry();
@@ -195,6 +219,8 @@ export class ThermalViewer {
       const edges = new THREE.EdgesGeometry(g, 25);
       const flat = g.toNonIndexed(); // sombreado plano por cara
       flat.computeVertexNormals();
+      flat.setAttribute('color', new THREE.BufferAttribute(new Float32Array(flat.attributes.position.count * 3).fill(1), 3));
+      this.bodyGeos.push({ geo: flat, selected: b.selected });
       g.dispose();
       const mesh = new THREE.Mesh(flat, b.selected ? this.matSel : this.matUnsel);
       mesh.renderOrder = 1;
@@ -215,8 +241,133 @@ export class ThermalViewer {
     this.rebuildArrows();
     this.updateSections();
     this.rebuildPipes();
+    this.recolorBodies();
+    this.rebuildSensors();
+    this.rebuildHighlight();
     this.fitToModel(had);
     this.markDirty();
+  }
+
+  /** Condiciones de las 6 caras (para colorear el concreto por condición). */
+  setFaceConditions(faces: FaceBC[]): void {
+    this.faceBCs = faces;
+    this.recolorBodies();
+    this.markDirty();
+  }
+
+  /** Tiñe los triángulos del concreto según la condición de su orientación dominante. */
+  setColorByCondition(on: boolean): void {
+    this.colorByCondition = on;
+    this.recolorBodies();
+    this.markDirty();
+  }
+
+  /** Resalta una cara del bbox (p.ej. mientras el menú contextual está abierto). */
+  setHighlightFace(f: FaceId | null): void {
+    this.highlightFace = f;
+    this.rebuildHighlight();
+    this.markDirty();
+  }
+
+  /** Callback del clic derecho sobre el concreto (cara bajo el cursor y posición en pantalla). */
+  onFaceContext(cb: FaceContextCb | null): void {
+    this.faceContextCb = cb;
+  }
+
+  /** Esferas + etiquetas de las termocuplas. */
+  setSensors(sensors: Sensor[]): void {
+    this.sensorList = sensors;
+    this.rebuildSensors();
+    this.markDirty();
+  }
+
+  setShowSensors(on: boolean): void {
+    this.showSensors = on;
+    this.sensorGroup.visible = on;
+    if (!on) this.emitSensorHover(null);
+    this.markDirty();
+  }
+
+  onSensorHover(cb: SensorHoverCb | null): void {
+    this.sensorHoverCb = cb;
+  }
+
+  private recolorBodies() {
+    const on = this.colorByCondition && !!this.faceBCs;
+    this.matSel.color.set(on ? 0xffffff : 0xd2d4d8);
+    this.matSel.emissive.set(on ? 0x505050 : 0x000000); // aclara las caras en sombra para distinguir los colores
+    const tmp = new THREE.Color();
+    const white = new THREE.Color(1, 1, 1);
+    for (const { geo, selected } of this.bodyGeos) {
+      const col = geo.attributes.color as THREE.BufferAttribute;
+      const nor = geo.attributes.normal as THREE.BufferAttribute;
+      const nTri = col.count / 3;
+      for (let t = 0; t < nTri; t++) {
+        let c = white;
+        if (on && selected) {
+          const f = dominantFace(nor.getX(3 * t), nor.getY(3 * t), nor.getZ(3 * t));
+          const bc = this.faceBCs!.find((x) => x.face === f);
+          if (bc) c = tmp.set(conditionColor(bc));
+        }
+        for (let k = 0; k < 3; k++) col.setXYZ(3 * t + k, c.r, c.g, c.b);
+      }
+      col.needsUpdate = true;
+    }
+    this.matSel.needsUpdate = true;
+  }
+
+  private rebuildHighlight() {
+    if (this.highlightMesh) {
+      this.scene.remove(this.highlightMesh);
+      this.highlightMesh.geometry.dispose();
+      (this.highlightMesh.material as THREE.Material).dispose();
+      this.highlightMesh = null;
+    }
+    if (this.highlightFace && this.hasBodies) {
+      this.highlightMesh = this.buildFacePlane(this.highlightFace, 0x2f80ed, 0.45);
+      this.scene.add(this.highlightMesh);
+    }
+  }
+
+  private rebuildSensors() {
+    for (const c of [...this.sensorGroup.children]) {
+      this.sensorGroup.remove(c);
+      c.traverse((o) => {
+        const m = o as THREE.Mesh;
+        m.geometry?.dispose();
+        const mat = m.material as (THREE.Material & { map?: THREE.Texture }) | undefined;
+        mat?.map?.dispose();
+        mat?.dispose();
+      });
+    }
+    this.sensorMeshes = [];
+    const diag = this.modelExtent().diag;
+    const r = Math.max(0.07, 0.0125 * diag);
+    const lh = Math.max(0.2, 0.028 * diag);
+    for (const s of this.sensorList) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(r, 18, 12),
+        new THREE.MeshBasicMaterial({ color: ROLE_COLORS[s.role], depthTest: false, transparent: true }),
+      );
+      mesh.position.set(...s.position);
+      mesh.renderOrder = 11;
+      mesh.userData.sensorId = s.id;
+      const ring = new THREE.Mesh(
+        new THREE.SphereGeometry(r * 1.28, 18, 12),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.9, side: THREE.BackSide }),
+      );
+      ring.renderOrder = 10;
+      mesh.add(ring);
+      this.sensorGroup.add(mesh);
+      this.sensorMeshes.push(mesh);
+      const label = makeLabel(s.label, '#14202c', 'rgba(255,255,255,0.9)', 40);
+      label.renderOrder = 12;
+      const aspect = (label.userData as { aspect: number }).aspect;
+      label.scale.set(lh * aspect, lh, 1);
+      label.position.set(s.position[0], s.position[1], s.position[2] + r * 1.6 + lh / 2);
+      this.sensorGroup.add(label);
+    }
+    this.sensorGroup.visible = this.showSensors;
   }
 
   /** Alambre: muestra la malla triangulada del concreto. */
@@ -312,6 +463,7 @@ export class ThermalViewer {
     el.removeEventListener('pointerleave', this.onPointerLeave);
     el.removeEventListener('pointerdown', this.onPointerDown);
     el.removeEventListener('pointerup', this.onPointerUp);
+    el.removeEventListener('contextmenu', this.onContextMenu);
     this.controls.removeEventListener('change', this.markDirty);
     this.controls.removeEventListener('start', this.cancelAnim);
     this.controls.dispose();
@@ -330,6 +482,7 @@ export class ThermalViewer {
     for (const a of AXES) this.caps[a]?.tex?.dispose();
     this.matSel.dispose();
     this.matUnsel.dispose();
+    this.highlightMesh = null;
     this.edgeSel.dispose();
     this.edgeUnsel.dispose();
     this.renderer.dispose();
@@ -876,6 +1029,16 @@ export class ThermalViewer {
       this.setHoverFace(this.faceUnderRay());
       return;
     }
+    // Termocuplas: tooltip
+    if (this.showSensors && this.sensorMeshes.length && this.sensorHoverCb) {
+      const sh = this.raycaster.intersectObjects(this.sensorMeshes, false);
+      if (sh.length) {
+        this.emitSensorHover({ id: sh[0].object.userData.sensorId as string, clientX: e.clientX, clientY: e.clientY });
+        this.emitProbe(null);
+        return;
+      }
+    }
+    this.emitSensorHover(null);
     // Sonda
     const meshes = AXES.map((a) => this.caps[a]).filter((c) => c && c.mesh.visible).map((c) => c!.mesh);
     if (!this.probeCb || !meshes.length) {
@@ -902,6 +1065,32 @@ export class ThermalViewer {
     this.emitProbe(null);
   };
 
+  private emitSensorHover(h: { id: string; clientX: number; clientY: number } | null) {
+    const id = h?.id ?? null;
+    if (id === null && this.lastSensorHover === null) return;
+    this.lastSensorHover = id;
+    this.sensorHoverCb?.(h);
+  }
+
+  /** Clic derecho: cara del concreto bajo el cursor (por la normal del triángulo, eje dominante). */
+  private onContextMenu = (e: MouseEvent) => {
+    e.preventDefault();
+    if (this.pickMode !== 'none' || !this.faceContextCb || !this.hasBodies) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const meshes: THREE.Mesh[] = [];
+    this.concreteGroup.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh && m.material === this.matSel) meshes.push(m);
+    });
+    const hit = this.raycaster.intersectObjects(meshes, false)[0];
+    if (!hit || !hit.face) return;
+    const n = hit.face.normal.clone();
+    if (n.dot(this.raycaster.ray.direction) > 0) n.negate(); // normal hacia el lado del observador
+    this.faceContextCb(dominantFace(n.x, n.y, n.z), e.clientX, e.clientY);
+  };
+
   private emitProbe(p: { point: Vec3; temperature: number | null } | null) {
     if (p === null && this.lastProbeNull) return;
     this.lastProbeNull = p === null;
@@ -910,6 +1099,7 @@ export class ThermalViewer {
 
   private onPointerLeave = () => {
     this.emitProbe(null);
+    this.emitSensorHover(null);
     this.setHoverFace(null);
   };
 
@@ -950,6 +1140,31 @@ export class ThermalViewer {
     return best;
   }
 
+  /** Plano translúcido sobre una cara del bbox del concreto. */
+  private buildFacePlane(f: FaceId, color: number, opacity: number): THREE.Mesh {
+    const i = AX_IDX[f[1] as Axis];
+    const size = new THREE.Vector3(...this.bbox.max).sub(new THREE.Vector3(...this.bbox.min));
+    const c = faceCenter(f, this.bbox);
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
+    );
+    let geo: THREE.PlaneGeometry;
+    if (i === 2) geo = new THREE.PlaneGeometry(size.x, size.y);
+    else if (i === 0) {
+      geo = new THREE.PlaneGeometry(size.z, size.y);
+      mesh.rotation.y = Math.PI / 2;
+    } else {
+      geo = new THREE.PlaneGeometry(size.x, size.z);
+      mesh.rotation.x = Math.PI / 2;
+    }
+    mesh.geometry.dispose();
+    mesh.geometry = geo;
+    mesh.position.copy(c);
+    mesh.renderOrder = 9;
+    return mesh;
+  }
+
   private setHoverFace(f: FaceId | null) {
     if (f === this.hoverFace) return;
     this.hoverFace = f;
@@ -960,42 +1175,24 @@ export class ThermalViewer {
       this.hoverMesh = null;
     }
     if (f) {
-      const ax = f[1] as Axis;
-      const i = AX_IDX[ax];
-      const size = new THREE.Vector3(...this.bbox.max).sub(new THREE.Vector3(...this.bbox.min));
-      const c = faceCenter(f, this.bbox);
-      let geo: THREE.PlaneGeometry;
-      const mesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(1, 1),
-        new THREE.MeshBasicMaterial({
-          color: 0xffd400,
-          transparent: true,
-          opacity: 0.4,
-          side: THREE.DoubleSide,
-          depthTest: false,
-          depthWrite: false,
-        }),
-      );
-      if (i === 2) geo = new THREE.PlaneGeometry(size.x, size.y);
-      else if (i === 0) {
-        geo = new THREE.PlaneGeometry(size.z, size.y);
-        mesh.rotation.y = Math.PI / 2;
-      } else {
-        geo = new THREE.PlaneGeometry(size.x, size.z);
-        mesh.rotation.x = Math.PI / 2;
-      }
-      mesh.geometry.dispose();
-      mesh.geometry = geo;
-      mesh.position.copy(c);
-      mesh.renderOrder = 9;
-      this.hoverMesh = mesh;
-      this.scene.add(mesh);
+      this.hoverMesh = this.buildFacePlane(f, 0xffd400, 0.4);
+      this.scene.add(this.hoverMesh);
     }
     this.markDirty();
   }
 }
 
 // ───────────────────────────── Utilidades ─────────────────────────────
+
+/** FaceId según el eje dominante de una normal. */
+function dominantFace(x: number, y: number, z: number): FaceId {
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  if (az >= ax && az >= ay) return z >= 0 ? '+z' : '-z';
+  if (ax >= ay) return x >= 0 ? '+x' : '-x';
+  return y >= 0 ? '+y' : '-y';
+}
 
 function faceNormal(f: FaceId): THREE.Vector3 {
   const v = new THREE.Vector3();

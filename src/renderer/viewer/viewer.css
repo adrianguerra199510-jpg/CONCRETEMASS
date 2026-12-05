@@ -191,3 +191,48 @@
   background: #2f6fb3;
   color: #fff;
 }
+
+/* Menú contextual de cara */
+.fcm {
+  position: absolute;
+  z-index: 20;
+  width: 250px;
+  padding: 8px 10px 10px;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid #8fa3b8;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(20, 40, 70, 0.35);
+}
+.fcm-title { font-weight: 700; font-size: 13px; margin-bottom: 6px; color: #1f3a5f; }
+.fcm-kinds { display: flex; flex-direction: column; gap: 1px; margin-bottom: 6px; }
+.fcm-kind { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+.fcm-kind:hover { background: #eaf1f9; }
+.fcm-kind.on { background: #d6e6fa; font-weight: 600; }
+.fcm-row { display: grid; grid-template-columns: 1fr 78px; gap: 6px; align-items: center; margin: 3px 0; }
+.fcm-row input, .fcm-row select { width: 100%; padding: 2px 4px; font: inherit; border: 1px solid #b8c2cc; border-radius: 4px; }
+.fcm-row select { grid-column: 2; }
+.fcm-row input.invalid { border-color: #b42318; background: #fff3f1; }
+.fcm-note { color: #52606d; font-size: 11px; margin: 3px 0; }
+.fcm-warn { background: #fff7e0; border: 1px solid #f0d58a; padding: 3px 6px; border-radius: 4px; margin-top: 6px; }
+.fcm-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.fcm-actions button { font: inherit; padding: 3px 12px; border: 1px solid #aab6c3; border-radius: 5px; background: #f3f6f9; cursor: pointer; }
+.fcm-actions button.primary { background: #2f6fb3; color: #fff; border-color: #2f6fb3; }
+.fcm-actions button:disabled { opacity: 0.5; cursor: default; }
+
+/* Leyenda de condiciones, ayuda y tooltip de termocuplas */
+.cmv-conds {
+  position: absolute; left: 10px; bottom: 120px; padding: 6px 9px;
+  background: rgba(255, 255, 255, 0.92); border: 1px solid #c3ccd6; border-radius: 8px; font-size: 11.5px;
+}
+.cmv-conds div { display: flex; align-items: center; gap: 6px; margin: 1px 0; }
+.cmv-conds i { display: inline-block; width: 12px; height: 12px; border: 1px solid #5c6773; border-radius: 2px; }
+.cmv-help {
+  position: absolute; right: 10px; bottom: 8px; padding: 3px 9px; font-size: 11.5px; color: #3e4c59;
+  background: rgba(255, 255, 255, 0.85); border-radius: 10px; pointer-events: none;
+}
+.cmv-tip {
+  position: absolute; z-index: 15; padding: 6px 9px; font-size: 12px; line-height: 1.35; pointer-events: none;
+  background: rgba(20, 30, 45, 0.93); color: #fff; border-radius: 6px; white-space: nowrap;
+}
+.cmv-tip b { font-size: 13px; }
+.cmv-tip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; border: 1px solid #fff; }

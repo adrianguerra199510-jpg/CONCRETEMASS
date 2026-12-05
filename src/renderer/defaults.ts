@@ -1,5 +1,6 @@
 /** Proyecto por defecto (docs/ARQUITECTURA.md §5) y presets de mezcla. */
-import type { FaceBC, FaceId, MixDesign, ProjectInput } from '../shared/types';
+import type { FaceBC, FaceId, MixDesign, ProjectInput, SensorSettings } from '../shared/types';
+import { FORMWORK_PRESETS } from '../shared/types';
 import { makeBox } from '../core/box';
 
 export const FACE_IDS: FaceId[] = ['-x', '+x', '-y', '+y', '-z', '+z'];
@@ -61,15 +62,45 @@ export const MIX_PRESETS: MixDesign[] = [
   },
 ];
 
-export function defaultFaces(soilEnabled: boolean): FaceBC[] {
-  const lateral = (face: FaceId): FaceBC => ({ face, type: 'ambient', formworkR: 0.1, formworkRemovalH: 72 });
+export const DEFAULT_SENSOR_SETTINGS: SensorSettings = {
+  autoPlace: true,
+  surfaceDepth: 0.05,
+  redundancy: 2,
+  maxCoreSpacing: 10,
+  includeCorner: true,
+  includeBottom: true,
+  includeWater: true,
+};
+
+/** FaceBC completo con valores por defecto (sin aislamiento, sin retiro, T de contacto = 22 °C). */
+export function makeFaceBC(face: FaceId, over: Partial<FaceBC> = {}): FaceBC {
+  return {
+    face,
+    kind: 'expuesta',
+    formworkMaterial: 'triplay18',
+    formworkR: FORMWORK_PRESETS.triplay18.R,
+    formworkRemovalH: Infinity,
+    insulationR: 0,
+    insulationRemovalH: Infinity,
+    contactTemperature: 22,
+    ...over,
+  };
+}
+
+/**
+ * Caras por defecto (§5): laterales con encofrado de triplay 18 mm retirado a las 72 h;
+ * +z expuesta con manta R = 0.1 m²K/W retirada a las 168 h; −z suelo (modelado o contacto).
+ */
+export function defaultFaces(_soilEnabled = true, deepTemperature = 22): FaceBC[] {
+  const lateral = (face: FaceId): FaceBC =>
+    makeFaceBC(face, { kind: 'encofrado', formworkMaterial: 'triplay18', formworkR: FORMWORK_PRESETS.triplay18.R, formworkRemovalH: 72 });
   return [
     lateral('-x'),
     lateral('+x'),
     lateral('-y'),
     lateral('+y'),
-    { face: '-z', type: soilEnabled ? 'adiabatic' : 'ambient', formworkR: 0, formworkRemovalH: Infinity },
-    { face: '+z', type: 'ambient', formworkR: 0.1, formworkRemovalH: Infinity }, // mantas
+    makeFaceBC('-z', { kind: 'suelo', contactTemperature: deepTemperature }),
+    makeFaceBC('+z', { kind: 'expuesta', insulationR: 0.1, insulationRemovalH: 168 }),
   ];
 }
 
@@ -117,5 +148,7 @@ export function createDefaultProject(): ProjectInput {
     },
     settings: { durationH: 168, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
+    sensors: [],
+    sensorSettings: { ...DEFAULT_SENSOR_SETTINGS },
   };
 }

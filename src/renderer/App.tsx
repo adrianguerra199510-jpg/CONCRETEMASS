@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { FaceId } from '../shared/types';
 import { createDefaultProject } from './defaults';
 import { LeftPanel } from './panels/LeftPanel';
 import { ResultsPanel } from './panels/ResultsPanel';
 import { StoreProvider, openProjectFile, saveProjectFile, useProjectActions, useStore } from './store';
+import { concreteBBox } from './sensorUi';
 import { ViewerPanel } from './viewer/ViewerPanel';
 
 function TopBar() {
@@ -64,6 +65,8 @@ function Main() {
   const result = results[visibleScenario] ?? null;
   const circuits = result && result.circuits.length > 0 ? result.circuits : state.previewCircuits;
   const L = project.cooling.layout;
+  const selBodies = useMemo(() => project.bodies.filter((b) => b.selected), [project.bodies]);
+  const concreteBox = useMemo(() => concreteBBox(project.bodies), [project.bodies]);
   const onFacePicked = (face: FaceId, mode: 'inlet' | 'outlet') => {
     act.patchLayout(mode === 'inlet' ? { inletFace: face } : { outletFace: face });
     dispatch({ type: 'pick/set', mode: 'none' });
@@ -75,7 +78,7 @@ function Main() {
       </aside>
       <main id="viewer-root">
         <ViewerPanel
-          bodies={project.bodies.filter((b) => b.selected)}
+          bodies={selBodies}
           circuits={circuits}
           pipeOuterDiameter={project.cooling.pipe.outerDiameter}
           inletFace={L.inletFace}
@@ -86,6 +89,10 @@ function Main() {
           pickMode={pickMode}
           onFacePicked={onFacePicked}
           onCancelPick={() => dispatch({ type: 'pick/set', mode: 'none' })}
+          faces={project.faces}
+          onFaceBCChange={act.setFace}
+          sensors={project.sensors}
+          concreteBox={concreteBox}
         />
       </main>
       <aside className="panel panel-right">

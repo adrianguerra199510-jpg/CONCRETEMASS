@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import type { ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
+import { ROLE_LABELS, isWaterRole, sensorColor } from '../sensorUi';
 import { UPlotChart } from './UPlotChart';
 import type { ChartSeries } from './UPlotChart';
 
@@ -11,7 +12,9 @@ const CON = '#d62728';
 const clean = (a: number[]): Col => a.map((v) => (Number.isFinite(v) ? v : null));
 const limit = (n: number, v: number): Col => new Array(n).fill(v);
 
-export function ResultCharts({ project, results }: { project: ProjectInput; results: Results }) {
+const SCENARIO_LABEL: Record<ScenarioId, string> = { sinEnfriamiento: 'sin enfriamiento', conEnfriamiento: 'con enfriamiento' };
+
+export function ResultCharts({ project, results, visibleScenario }: { project: ProjectInput; results: Results; visibleScenario?: ScenarioId }) {
   const sin = results.sinEnfriamiento;
   const con = results.conEnfriamiento;
   const ref = sin ?? con;
@@ -65,6 +68,26 @@ export function ResultCharts({ project, results }: { project: ProjectInput; resu
     return { t: Array.from(t), temps, diff, ci, water };
   }, [ref, sin, con, project.criteria]);
 
+  // Temperatura predicha en termocuplas: escenario visible, una serie por sensor (sin agua si no hay enfriamiento).
+  const tcResult = (visibleScenario && results[visibleScenario]) || ref;
+  const tc = useMemo(() => {
+    if (!tcResult || !tcResult.sensorSeries?.length) return null;
+    const n = tcResult.series.timeH.length;
+    const withWater = tcResult.scenario === 'conEnfriamiento' && project.cooling.enabled;
+    const s: ChartSeries[] = [];
+    const d: Col[] = [];
+    project.sensors.forEach((sn, i) => {
+      if (!withWater && isWaterRole(sn.role)) return;
+      const ss = tcResult.sensorSeries.find((x) => x.sensorId === sn.id);
+      if (!ss) return;
+      const col = clean(ss.temperature);
+      while (col.length < n) col.push(null);
+      s.push({ label: `${sn.label} ${ROLE_LABELS[sn.role]}`, color: sensorColor(i), dash: sn.role === 'ambiente' ? [2, 3] : undefined });
+      d.push(col.slice(0, n));
+    });
+    return s.length ? { s, d, t: Array.from(tcResult.series.timeH) } : null;
+  }, [tcResult, project.sensors, project.cooling.enabled]);
+
   if (!built) return null;
   const { t, temps, diff, ci, water } = built;
   return (
@@ -72,6 +95,16 @@ export function ResultCharts({ project, results }: { project: ProjectInput; resu
       <UPlotChart id="temperaturas" title="Temperaturas" yLabel="°C" series={temps.s} data={[t, ...temps.d]} />
       <UPlotChart id="diferencial" title="Diferencial núcleo–superficie" yLabel="°C" series={diff.s} data={[t, ...diff.d]} />
       <UPlotChart id="fisuracion" title="Índice de fisuración (máx. mostrado 6)" yLabel="I_cr" series={ci.s} data={[t, ...ci.d]} />
+      {tc && tcResult && (
+        <UPlotChart
+          id="termocuplas"
+          title={`Temperatura predicha en termocuplas (${SCENARIO_LABEL[tcResult.scenario]})`}
+          yLabel="°C"
+          series={tc.s}
+          data={[tc.t, ...tc.d]}
+          height={260}
+        />
+      )}
       {water && <UPlotChart id="agua" title="Agua de enfriamiento" yLabel="°C" y2Label="kW" series={water.s} data={[t, ...water.d]} />}
     </div>
   );

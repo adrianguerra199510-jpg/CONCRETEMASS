@@ -9,6 +9,7 @@ import type {
   Vec3,
   VoxelGrid,
 } from '../../../shared/types';
+import { defaultFaces } from '../../defaults';
 import { ViewerPanel } from '../ViewerPanel';
 
 /** Caja hecha a mano (8 vértices, 12 triángulos, normales hacia afuera). */
@@ -86,6 +87,7 @@ function makeResult(): ScenarioResult {
     peak: { temperature: 65, timeH: 36, cell: [4, 3, 1.25] },
     maxDifferential: { value: 0, timeH: 0 },
     checks: [],
+    sensorSeries: [],
     calcLog: [],
   };
 }
@@ -94,6 +96,7 @@ export default function ViewerDemo() {
   const bodies = useMemo(() => [makeBox([8, 6, 2.5])], []);
   const result = useMemo(makeResult, []);
   const [snap, setSnap] = useState(1);
+  const [faces, setFaces] = useState(() => defaultFaces());
   const [pick, setPick] = useState<'none' | 'inlet' | 'outlet'>('none');
   const [inlet, setInlet] = useState<FaceId>('-x');
   const [outlet, setOutlet] = useState<FaceId>('+x');
@@ -124,6 +127,10 @@ export default function ViewerDemo() {
             setPick('none');
           }}
           onCancelPick={() => setPick('none')}
+          faces={faces}
+          onFaceBCChange={(bc) => setFaces((fs) => fs.map((f) => (f.face === bc.face ? bc : f)))}
+          sensors={[]}
+          concreteBox={{ min: [0, 0, 0], max: [8, 6, 2.5] }}
         />
       </div>
     </div>

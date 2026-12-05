@@ -3,6 +3,7 @@ import { CoolingPanel, usePipePreview } from './CoolingPanel';
 import { EnvironmentPanel } from './EnvironmentPanel';
 import { GeometryPanel } from './GeometryPanel';
 import { MixPanel } from './MixPanel';
+import { SensorsPanel } from './SensorsPanel';
 
 export function LeftPanel() {
   usePipePreview();
@@ -14,6 +15,7 @@ export function LeftPanel() {
       <EnvironmentPanel />
       <CoolingPanel />
       <AnalysisPanel />
+      <SensorsPanel />
     </div>
   );
 }

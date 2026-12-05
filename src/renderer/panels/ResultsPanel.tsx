@@ -156,7 +156,7 @@ export function ResultsPanel() {
         )}
       </div>
       <h3>Gráficas</h3>
-      <ResultCharts project={project} results={results} />
+      <ResultCharts project={project} results={results} visibleScenario={visibleScenario} />
       <button className="btn big primary" disabled={busy} onClick={() => void report()}>
         {busy ? 'Generando…' : 'Generar reporte PDF'}
       </button>

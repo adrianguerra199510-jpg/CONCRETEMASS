@@ -98,3 +98,21 @@ body {
 .charts { display: grid; gap: 10px; margin-bottom: 12px; }
 .chart { width: 100%; }
 .chart .u-legend { font-size: 11px; }
+
+.faces td { vertical-align: middle; }
+.face-main td { padding-top: 6px; border-top: 1px solid #eef1f4; }
+.face-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; border: 1px solid #8a96a6; vertical-align: -1px; }
+.mini-row { display: flex; flex-wrap: wrap; gap: 4px 8px; padding: 0 0 3px 2px; }
+.mini { display: flex; flex-direction: column; width: 98px; }
+.mini > span { font-size: 10.5px; color: #7b8794; line-height: 1.1; min-height: 23px; }
+.mini .field input { padding: 2px 4px; }
+
+.tc-table { width: 100%; border-collapse: collapse; font-size: 11px; margin: 4px 0; }
+.tc-table th { text-align: left; color: #52606d; font-weight: 600; font-size: 10px; border-bottom: 1px solid var(--line); padding: 2px 2px; }
+.tc-table td { padding: 1px 2px; border-bottom: 1px solid #f0f3f6; white-space: nowrap; }
+.tc-table .field { display: block; margin: 0; }
+.tc-table .field-label, .tc-table .field-unit { display: none; }
+.tc-table .field input { padding: 1px 3px; width: 56px; font-size: 11px; }
+.tc-sub { color: #7b8794; font-size: 10px; line-height: 1.1; }
+.tc-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.tc-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; border: 1px solid rgba(0,0,0,.35); }

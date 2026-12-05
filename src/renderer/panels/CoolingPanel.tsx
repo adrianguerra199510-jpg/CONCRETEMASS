@@ -2,29 +2,35 @@ import { useEffect, useRef } from 'react';
 import type { FaceId } from '../../shared/types';
 import { voxelize } from '../../core/voxelize';
 import { generatePipeLayout } from '../../core/pipeLayout';
+import { placeSensors } from '../../core/sensors';
 import { FACE_IDS, FACE_LABELS } from '../defaults';
 import { useProjectActions, useStore } from '../store';
 import { CheckField, NumField, SelectField, Section } from './fields';
 
 const faceOptions = FACE_IDS.map((f) => ({ value: f, label: FACE_LABELS[f] }));
 
-/** Recalcula la vista previa del trazado (voxelize + generatePipeLayout) con debounce de 300 ms en el hilo principal. */
+/**
+ * Recalcula con debounce de 300 ms (hilo principal) la vista previa del trazado (voxelize + generatePipeLayout)
+ * y, si sensorSettings.autoPlace, la ubicación de termocuplas (placeSensors). Las termocuplas se guardan con
+ * 'sensors/set', que no marca el proyecto como modificado (no hay ciclo de renders: la clave no incluye sensors).
+ */
 export function usePipePreview() {
   const { state, dispatch } = useStore();
-  const { bodies, soil, settings, cooling } = state.project;
-  const key = JSON.stringify([soil, settings.dx, cooling.enabled, cooling.layout]);
+  const { bodies, soil, settings, cooling, faces, sensorSettings } = state.project;
+  const key = JSON.stringify([soil, settings.dx, cooling.enabled, cooling.layout, faces, sensorSettings, state.sensorNonce]);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       const sel = bodies.filter((b) => b.selected);
-      if (!cooling.enabled || sel.length === 0 || !(settings.dx > 0)) {
+      if (sel.length === 0 || !(settings.dx > 0)) {
         dispatch({ type: 'preview/set', circuits: [], length: 0 });
+        if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: [] });
         return;
       }
       try {
         const grid = voxelize(sel, settings.dx, soil);
-        const circuits = generatePipeLayout(grid, cooling.layout);
+        const circuits = cooling.enabled ? generatePipeLayout(grid, cooling.layout) : [];
         let length = 0;
         for (const c of circuits)
           for (let i = 1; i < c.points.length; i++) {
@@ -33,6 +39,7 @@ export function usePipePreview() {
             length += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
           }
         dispatch({ type: 'preview/set', circuits, length });
+        if (sensorSettings.autoPlace) dispatch({ type: 'sensors/set', sensors: placeSensors(grid, faces, circuits, sensorSettings) });
       } catch {
         dispatch({ type: 'preview/set', circuits: [], length: 0 });
       }

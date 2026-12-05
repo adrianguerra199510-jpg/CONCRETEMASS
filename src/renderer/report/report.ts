@@ -2,6 +2,10 @@
 import katex from 'katex';
 import katexCss from 'katex/dist/katex.min.css?inline';
 import type { CalcEntry, FaceBC, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
+import { sensorDimensions } from '../../core/sensors';
+import { buildElevationSvg, buildPlanSvg } from './plans';
+import { FACE_KIND_LABELS, FORMWORK_LABELS, fmtHours } from '../faceUi';
+import { ROLE_COLORS, ROLE_LABELS, concreteBBox, sensorColor, sensorPeak, totalThermocouples } from '../sensorUi';
 
 const SCENARIO_NAMES: Record<ScenarioId, string> = {
   sinEnfriamiento: 'Sin enfriamiento',
@@ -13,6 +17,7 @@ const CHART_CAPTIONS: Record<string, string> = {
   diferencial: 'Diferencial núcleo–superficie frente al límite',
   fisuracion: 'Índice de fisuración frente al mínimo',
   agua: 'Temperatura de salida del agua y calor removido',
+  termocuplas: 'Temperatura predicha en las termocuplas (escenario mostrado en pantalla)',
 };
 
 export function esc(s: string): string {
@@ -51,8 +56,15 @@ function inputTables(p: ProjectInput): string {
       return `<tr><td>${esc(b.name)}</td><td>${esc(b.ifcType ?? (b.source === 'box' ? 'Bloque' : 'IFC'))}</td><td>${d.join(' × ')} m</td></tr>`;
     })
     .join('');
-  const faceRow = (f: FaceBC) =>
-    `<tr><td>${f.face}</td><td>${f.type === 'ambient' ? 'Ambiente' : 'Adiabática'}</td><td>${num(f.formworkR)}</td><td>${f.formworkRemovalH === Infinity ? 'nunca' : num(f.formworkRemovalH)}</td></tr>`;
+  const faceRow = (f: FaceBC) => {
+    const enc = f.kind === 'encofrado';
+    const hasIns = enc || f.kind === 'expuesta';
+    const contact = f.kind === 'concretoExistente' || f.kind === 'suelo';
+    return `<tr><td>${f.face}</td><td>${FACE_KIND_LABELS[f.kind]}</td>
+<td>${enc ? `${esc(FORMWORK_LABELS[f.formworkMaterial])}; R = ${num(f.formworkR)}` : '—'}</td><td>${enc ? fmtHours(f.formworkRemovalH) : '—'}</td>
+<td>${hasIns ? num(f.insulationR) : '—'}</td><td>${hasIns && f.insulationR > 0 ? fmtHours(f.insulationRemovalH) : '—'}</td>
+<td>${contact ? num(f.contactTemperature) : '—'}</td></tr>`;
+  };
   const c = p.cooling;
   const L = c.layout;
   return `
@@ -84,7 +96,7 @@ ${table([
       : 'No modelado',
   ],
 ])}
-<table class="grid"><tr><th>Cara</th><th>Tipo</th><th>R (m²K/W)</th><th>Retiro (h)</th></tr>${p.faces.map(faceRow).join('')}</table>
+<table class="grid"><tr><th>Cara</th><th>Condición</th><th>Encofrado (material; R en m²K/W)</th><th>Retiro encofrado (h)</th><th>Aislamiento / manta R (m²K/W)</th><th>Retiro aislamiento (h)</th><th>T de contacto (°C)</th></tr>${p.faces.map(faceRow).join('')}</table>
 <h3>1.4 Enfriamiento</h3>
 ${
   c.enabled
@@ -156,6 +168,73 @@ ${r.checks
   return out;
 }
 
+
+const m2 = (v: number) => v.toFixed(2);
+
+/** Sección 4: plan de instrumentación con termocuplas (criterio, tabla con medidas, planos SVG, T predicha, representatividad). */
+function instrumentationHtml(
+  p: ProjectInput,
+  results: Partial<Record<ScenarioId, ScenarioResult>>,
+  chartImages: Record<string, string>,
+): string {
+  const sensors = p.sensors ?? [];
+  const box = concreteBBox(p.bodies);
+  if (!sensors.length || !box) return '';
+  const ss = p.sensorSettings;
+  const total = totalThermocouples(sensors);
+  const scenarios = (['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]).filter((s) => results[s]);
+  const rows = sensors
+    .map((s) => {
+      const d = sensorDimensions(s.position, box);
+      return `<tr><td><span class="dot" style="background:${ROLE_COLORS[s.role]}"></span>${esc(s.label)}</td><td>${esc(ROLE_LABELS[s.role])}</td><td>${s.set}</td><td>${s.redundancy}</td><td>${m2(s.position[0])}</td><td>${m2(s.position[1])}</td><td>${m2(s.position[2])}</td><td>${m2(d.fromMinX)}</td><td>${m2(d.fromMinY)}</td><td>${m2(d.fromBottom)}</td><td>${m2(d.depthFromTop)}</td><td class="desc">${esc(s.description)}${s.auto ? '' : ' (ubicación manual)'}</td></tr>`;
+    })
+    .join('');
+  const peakRows = sensors
+    .map((s, i) => {
+      const cells = scenarios
+        .map((sc) => {
+          const pk = sensorPeak(results[sc], s.id);
+          return `<td>${pk ? num(pk.T, 3) : '—'}</td><td>${pk ? num(pk.timeH, 3) : '—'}</td>`;
+        })
+        .join('');
+      return `<tr><td><span class="dot" style="background:${sensorColor(i)}"></span>${esc(s.label)}</td><td>${esc(ROLE_LABELS[s.role])}</td>${cells}</tr>`;
+    })
+    .join('');
+  const peakHead = scenarios.map((sc) => `<th colspan="2">${SCENARIO_NAMES[sc]}</th>`).join('');
+  const peakSub = scenarios.map(() => '<th>T máx (°C)</th><th>t (h)</th>').join('');
+  const rep = scenarios
+    .map((sc) => {
+      const list = results[sc]!.calcLog.filter((e) => e.section === 'Termocuplas');
+      return list.length ? `<h4>${SCENARIO_NAMES[sc]}</h4>${list.map(entryHtml).join('')}` : '';
+    })
+    .join('');
+  const chart = chartImages.termocuplas
+    ? `<figure><img src="${esc(chartImages.termocuplas)}" alt="termocuplas" /><figcaption>${esc(CHART_CAPTIONS.termocuplas)}. Las curvas siguen el orden y el color de la columna “Curva” de la tabla siguiente.</figcaption></figure>`
+    : '';
+  return `
+<h2 class="pagebreak">4. Plan de instrumentación con termocuplas</h2>
+<h3>4.1 Criterio de ubicación</h3>
+<p>La instrumentación sigue el criterio de ACI 207.1R y de las especificaciones de concreto masivo de los DOT (FDOT, TxDOT): se mide el punto más caliente (núcleo)
+y las superficies más frías cercanas para verificar el diferencial de temperatura, con redundancia de ${ss.redundancy} termocupla(s) por punto.</p>
+<ul class="lim">
+<li><b>Núcleo:</b> celda de concreto más alejada de toda cara con pérdida de calor (distancia euclidiana 3D; el suelo modelado pondera la distancia ×2). Se coloca un set por cada franja de máximo ${m2(ss.maxCoreSpacing)} m a lo largo de la dimensión horizontal mayor.</li>
+<li><b>Superficie superior, lateral y fondo:</b> en cada set, a ${m2(ss.surfaceDepth)} m de la cara correspondiente, para medir el gradiente núcleo–superficie.</li>
+<li><b>Esquina:</b> ${ss.includeCorner ? 'arista vertical superior más expuesta, a ' + m2(ss.surfaceDepth) + ' m de cada una de las tres caras.' : 'no incluida.'}</li>
+<li><b>Ambiente:</b> 1.0 m fuera del centro de la cara −Y, a la cota superior. <b>Agua:</b> ${ss.includeWater ? 'entrada y salida de cada circuito.' : 'no incluida.'}</li>
+<li>Coordenadas redondeadas al milímetro; la T predicha se interpola trilinealmente de la malla en la posición del sensor.</li>
+</ul>
+<h3>4.2 Ubicación y medidas</h3>
+<p>Total: <b>${total}</b> termocuplas en ${sensors.length} puntos. Coordenadas del modelo (X, Y, Z con Z hacia arriba) y medidas de obra referidas al bloque de concreto
+(${m2(box.max[0] - box.min[0])} × ${m2(box.max[1] - box.min[1])} × ${m2(box.max[2] - box.min[2])} m). Todas las cotas en m.</p>
+<table class="grid tc"><tr><th>Etiqueta</th><th>Rol</th><th>Set</th><th>Cant.</th><th>X</th><th>Y</th><th>Z</th><th>Desde cara −X</th><th>Desde cara −Y</th><th>Altura sobre fondo</th><th>Prof. bajo cara superior</th><th>Descripción</th></tr>${rows}</table>
+<h3>4.3 Planos de ubicación</h3>
+<figure class="plan">${buildPlanSvg(sensors, box)}<figcaption>Figura: planta de ubicación de termocuplas con cotas desde las caras −X y −Y.</figcaption></figure>
+<figure class="plan">${buildElevationSvg(sensors, box)}<figcaption>Figura: elevación de ubicación de termocuplas con cotas desde el fondo (derecha del punto) y desde la cara superior (p, izquierda).</figcaption></figure>
+${scenarios.length ? `<h3>4.4 Temperatura predicha en las termocuplas</h3>${chart}
+<table class="grid"><tr><th rowspan="2">Curva / TC</th><th rowspan="2">Rol</th>${peakHead}</tr><tr>${peakSub}</tr>${peakRows}</table>
+<h3>4.5 Verificación de representatividad</h3>${rep || '<p>Sin verificación en la memoria de cálculo.</p>'}` : ''}`;
+}
+
 const LIMITATIONS = [
   'Modelo térmico 3D de volúmenes finitos en malla regular de celdas cúbicas (dx); la geometría se aproxima por voxelización, por lo que las superficies inclinadas o curvas quedan escalonadas y los resultados dependen del tamaño de celda.',
   'Integración temporal con Euler implícito (θ = 1) con una corrección de Picard por paso para la edad equivalente; el resultado depende del paso de tiempo dt.',
@@ -165,6 +244,7 @@ const LIMITATIONS = [
   'El suelo se modela como medio conductivo con temperatura constante en el fondo del dominio y caras laterales adiabáticas.',
   'Las tuberías se acoplan por celda con resistencia radial en serie (convección interior, pared y radio equivalente de Peaceman), agua con propiedades constantes y temperatura del agua marchada por tramos (efectividad–NTU); no se modela la distorsión local del campo alrededor del tubo ni la pérdida de carga.',
   'Esfuerzo y fisuración simplificados (ACI 207.2R / JCI): σ<sub>t</sub> = K<sub>r</sub>·E<sub>eff</sub>·α·ΔT con K<sub>r</sub> = 0.5 y φ = 1.0, resistencia con ACI 209 y E con ACI 318. No sustituye un análisis termomecánico con restricción real, y el índice se evalúa solo después de t = 12 h.',
+  'Termocuplas: la T predicha en cada sensor es una interpolación trilineal de la malla de volúmenes finitos en la posición del sensor; la lectura real de un termopar embebido depende además de su instalación y del retardo del cable y del registrador.',
   'Resultados verificables únicamente dentro de las hipótesis anteriores; el ingeniero responsable debe validar la aplicabilidad al proyecto y contrastar con mediciones en obra.',
 ];
 
@@ -174,6 +254,12 @@ body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 10.5pt; color: #1b
 h1 { font-size: 26pt; color: #1f3a5f; margin: 0 0 6pt; }
 h2 { font-size: 15pt; color: #1f3a5f; border-bottom: 2px solid #1f3a5f; padding-bottom: 2pt; margin-top: 18pt; page-break-after: avoid; }
 h3 { font-size: 12pt; color: #2b5d9b; margin: 12pt 0 4pt; page-break-after: avoid; }
+table.tc { font-size: 8.5pt; }
+table.tc td:first-child { white-space: nowrap; }
+.dot { display: inline-block; width: 8pt; height: 8pt; border-radius: 50%; margin-right: 4pt; border: 1px solid #555; vertical-align: -1pt; }
+td.desc { font-size: 8pt; color: #52606d; }
+figure.plan { page-break-inside: avoid; }
+figure.plan svg { max-width: 100%; height: auto; }
 h4 { font-size: 10.5pt; margin: 10pt 0 3pt; color: #1f3a5f; border-left: 3px solid #2b5d9b; padding-left: 5pt; page-break-after: avoid; }
 .cover { text-align: left; padding-top: 70mm; page-break-after: always; }
 .cover .sub { font-size: 14pt; color: #52606d; }
@@ -208,7 +294,9 @@ export function buildReportHtml(
   const memory = scenarios
     .map((s, i) => `<h3>2.${i + 1} ${SCENARIO_NAMES[s]}</h3>${memoryHtml(results[s]!)}`)
     .join('');
+  const instr = instrumentationHtml(input, results, chartImages);
   const figures = Object.entries(chartImages)
+    .filter(([id]) => !(id === 'termocuplas' && instr))
     .map(
       ([id, url]) =>
         `<figure><img src="${esc(url)}" alt="${esc(id)}" /><figcaption>${esc(CHART_CAPTIONS[id] ?? id)}</figcaption></figure>`,
@@ -229,7 +317,8 @@ ${memory || '<p>Sin resultados calculados.</p>'}
 <div class="pagebreak"></div>
 ${resultsHtml(input, results)}
 ${figures ? `<h3>Gráficas</h3>${figures}` : ''}
-<h2>4. Hipótesis y limitaciones</h2>
+${instr}
+<h2>${instr ? '5' : '4'}. Hipótesis y limitaciones</h2>
 <ul class="lim">${LIMITATIONS.map((l) => `<li>${l}</li>`).join('')}</ul>
 </body></html>`;
 }

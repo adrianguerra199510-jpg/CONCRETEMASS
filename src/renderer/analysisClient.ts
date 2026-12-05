@@ -1,8 +1,12 @@
-import type { ProjectInput, ScenarioId, ScenarioResult, WorkerMessage } from '../shared/types';
+import type { ProjectInput, ScenarioId, ScenarioResult, Sensor, WorkerMessage } from '../shared/types';
+
+/** Mensaje de resultado extendido del worker: incluye las termocuplas usadas (si se ubicaron automáticamente). */
+export type ResultMessageExt = Extract<WorkerMessage, { type: 'result' }> & { sensors?: Sensor[] };
+export type WorkerMessageExt = Exclude<WorkerMessage, { type: 'result' }> | ResultMessageExt;
 
 export interface RunHandlers {
   onProgress(scenario: ScenarioId, fraction: number, timeH: number): void;
-  onResult(result: ScenarioResult): void;
+  onResult(result: ScenarioResult, sensors?: Sensor[]): void;
   onError(message: string): void;
   onDone(): void;
 }
@@ -21,11 +25,11 @@ export function runAnalysis(input: ProjectInput, scenarios: ScenarioId[], h: Run
     closed = true;
     worker.terminate();
   };
-  worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
+  worker.onmessage = (e: MessageEvent<WorkerMessageExt>) => {
     const m = e.data;
     if (m.type === 'progress') h.onProgress(m.scenario, m.fraction, m.timeH);
     else if (m.type === 'result') {
-      h.onResult(m.result);
+      h.onResult(m.result, m.sensors);
       if (--pending === 0) {
         close();
         h.onDone();

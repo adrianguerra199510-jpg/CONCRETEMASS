@@ -1,14 +1,13 @@
-import type { CalcEntry, ProjectInput, ScenarioResult, TimeSeries } from '../../shared/types';
+import type { CalcEntry, ProjectInput, ScenarioResult, Sensor, TimeSeries } from '../../shared/types';
+import { makeFaceBC } from '../defaults';
 
 export function syntheticProject(): ProjectInput {
   const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]);
   const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]);
-  const face = (f: '-x' | '+x' | '-y' | '+y' | '-z' | '+z') => ({
-    face: f,
-    type: 'ambient' as const,
-    formworkR: 0.1,
-    formworkRemovalH: f === '+z' ? Infinity : 72,
-  });
+  const face = (f: '-x' | '+x' | '-y' | '+y' | '-z' | '+z') =>
+    f === '+z'
+      ? makeFaceBC(f, { kind: 'expuesta', insulationR: 0.1, insulationRemovalH: Infinity })
+      : makeFaceBC(f, { kind: 'encofrado', formworkMaterial: 'triplay18', formworkR: 0.14, formworkRemovalH: 72 });
   return {
     name: 'Proyecto <prueba>',
     bodies: [{ id: 'b1', name: 'Zapata', source: 'box', positions, indices, bbox: { min: [0, 0, 0], max: [1, 1, 1] }, selected: true }],
@@ -28,7 +27,28 @@ export function syntheticProject(): ProjectInput {
     },
     settings: { durationH: 168, dtH: 0.5, dx: 0.25, snapshotEveryH: 6 },
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
+    sensors: [],
+    sensorSettings: { autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true },
   };
+}
+
+/** Termocuplas de prueba dentro del bbox 1×1×1 de syntheticProject. */
+export function syntheticSensors(): Sensor[] {
+  const mk = (n: number, role: Sensor['role'], position: [number, number, number], set = 1): Sensor => ({
+    id: `s${n}`, label: `TC-0${n}`, role, position, redundancy: 2, auto: true, description: `Descripción ${role}`, set,
+  });
+  return [
+    mk(1, 'nucleo', [0.5, 0.5, 0.5]),
+    mk(2, 'superficieSuperior', [0.5, 0.5, 0.95]),
+    mk(3, 'superficieLateral', [0.05, 0.5, 0.5]),
+    mk(4, 'fondo', [0.5, 0.5, 0.05]),
+    mk(5, 'esquina', [0.05, 0.05, 0.95]),
+    mk(6, 'ambiente', [0.5, -1, 1]),
+  ];
+}
+
+export function withSensors(p: ProjectInput): ProjectInput {
+  return { ...p, sensors: syntheticSensors() };
 }
 
 export function syntheticResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento'): ScenarioResult {
@@ -41,6 +61,8 @@ export function syntheticResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento')
     { section: 'Hidratación', title: 'Elevación adiabática', formulaTex: '\\Delta T_{ad} = \\frac{H_u C_c \\alpha_u}{\\rho c}',
       substitutionTex: '\\frac{400\\,000 \\cdot 400 \\cdot 0.8}{2400 \\cdot 950}', result: 56.1, unit: '°C', reference: 'ACI 207.2R' },
     { section: 'Criterios', title: 'T máxima', formulaTex: 'T_{max} \\le 70', substitutionTex: '35 \\le 70', result: 35, unit: '°C', reference: 'ACI 301', pass: true },
+    { section: 'Termocuplas', title: 'Representatividad del sensor de núcleo', formulaTex: '|T_{max,TC} - T_{max}| \\le 2', substitutionTex: '|33 - 35| \\le 2',
+      result: 2, unit: '°C', reference: 'ACI 207.1R', pass: true },
     { section: 'Criterios', title: 'Fórmula inválida', formulaTex: '\\frac{', substitutionTex: 'x', result: 1, unit: '–', reference: 'n/a', pass: false },
   ];
   return {
@@ -53,6 +75,7 @@ export function syntheticResult(scenario: 'sinEnfriamiento' | 'conEnfriamiento')
       { id: 'maxDifferential', label: 'Diferencial', value: 8, limit: 19, pass: true, atTimeH: 1 },
       { id: 'crackIndex', label: 'Índice de fisuración', value: 1.8, limit: 1.45, pass: true, atTimeH: 1 },
     ],
+    sensorSeries: syntheticSensors().map((sn, i) => ({ sensorId: sn.id, temperature: [25, 30 + i, 28 + i] })),
     calcLog,
   };
 }

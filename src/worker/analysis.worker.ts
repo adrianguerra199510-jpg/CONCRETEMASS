@@ -1,11 +1,13 @@
 /// <reference lib="webworker" />
 /** Worker de análisis: voxeliza, genera trazado y ejecuta los escenarios pedidos. */
-import type { ProjectInput, ScenarioId, ScenarioResult, WorkerMessage, WorkerRequest } from '../shared/types';
+import type { ProjectInput, ScenarioId, ScenarioResult, Sensor, WorkerRequest } from '../shared/types';
+import type { WorkerMessageExt } from '../renderer/analysisClient';
 import { voxelize } from '../core/voxelize';
 import { generatePipeLayout } from '../core/pipeLayout';
 import { runScenario } from '../core/analysis';
+import { placeSensors } from '../core/sensors';
 
-function post(msg: WorkerMessage, transfer: Transferable[] = []): void {
+function post(msg: WorkerMessageExt, transfer: Transferable[] = []): void {
   (self as unknown as { postMessage(m: unknown, o: { transfer: Transferable[] }): void }).postMessage(msg, {
     transfer,
   });
@@ -16,8 +18,15 @@ function run(input: ProjectInput, scenarios: ScenarioId[]): void {
   if (bodies.length === 0) throw new Error('No hay elementos de concreto seleccionados.');
   const grid = voxelize(bodies, input.settings.dx, input.soil);
   const circuits = input.cooling.enabled ? generatePipeLayout(grid, input.cooling.layout) : [];
+  // Termocuplas: con ubicación automática se recalculan con la misma malla y los mismos circuitos del análisis.
+  let sensors: Sensor[] | undefined;
+  let runInput = input;
+  if (input.sensorSettings.autoPlace) {
+    sensors = placeSensors(grid, input.faces, circuits, input.sensorSettings);
+    runInput = { ...input, sensors };
+  }
   for (const scenario of scenarios) {
-    const result: ScenarioResult = runScenario(input, grid, circuits, scenario, (fraction, timeH) =>
+    const result: ScenarioResult = runScenario(runInput, grid, circuits, scenario, (fraction, timeH) =>
       post({ type: 'progress', scenario, fraction, timeH }),
     );
     // La malla se comparte entre escenarios: se copia la máscara para poder transferirla sin invalidar la otra.
@@ -28,7 +37,7 @@ function run(input: ProjectInput, scenarios: ScenarioId[]): void {
       buffers.add(s.temperature.buffer as ArrayBuffer);
       for (const w of s.waterTemperature) buffers.add(w.buffer as ArrayBuffer);
     }
-    post({ type: 'result', result: out }, [...buffers]);
+    post({ type: 'result', result: out, sensors }, [...buffers]);
   }
 }
 

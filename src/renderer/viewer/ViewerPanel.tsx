@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BBox, ConcreteBody, FaceId, PipeCircuit, ScenarioResult, Vec3 } from '../../shared/types';
+import type { BBox, ConcreteBody, FaceBC, FaceId, PipeCircuit, ScenarioResult, Sensor, Vec3 } from '../../shared/types';
+import { sensorDimensions } from '../../core/sensors';
+import { CONDITION_COLORS, CONDITION_LEGEND } from '../faceUi';
+import { ROLE_COLORS, ROLE_LABELS, sensorTempAt } from '../sensorUi';
+import { FaceContextMenu } from './FaceContextMenu';
 import { ThermalViewer } from './ThermalViewer';
 import { colormapCssGradient } from './colormap';
 import './viewer.css';
@@ -16,6 +20,13 @@ export interface ViewerPanelProps {
   pickMode: 'none' | 'inlet' | 'outlet';
   onFacePicked: (face: FaceId, mode: 'inlet' | 'outlet') => void;
   onCancelPick?: () => void;
+  /** Condiciones de las 6 caras. */
+  faces: FaceBC[];
+  /** Se llama al aplicar una condición desde el menú contextual (clic derecho). */
+  onFaceBCChange: (bc: FaceBC) => void;
+  sensors: Sensor[];
+  /** Caja envolvente del concreto analizado (para las medidas del tooltip). */
+  concreteBox: BBox | null;
 }
 
 type Axis = 'x' | 'y' | 'z';
@@ -100,6 +111,13 @@ export function ViewerPanel(props: ViewerPanelProps) {
   const [probe, setProbe] = useState<{ point: Vec3; temperature: number | null } | null>(null);
   const [ready, setReady] = useState(false);
   const [wire, setWire] = useState(false);
+  const [colorMode, setColorMode] = useState<boolean | null>(null); // null = automático (activo sin resultado)
+  const [showTC, setShowTC] = useState(true);
+  const [menu, setMenu] = useState<{ face: FaceId; x: number; y: number } | null>(null);
+  const [tip, setTip] = useState<{ id: string; x: number; y: number } | null>(null);
+  const colorOn = colorMode ?? !result;
+  const { faces, sensors, concreteBox } = props;
+  const menuBC = menu ? faces.find((f) => f.face === menu.face) ?? null : null;
 
   const range = useMemo(() => colorRange(result), [result]);
   const wRange = useMemo(() => waterRange(result), [result]);
@@ -140,6 +158,34 @@ export function ViewerPanel(props: ViewerPanelProps) {
     const wt = snap && snap.waterTemperature && snap.waterTemperature.length ? snap.waterTemperature : null;
     v.setWaterTemperatures(wt, wRange ?? range);
   }, [result, snap, range, wRange, ready]);
+  useEffect(() => {
+    viewerRef.current?.setFaceConditions(faces);
+  }, [faces, bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setColorByCondition(colorOn);
+  }, [colorOn, bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setHighlightFace(menu ? menu.face : null);
+  }, [menu, bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setSensors(sensors);
+  }, [sensors, bodies, ready]);
+  useEffect(() => {
+    viewerRef.current?.setShowSensors(showTC);
+  }, [showTC, ready]);
+  useEffect(() => {
+    const v = viewerRef.current;
+    if (!v) return;
+    v.onFaceContext((face, cx, cy) => {
+      const r = hostRef.current!.getBoundingClientRect();
+      setMenu({ face, x: cx - r.left, y: cy - r.top });
+    });
+    v.onSensorHover((h) => {
+      if (!h) return setTip(null);
+      const r = hostRef.current!.getBoundingClientRect();
+      setTip({ id: h.id, x: h.clientX - r.left, y: h.clientY - r.top });
+    });
+  }, [ready]);
   useEffect(() => {
     viewerRef.current?.setWireframe(wire);
   }, [wire, ready]);
@@ -244,6 +290,15 @@ export function ViewerPanel(props: ViewerPanelProps) {
           ))}
 
           <div className="cmv-sep" />
+          <label className="cmv-check" style={{ width: 'auto' }}>
+            <input type="checkbox" checked={colorOn} onChange={(e) => setColorMode(e.target.checked)} />
+            Colorear por condición
+          </label>
+          <label className="cmv-check" style={{ width: 'auto', marginTop: 4 }}>
+            <input type="checkbox" checked={showTC} onChange={(e) => setShowTC(e.target.checked)} />
+            Termocuplas
+          </label>
+          <div className="cmv-sep" />
           <div className="cmv-views">
             <button type="button" onClick={() => view('iso')}>
               Iso
@@ -299,6 +354,67 @@ export function ViewerPanel(props: ViewerPanelProps) {
           )}
         </div>
       )}
+
+      {colorOn && (
+        <div className="cmv-conds">
+          <strong>Condición de cara</strong>
+          {CONDITION_LEGEND.map((c) => (
+            <div key={c.key}>
+              <i style={{ background: CONDITION_COLORS[c.key] }} />
+              {c.label}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="cmv-help">Rueda: zoom · Izq: rotar · Medio/Shift: desplazar · Der: condición de cara</div>
+
+      {menu && menuBC && (
+        <FaceContextMenu
+          key={`${menu.face}-${menu.x}-${menu.y}`}
+          bc={menuBC}
+          x={menu.x}
+          y={menu.y}
+          bounds={{ w: hostRef.current?.clientWidth ?? 800, h: hostRef.current?.clientHeight ?? 600 }}
+          onApply={(bc) => {
+            props.onFaceBCChange(bc);
+            setMenu(null);
+          }}
+          onCancel={() => setMenu(null)}
+        />
+      )}
+
+      {tip && showTC && (() => {
+        const sn = sensors.find((x) => x.id === tip.id);
+        if (!sn) return null;
+        const d = concreteBox ? sensorDimensions(sn.position, concreteBox) : null;
+        const T = snap ? sensorTempAt(result, sn.id, snap.timeH) : null;
+        return (
+          <div className="cmv-tip" style={{ left: tip.x + 14, top: tip.y + 14 }}>
+            <b>
+              <span className="dot" style={{ background: ROLE_COLORS[sn.role] }} />
+              {sn.label} · {ROLE_LABELS[sn.role]}
+            </b>
+            <div>
+              X {sn.position[0].toFixed(2)} · Y {sn.position[1].toFixed(2)} · Z {sn.position[2].toFixed(2)} m
+            </div>
+            {d && (
+              <div>
+                Desde −X {d.fromMinX.toFixed(2)} · desde −Y {d.fromMinY.toFixed(2)} · sobre fondo {d.fromBottom.toFixed(2)} · prof.{' '}
+                {d.depthFromTop.toFixed(2)} m
+              </div>
+            )}
+            <div>
+              {sn.redundancy} TC · set {sn.set}
+            </div>
+            {T !== null && snap && (
+              <div>
+                T predicha ({fmtT(snap.timeH)} h): <b>{T.toFixed(1)} °C</b>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {probe && (
         <div className="cmv-probe">

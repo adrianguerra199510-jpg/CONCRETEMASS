@@ -15,6 +15,8 @@ import type {
   ProjectInput,
   ScenarioId,
   ScenarioResult,
+  Sensor,
+  SensorSettings,
   SoilProps,
 } from '../shared/types';
 import { createDefaultProject, defaultFaces } from './defaults';
@@ -37,6 +39,8 @@ export interface AppState {
   error: string | null;
   previewCircuits: PipeCircuit[];
   previewLength: number; // m
+  /** Se incrementa para forzar la reubicación automática de termocuplas. */
+  sensorNonce: number;
 }
 
 export type Action =
@@ -47,7 +51,9 @@ export type Action =
   | { type: 'pick/set'; mode: PickMode }
   | { type: 'run/start'; scenarios: ScenarioId[] }
   | { type: 'run/progress'; scenario: ScenarioId; fraction: number }
-  | { type: 'run/result'; result: ScenarioResult }
+  | { type: 'run/result'; result: ScenarioResult; sensors?: Sensor[] }
+  | { type: 'sensors/set'; sensors: Sensor[] }
+  | { type: 'sensors/relocate' }
   | { type: 'run/finish' }
   | { type: 'run/error'; message: string }
   | { type: 'preview/set'; circuits: PipeCircuit[]; length: number };
@@ -65,6 +71,7 @@ export function initialState(project: ProjectInput = createDefaultProject()): Ap
     error: null,
     previewCircuits: [],
     previewLength: 0,
+    sensorNonce: 0,
   };
 }
 
@@ -109,7 +116,13 @@ export function reducer(s: AppState, a: Action): AppState {
         visibleScenario: a.result.scenario,
         snapshotIndex: peakIndex(a.result),
         stale: false,
+        // Termocuplas realmente usadas por el worker (misma malla y trazado); no marca el proyecto como modificado.
+        project: a.sensors ? { ...s.project, sensors: a.sensors } : s.project,
       };
+    case 'sensors/set':
+      return { ...s, project: { ...s.project, sensors: a.sensors } };
+    case 'sensors/relocate':
+      return { ...s, sensorNonce: s.sensorNonce + 1 };
     case 'run/finish':
       return { ...s, running: false };
     case 'run/error':
@@ -150,10 +163,14 @@ export function useProjectActions() {
       patchSoil: (c: Partial<SoilProps>) =>
         update((p) => {
           const soil = { ...p.soil, ...c };
-          // La cara inferior es adiabática cuando hay suelo (el fondo del suelo tiene T fija).
+          // La cara inferior es 'suelo' si hay suelo modelado (el fondo del suelo tiene T fija) y 'expuesta' si se desactiva.
           const faces =
             c.enabled !== undefined && c.enabled !== p.soil.enabled
-              ? p.faces.map((f) => (f.face === '-z' ? { ...f, type: soil.enabled ? ('adiabatic' as const) : ('ambient' as const) } : f))
+              ? p.faces.map((f) =>
+                  f.face === '-z'
+                    ? { ...f, kind: soil.enabled ? ('suelo' as const) : ('expuesta' as const), contactTemperature: soil.deepTemperature }
+                    : f,
+                )
               : p.faces;
           return { ...p, soil, faces };
         }),
@@ -165,6 +182,16 @@ export function useProjectActions() {
       patchLayout: (c: Partial<PipeLayoutParams>) =>
         update((p) => ({ ...p, cooling: { ...p.cooling, layout: { ...p.cooling.layout, ...c } } })),
       patchSettings: (c: Partial<AnalysisSettings>) => update((p) => ({ ...p, settings: { ...p.settings, ...c } })),
+      setFace: (bc: FaceBC) => update((p) => ({ ...p, faces: p.faces.map((x) => (x.face === bc.face ? bc : x)) })),
+      patchSensorSettings: (c: Partial<SensorSettings>) =>
+        update((p) => ({ ...p, sensorSettings: { ...p.sensorSettings, ...c } })),
+      /** Edición manual de una termocupla: la marca como manual y desactiva la ubicación automática. */
+      patchSensor: (id: string, c: Partial<Sensor>) =>
+        update((p) => ({
+          ...p,
+          sensors: p.sensors.map((x) => (x.id === id ? { ...x, ...c, auto: false } : x)),
+          sensorSettings: { ...p.sensorSettings, autoPlace: false },
+        })),
       patchCriteria: (c: Partial<Criteria>) => update((p) => ({ ...p, criteria: { ...p.criteria, ...c } })),
     };
   }, [dispatch]);
@@ -180,7 +207,7 @@ export function useRunAnalysis() {
       dispatch({ type: 'run/start', scenarios });
       handle.current = runAnalysis(state.project, scenarios, {
         onProgress: (scenario, fraction) => dispatch({ type: 'run/progress', scenario, fraction }),
-        onResult: (result) => dispatch({ type: 'run/result', result }),
+        onResult: (result, sensors) => dispatch({ type: 'run/result', result, sensors }),
         onError: (message) => dispatch({ type: 'run/error', message }),
         onDone: () => dispatch({ type: 'run/finish' }),
       });
