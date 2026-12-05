@@ -367,6 +367,50 @@ export interface StressSettings {
   /** Factores de ajuste del usuario (calibración / adiciones), 1.0 = modelo. */
   autogenousFactor: number;
   dryingFactor: number;
+  /** Ancho de fisura (CIRIA C660 / EN 1992-1-1 §7.3): armadura superficial de control de fisuras. */
+  crackWidth: CrackWidthSettings;
+}
+
+export interface CrackWidthSettings {
+  enabled: boolean;
+  /** false = concreto sin armadura superficial (no se puede limitar el ancho; se informa). */
+  reinforced: boolean;
+  barDiameter: number; // mm
+  barSpacing: number; // mm (por cara, en cada dirección)
+  cover: number; // mm
+  steelE: number; // GPa (200)
+  fyk: number; // MPa (420–500)
+  /** k1 adherencia (0.8 barras corrugadas). */
+  k1: number;
+  /** Ancho límite, mm (p.ej. 0.3 general, 0.2 agresivo/estanqueidad). */
+  wLimit: number;
+}
+
+export interface CrackWidthZone {
+  zone: 'critico' | 'superior' | 'lateral' | 'interior';
+  label: string; // 'Punto crítico', 'Cara superior', 'Caras laterales', 'Interior'
+  minCrackIndex: number;
+  sigma1: number; // MPa en el instante del mín I_cr de la zona
+  timeH: number;
+  position: Vec3;
+  cracked: boolean; // I_cr < 1.0
+  epsR: number; // µm/m deformación restringida = σ1/E_ef
+  epsCtu: number; // µm/m capacidad de deformación a tracción = f_t/E
+  epsCr: number; // µm/m deformación que induce fisura = max(0, ε_r − 0.5·ε_ctu) si fisurado; 0 si no
+  hcEff: number; // mm
+  rhoPEff: number; // –
+  srMax: number; // mm (NaN si sin armadura)
+  wk: number; // mm (0 si no fisurado; NaN si sin armadura y fisurado)
+  wLimit: number;
+  pass: boolean;
+}
+
+export interface CrackWidthResult {
+  zones: CrackWidthZone[];
+  /** Armadura mínima de control de fisuras por cara (EN 1992-1-1 §7.3.2), por metro. */
+  asMin: { AsMin: number; AsProvided: number; hcEff: number; kc: number; k: number; fctEff: number; pass: boolean };
+  /** Advertencias (p.ej. sin armadura con fisura esperada). */
+  notes: string[];
 }
 
 export interface StressSnapshot {
@@ -404,6 +448,8 @@ export interface StressResult {
   };
   /** Mínimo I_cr en el tiempo por elemento (mapa de riesgo). */
   minCrackIndexField: Float32Array;
+  /** Estimación del ancho de fisura (si stress.crackWidth.enabled). */
+  crackWidth?: CrackWidthResult;
   /** Retracción autógena final (en t_final) promedio del concreto y retracción por secado máx. en superficie, µm/m. */
   shrinkageSummary: { autogenousFinal: number; dryingSurfaceMax: number };
   /** Fracción del volumen de concreto con mín I_cr < criterio. */
@@ -476,7 +522,7 @@ export interface TimeSeries {
 }
 
 export interface CriteriaCheck {
-  id: 'maxTemperature' | 'maxDifferential' | 'crackIndex' | 'crackIndexFEM';
+  id: 'maxTemperature' | 'maxDifferential' | 'crackIndex' | 'crackIndexFEM' | 'crackWidth';
   label: string;
   value: number;
   limit: number;

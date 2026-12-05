@@ -236,6 +236,40 @@ Notación: f_cm = fc28 + 8 MPa, t en días.
   - Valores de ε_cbs0 y ε_cds0 para f_cm = 38 MPa y clase 42.5N, comparados contra el cálculo a mano.
   - Con includeAutogenous y includeDrying en false, los resultados son idénticos a los de §3.11.
 
+### 3.13 Ancho de fisura estimado (CIRIA C660 + EN 1992-1-1 §7.3)
+Se calcula después del análisis FEM en cada escenario, a partir de los resultados mecánicos y sin un modelo de fisuración explícito (el FEM es elástico con envejecimiento).
+- **Zonas.**
+  - 'critico': el elemento crítico global.
+  - 'superior': elementos con cara +z en contorno.
+  - 'lateral': elementos con caras ±x/±y en contorno.
+  - 'interior': el resto.
+  - Por zona se toma el elemento y el instante con mín I_cr (t > 12 h).
+- **Deformaciones** (en ese instante):
+  - ε_r = σ₁/E_ef, con E_ef = ψ·E(t_e). Es la deformación restringida; ya incluye la restricción real y la fluencia JCI.
+  - ε_ctu = f_t(t_e)/E(t_e).
+  - Fisurado si I_cr < 1.0. Entonces ε_cr = max(0, ε_r − 0.5·ε_ctu) (CIRIA C660, ec. de deformación inductora de fisura). Si no está fisurado, ε_cr = 0 y w_k = 0.
+- **Armadura** (por metro y cara):
+  - A_s,prov = (π·φ²/4)·1000/s.
+  - h_c,eff = min(2.5·(c + φ/2), h/2), con h = dimensión mínima del elemento de concreto (bbox) en mm.
+  - ρ_p,eff = A_s,prov/(1000·h_c,eff).
+- **Separación máxima de fisuras:** s_r,max = 3.4·c + 0.425·k₁·φ/ρ_p,eff (EN 1992-1-1 ec. 7.11, con k₂ = 1.0 para tracción pura).
+- **Ancho:** w_k = s_r,max·ε_cr. Cumple si w_k ≤ wLimit.
+- **Sin armadura** (reinforced = false):
+  - Si hay fisura esperada, w_k = NaN y la zona no cumple, con la nota: "Concreto sin armadura superficial: el ancho no se puede controlar; se espera una fisura concentrada. Se recomienda armadura de control de fisuras o reducir la restricción."
+  - Si no hay fisura esperada, cumple.
+- **A_s,min** (EN 1992-1-1 §7.3.2):
+  - A_s,min = k_c·k·f_ct,eff·A_ct/σ_s.
+  - k_c = 1.0 (tracción por restricción).
+  - k = 1.0 para h ≤ 300 mm, 0.65 para h ≥ 800 mm, e interpolación lineal entre ambos (h en mm, dimensión mínima).
+  - f_ct,eff = f_t en el instante crítico.
+  - A_ct = 1000·h_c,eff (mm²/m, zona traccionada superficial por cara).
+  - σ_s = fyk.
+  - Se compara con A_s,prov. Si reinforced = false, pass = false.
+- **CriteriaCheck 'crackWidth':** máx w_k de las zonas ≤ wLimit. Si no hay armadura y hay fisura esperada, no cumple.
+- **calcLog**, sección 'Ancho de fisura': en el punto crítico, fórmulas y sustitución de ε_r, ε_ctu, ε_cr, h_c,eff, ρ_p,eff, s_r,max, w_k y A_s,min, más la tabla resumen por zona. Referencias: CIRIA C660 (Bamforth 2007), EN 1992-1-1 §7.3 y EN 1992-3.
+- Limitación declarada: es una estimación a partir de un análisis elástico sin fisuración explícita. La fisura real redistribuye esfuerzos, y w_k es un valor característico de diseño, no una predicción exacta.
+- **Pruebas:** cálculo a mano de s_r,max y w_k con φ = 16, s = 150, c = 50, ε_cr = 100 µε; A_s,min con h = 2500, h_c,eff, k = 0.65; zona no fisurada → w_k = 0; sin armadura y fisurado → NaN y no cumple.
+
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
 
@@ -290,6 +324,9 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 
 ### 4.3 Esfuerzos en la UI
 - **Panel "9. Esfuerzos y agrietamiento":** activar, intervalo, agrupación, ν, suelo E y ν, balasto, ψ JCI y niveles de I_cr. Subsección "Retracción (fib MC2010)": casillas autógena y secado, clase de cemento, HR % y factores de ajuste.
+- **Subsección "Ancho de fisura (CIRIA C660)" del panel 9:** activar, con/sin armadura, φ, s, c, E_s, fyk, k₁ y w_lim.
+- **Resultados:** tarjeta con w_k máx vs w_lim y A_s,min vs A_s,prov, y una tabla por zona.
+- **Reporte:** subsección "Estimación del ancho de fisura" dentro de la de esfuerzos, con método, fórmulas sustituidas del calcLog, tabla por zona (I_cr, σ₁, ε_r, ε_ctu, ε_cr, s_r,max, w_k, w_lim, cumple), A_s,min, notas y limitación.
 - **Gráficas de retracción:** deformación libre en el punto crítico (térmica, autógena, secado y total, en µm/m).
 - **Visor.**
   - Selector "Campo: Temperatura / Esfuerzo σ₁ / Índice de fisuración / Riesgo (mín I_cr)" en las tapas de sección, con leyenda y unidades.
@@ -337,7 +374,7 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 
 ## 5. Proyecto por defecto (demo)
 Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con encofrado de triplay 18 mm retirado a las 72 h; +z expuesta con manta R = 0.1 retirada a las 168 h; −z suelo (modelado). Termocuplas: autoPlace, profundidad 0.05 m, redundancia 2, separación de núcleos 10 m, esquina, fondo y agua activados. Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
-Esfuerzos: enabled true, everyH 3, coarsen 0, ν 0.18, soilE 50, soilPoisson 0.3, balasto 50, ψ 0.42/0.65/3/5, autógena y secado activados, clase 32.5R_42.5N, HR 60 %, factores 1.0.
+Esfuerzos: enabled true, everyH 3, coarsen 0, ν 0.18, soilE 50, soilPoisson 0.3, balasto 50, ψ 0.42/0.65/3/5, autógena y secado activados, clase 32.5R_42.5N, HR 60 %, factores 1.0. Ancho de fisura: enabled true, reinforced true, φ 16 mm, s 200 mm, c 75 mm, E_s 200 GPa, fyk 420 MPa, k₁ 0.8, w_lim 0.3 mm.
 Etapas: modo `unico`, liftHeight 1.25 m, liftIntervalH 72 h. Optimizador:
 - spacings [0.75, 1.0, 1.25]
 - flows [15, 25, 40]
