@@ -459,6 +459,31 @@ export interface StressResult {
   solverStats: { steps: number; avgIterations: number; elements: number; elapsedS: number };
 }
 
+// ───────────────────────────── Validación en campo (anexo) ─────────────────────────────
+
+/** Lectura de campo de una termocupla. */
+export interface FieldReading {
+  sensorId: string;
+  timeH: number; // horas desde t = 0 del análisis
+  temperature: number; // °C medida
+}
+
+export interface FieldValidationSettings {
+  /** Intervalo de la tabla del anexo, h (1 = cada hora). */
+  intervalH: number;
+  /** Fecha y hora real de t = 0 (inicio del vaciado), ISO local 'YYYY-MM-DDTHH:mm'. Vacío = solo horas. */
+  startDateTime: string;
+  /** Escenario cuyas predicciones se comparan. */
+  scenario: ScenarioId;
+  /** Sensores incluidos (vacío = todos los de concreto + ambiente; agua opcional). */
+  sensorIds: string[];
+  includeWater: boolean;
+  /** Tolerancia de aceptación |medido − teórico|, °C (≈ 3–5). */
+  toleranceC: number;
+  /** Lecturas medidas importadas (CSV) o capturadas. */
+  readings: FieldReading[];
+}
+
 // ───────────────────────────── Análisis ─────────────────────────────
 
 export interface AnalysisSettings {
@@ -492,6 +517,8 @@ export interface ProjectInput {
   optimizer: OptimizerSettings;
   /** Análisis de esfuerzos FEM. Si falta, se usan los valores por defecto con enabled = false. */
   stress?: StressSettings;
+  /** Anexo de validación en campo. */
+  fieldValidation?: FieldValidationSettings;
 }
 
 export type ScenarioId = 'sinEnfriamiento' | 'conEnfriamiento';
