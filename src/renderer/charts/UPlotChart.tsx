@@ -1,23 +1,22 @@
 import { useEffect, useRef } from 'react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
+import { composeChartImage } from '../report/chartCanvas';
 
 /** Registro de gráficas vivas, para exportarlas como PNG al reporte. */
-const registry = new Map<string, uPlot>();
+interface Entry { u: uPlot; title: string; xLabel: string; yLabel: string; y2Label?: string; series: ChartSeries[]; cssWidth: () => number }
+const registry = new Map<string, Entry>();
 
-/** PNG (dataURL) con fondo blanco de cada gráfica visible. */
+/**
+ * PNG (dataURL) con fondo blanco de cada gráfica visible. El canvas de uPlot no incluye título ni leyenda (son DOM):
+ * se compone una imagen nueva con título arriba y leyenda (color + nombre de cada serie visible) y rótulos de ejes debajo.
+ */
 export function exportChartImages(): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [id, u] of registry) {
-    const src = u.ctx.canvas;
-    const c = document.createElement('canvas');
-    c.width = src.width;
-    c.height = src.height;
-    const g = c.getContext('2d')!;
-    g.fillStyle = '#ffffff';
-    g.fillRect(0, 0, c.width, c.height);
-    g.drawImage(src, 0, 0);
-    out[id] = c.toDataURL('image/png');
+  for (const [id, e] of registry) {
+    const items = e.series.filter((_, i) => e.u.series[i + 1]?.show !== false).map((x) => ({ label: x.label, color: x.color, dash: x.dash }));
+    const axes = e.y2Label ? `${e.yLabel} / ${e.y2Label}` : e.yLabel;
+    out[id] = composeChartImage(e.u.ctx.canvas, e.cssWidth(), e.title, e.xLabel, axes, items).toDataURL('image/png');
   }
   return out;
 }
@@ -77,12 +76,12 @@ export function UPlotChart({ id, title, xLabel = 'Tiempo (h)', yLabel, y2Label, 
     };
     if (y2Label) (opts.scales as Record<string, uPlot.Scale>).y2 = {};
     const u = new uPlot(opts, data as uPlot.AlignedData, el);
-    registry.set(id, u);
+    registry.set(id, { u, title, xLabel, yLabel, y2Label, series, cssWidth: () => u.width });
     const ro = new ResizeObserver(() => u.setSize({ width: Math.max(240, el.clientWidth), height }));
     ro.observe(el);
     return () => {
       ro.disconnect();
-      if (registry.get(id) === u) registry.delete(id);
+      if (registry.get(id)?.u === u) registry.delete(id);
       u.destroy();
     };
   }, [id, title, xLabel, yLabel, y2Label, series, data, yRange, height]);

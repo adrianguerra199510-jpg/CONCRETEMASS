@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import type { ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
-import { ROLE_LABELS, isWaterRole, sensorColor } from '../sensorUi';
+import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { UPlotChart } from './UPlotChart';
 import type { ChartSeries } from './UPlotChart';
 
@@ -11,8 +11,6 @@ const SIN = '#1f77b4';
 const CON = '#d62728';
 const clean = (a: number[]): Col => a.map((v) => (Number.isFinite(v) ? v : null));
 const limit = (n: number, v: number): Col => new Array(n).fill(v);
-
-const SCENARIO_LABEL: Record<ScenarioId, string> = { sinEnfriamiento: 'sin enfriamiento', conEnfriamiento: 'con enfriamiento' };
 
 export function ResultCharts({ project, results, visibleScenario }: { project: ProjectInput; results: Results; visibleScenario?: ScenarioId }) {
   const sin = results.sinEnfriamiento;
@@ -71,22 +69,9 @@ export function ResultCharts({ project, results, visibleScenario }: { project: P
   // Temperatura predicha en termocuplas: escenario visible, una serie por sensor (sin agua si no hay enfriamiento).
   const tcResult = (visibleScenario && results[visibleScenario]) || ref;
   const tc = useMemo(() => {
-    if (!tcResult || !tcResult.sensorSeries?.length) return null;
-    const n = tcResult.series.timeH.length;
-    const withWater = tcResult.scenario === 'conEnfriamiento' && project.cooling.enabled;
-    const s: ChartSeries[] = [];
-    const d: Col[] = [];
-    project.sensors.forEach((sn, i) => {
-      if (!withWater && isWaterRole(sn.role)) return;
-      const ss = tcResult.sensorSeries.find((x) => x.sensorId === sn.id);
-      if (!ss) return;
-      const col = clean(ss.temperature);
-      while (col.length < n) col.push(null);
-      s.push({ label: `${sn.label} ${ROLE_LABELS[sn.role]}`, color: sensorColor(i), dash: sn.role === 'ambiente' ? [2, 3] : undefined });
-      d.push(col.slice(0, n));
-    });
-    return s.length ? { s, d, t: Array.from(tcResult.series.timeH) } : null;
-  }, [tcResult, project.sensors, project.cooling.enabled]);
+    const b = buildTcSeries(project, tcResult);
+    return b ? { s: b.series.map(({ label, color, dash }): ChartSeries => ({ label, color, dash })), d: b.series.map((x) => x.y), t: b.x } : null;
+  }, [tcResult, project]);
 
   if (!built) return null;
   const { t, temps, diff, ci, water } = built;

@@ -102,8 +102,10 @@ const DIRS: { f: FaceId; d: Vec3 }[] = [
  * Distancia (m) de cada celda de concreto a la cara de pérdida más cercana (NaN fuera del concreto; INF si no hay).
  * Caras de pérdida: cara libre (aire/borde) con kind ≠ 'adiabatica'. Cara contra celda de suelo modelada: pérdida
  * reducida, distancia ×2 (ARQUITECTURA 3.8 punto 1). La distancia es a los centros de cara (red doble de paso dx/2).
+ * Con enfriamiento, las celdas de concreto atravesadas por tramos de tubería (muestreo cada dx/4, peso 1.0) también son
+ * fuentes de pérdida (ARQUITECTURA 3.8 punto 1b), de modo que el núcleo queda entre tuberías y lejos de superficies.
  */
-function lossDistance(grid: VoxelGrid, faces: FaceBC[]): Float64Array {
+function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] = []): Float64Array {
   const { nx, ny, nz, dx, mask } = grid;
   const Lx = 2 * nx + 1;
   const Ly = 2 * ny + 1;
@@ -137,6 +139,25 @@ function lossDistance(grid: VoxelGrid, faces: FaceBC[]): Float64Array {
           }
         }
       }
+  // Tuberías internas: fuente en el centro de cada celda de concreto atravesada (muestreo cada dx/4 sobre cada tramo).
+  for (const c of circuits) {
+    for (let q = 1; q < c.points.length; q++) {
+      const a = c.points[q - 1];
+      const b = c.points[q];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      const n = Math.max(1, Math.ceil(len / (dx / 4)));
+      for (let m = 0; m <= n; m++) {
+        const t = m / n;
+        const i = Math.floor((a[0] + (b[0] - a[0]) * t - grid.origin[0]) / dx);
+        const j = Math.floor((a[1] + (b[1] - a[1]) * t - grid.origin[1]) / dx);
+        const k = Math.floor((a[2] + (b[2] - a[2]) * t - grid.origin[2]) / dx);
+        if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) continue;
+        if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE) continue;
+        air[2 * i + 1 + Lx * (2 * j + 1 + Ly * (2 * k + 1))] = 1;
+        anyAir = true;
+      }
+    }
+  }
   const dA = anyAir ? edt3d(air, Lx, Ly, Lz) : null;
   const dS = anySoil ? edt3d(soil, Lx, Ly, Lz) : null;
   const half = dx / 2;
@@ -172,6 +193,78 @@ function faceR0(bc: FaceBC | undefined): number {
   }
 }
 
+/**
+ * Deriva los sensores de un set a partir de la posición del núcleo (m): núcleo, superficie superior, lateral y fondo
+ * (ARQUITECTURA 3.8 punto 3). Devuelve sensores con id/label provisionales (los reasigna quien los use).
+ */
+export function deriveSetSensors(grid: VoxelGrid, faces: FaceBC[], core: Vec3, set: number, settings: SensorSettings): Sensor[] {
+  const { nx, ny, nz, dx, mask, origin } = grid;
+  const depth = settings.surfaceDepth;
+  const red = Math.max(1, settings.redundancy);
+  const faceOf = (f: FaceId) => faces.find((b) => b.face === f);
+  const out: Sensor[] = [];
+  const push = (role: SensorRole, position: Vec3, description: string) => {
+    out.push({
+      id: `tc-set${set}-${role}`, label: '', role,
+      position: [round3(position[0]), round3(position[1]), round3(position[2])],
+      redundancy: red, auto: true, description, set,
+    });
+  };
+  const cellAt = (p: Vec3): [number, number, number] | null => {
+    const i = Math.floor((p[0] - origin[0]) / dx + 1e-9);
+    const j = Math.floor((p[1] - origin[1]) / dx + 1e-9);
+    const k = Math.floor((p[2] - origin[2]) / dx + 1e-9);
+    if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) return null;
+    return mask[i + nx * (j + ny * k)] === CELL_CONCRETE ? [i, j, k] : null;
+  };
+  let cell = cellAt(core);
+  if (!cell) {
+    // El punto cae fuera del concreto: se usa la celda de concreto más cercana.
+    let bd = Infinity;
+    for (let k = 0; k < nz; k++)
+      for (let j = 0; j < ny; j++)
+        for (let i = 0; i < nx; i++) {
+          if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE) continue;
+          const dd = Math.hypot(origin[0] + (i + 0.5) * dx - core[0], origin[1] + (j + 0.5) * dx - core[1], origin[2] + (k + 0.5) * dx - core[2]);
+          if (dd < bd - EPS) { bd = dd; cell = [i, j, k]; }
+        }
+  }
+  if (!cell) return out;
+  const [ci, cj, ck] = cell;
+  const [x, y, z] = [round3(core[0]), round3(core[1]), round3(core[2])];
+  let top = NaN;
+  for (let k = nz - 1; k >= 0; k--) if (mask[ci + nx * (cj + ny * k)] === CELL_CONCRETE) { top = origin[2] + (k + 1) * dx; break; }
+  let bottom = NaN;
+  for (let k = 0; k < nz; k++) if (mask[ci + nx * (cj + ny * k)] === CELL_CONCRETE) { bottom = origin[2] + k * dx; break; }
+  push('nucleo', [x, y, z], 'Núcleo — punto más alejado de superficies con pérdida y de tuberías');
+  push('superficieSuperior', [x, y, top - depth], `Superficie superior — ${depth * 1000} mm bajo la cara superior, misma (x, y) del núcleo`);
+  // Lateral: cara vertical de pérdida más cercana a la cota del núcleo.
+  let bestD = Infinity;
+  let bestPos: Vec3 | null = null;
+  for (const { f, d } of DIRS.slice(0, 4)) {
+    let i = ci, j = cj;
+    for (;;) {
+      const ni = i + d[0], nj = j + d[1];
+      if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || mask[ni + nx * (nj + ny * ck)] !== CELL_CONCRETE) break;
+      i = ni; j = nj;
+    }
+    const ni = i + d[0], nj = j + d[1];
+    const free = ni < 0 || ni >= nx || nj < 0 || nj >= ny || mask[ni + nx * (nj + ny * ck)] === CELL_AIR;
+    const kd = faceOf(f)?.kind;
+    if (!free || !kd || kd === 'adiabatica') continue;
+    const coord = d[0] !== 0 ? origin[0] + (d[0] < 0 ? i : i + 1) * dx : origin[1] + (d[1] < 0 ? j : j + 1) * dx;
+    const cur = d[0] !== 0 ? x : y;
+    const dd = Math.abs(coord - cur);
+    if (dd < bestD - EPS) {
+      bestD = dd;
+      bestPos = d[0] !== 0 ? [coord - d[0] * depth, y, z] : [x, coord - d[1] * depth, z];
+    }
+  }
+  if (bestPos) push('superficieLateral', bestPos, `Superficie lateral — ${depth * 1000} mm hacia adentro de la cara vertical más cercana, a la cota del núcleo`);
+  if (settings.includeBottom) push('fondo', [x, y, bottom + depth], `Fondo — ${depth * 1000} mm sobre la cara inferior, misma (x, y) del núcleo`);
+  return out;
+}
+
 export const placeSensors: PlaceSensorsFn = (grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[], settings: SensorSettings): Sensor[] => {
   const { nx, ny, nz, dx, mask, origin } = grid;
   const bb = concreteBBox(grid);
@@ -181,7 +274,8 @@ export const placeSensors: PlaceSensorsFn = (grid: VoxelGrid, faces: FaceBC[], c
   if (!hasConcrete) return sensors;
   const depth = settings.surfaceDepth;
   const red = Math.max(1, settings.redundancy);
-  const dist = lossDistance(grid, faces);
+  // Con circuitos (enfriamiento activo) las tuberías internas actúan como fuentes de pérdida en la EDT.
+  const dist = lossDistance(grid, faces, circuits);
   const faceOf = (f: FaceId) => faces.find((b) => b.face === f);
 
   const push = (role: SensorRole, position: Vec3, description: string, set: number, redundancy: number, circuitId?: string) => {
@@ -204,75 +298,66 @@ export const placeSensors: PlaceSensorsFn = (grid: VoxelGrid, faces: FaceBC[], c
   const nSets = Math.max(1, Math.ceil(L / settings.maxCoreSpacing - 1e-9));
   const stripLen = L / nSets;
   const cen: Vec3 = [(bb.min[0] + bb.max[0]) / 2, (bb.min[1] + bb.max[1]) / 2, (bb.min[2] + bb.max[2]) / 2];
+  const tol = 1e-6 * dx;
 
-  interface Core { i: number; j: number; k: number; pos: Vec3 }
-  const cores: Core[] = [];
+  const cores: Vec3[] = [];
   for (let s = 0; s < nSets; s++) {
     const lo = bb.min[axis] + s * stripLen;
     const hi = lo + stripLen;
     const sc: Vec3 = [cen[0], cen[1], cen[2]];
     sc[axis] = (lo + hi) / 2;
-    let best: Core | null = null;
+    // Celdas de la franja y distancia máxima.
+    const strip: number[] = [];
     let bd = -1;
-    let bdc = Infinity;
     for (let k = 0; k < nz; k++)
       for (let j = 0; j < ny; j++)
         for (let i = 0; i < nx; i++) {
           const c = i + nx * (j + ny * k);
           if (mask[c] !== CELL_CONCRETE) continue;
-          const p: Vec3 = [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
-          const a = p[axis];
+          const a = origin[axis] + ((axis === 0 ? i : j) + 0.5) * dx;
           // franja [lo, hi); la última incluye su extremo
           if (a < lo - EPS || (a >= hi - EPS && s < nSets - 1) || a > hi + EPS) continue;
-          const dc = Math.hypot(p[0] - sc[0], p[1] - sc[1], p[2] - sc[2]);
-          const d = dist[c];
-          if (d > bd + EPS || (Math.abs(d - bd) <= EPS && dc < bdc - EPS)) {
-            bd = d;
-            bdc = dc;
-            best = { i, j, k, pos: p };
-          }
+          strip.push(c);
+          if (dist[c] > bd) bd = dist[c];
         }
-    if (best) cores.push(best);
-  }
-
-  const columnTop = (i: number, j: number): number => {
-    for (let k = nz - 1; k >= 0; k--) if (mask[i + nx * (j + ny * k)] === CELL_CONCRETE) return origin[2] + (k + 1) * dx;
-    return NaN;
-  };
-  const columnBottom = (i: number, j: number): number => {
-    for (let k = 0; k < nz; k++) if (mask[i + nx * (j + ny * k)] === CELL_CONCRETE) return origin[2] + k * dx;
-    return NaN;
-  };
-
-  cores.forEach((core, idx) => {
-    const set = idx + 1;
-    const [x, y, z] = core.pos;
-    push('nucleo', core.pos, 'Núcleo — punto más alejado de superficies con pérdida', set, red);
-    push('superficieSuperior', [x, y, columnTop(core.i, core.j) - depth], `Superficie superior — ${depth * 1000} mm bajo la cara superior, misma (x, y) del núcleo`, set, red);
-    // Lateral: cara vertical de pérdida más cercana a la cota del núcleo.
-    let bestD = Infinity;
-    let bestPos: Vec3 | null = null;
-    for (const { f, d } of DIRS.slice(0, 4)) {
-      let i = core.i, j = core.j;
-      for (;;) {
-        const ni = i + d[0], nj = j + d[1];
-        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || mask[ni + nx * (nj + ny * core.k)] !== CELL_CONCRETE) break;
-        i = ni; j = nj;
-      }
-      const ni = i + d[0], nj = j + d[1];
-      const free = ni < 0 || ni >= nx || nj < 0 || nj >= ny || mask[ni + nx * (nj + ny * core.k)] === CELL_AIR;
-      const kd = faceOf(f)?.kind;
-      if (!free || !kd || kd === 'adiabatica') continue;
-      const coord = d[0] !== 0 ? origin[0] + (d[0] < 0 ? i : i + 1) * dx : origin[1] + (d[1] < 0 ? j : j + 1) * dx;
-      const cur = d[0] !== 0 ? x : y;
-      const dd = Math.abs(coord - cur);
-      if (dd < bestD - EPS) {
-        bestD = dd;
-        bestPos = d[0] !== 0 ? [coord - d[0] * depth, y, z] : [x, coord - d[1] * depth, z];
+    if (!strip.length) continue;
+    const center = (c: number): Vec3 => {
+      const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+      return [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
+    };
+    // Empate (tolerancia 1e-6·dx): ganadora = la más cercana al centroide de la franja; núcleo = centroide de la
+    // componente conexa (6 vecinos) de celdas empatadas que contiene a la ganadora (ARQUITECTURA 3.8 punto 2).
+    const tied = new Set<number>();
+    for (const c of strip) if (dist[c] >= bd - tol) tied.add(c);
+    let win = -1;
+    let bdc = Infinity;
+    for (const c of tied) {
+      const p = center(c);
+      const dc = Math.hypot(p[0] - sc[0], p[1] - sc[1], p[2] - sc[2]);
+      if (dc < bdc - EPS || (Math.abs(dc - bdc) <= EPS && c < win)) { bdc = dc; win = c; }
+    }
+    const comp = new Set<number>([win]);
+    const queue = [win];
+    while (queue.length) {
+      const c = queue.pop()!;
+      const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+      for (const { d } of DIRS) {
+        const ni = i + d[0], nj = j + d[1], nk = k + d[2];
+        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) continue;
+        const nc = ni + nx * (nj + ny * nk);
+        if (tied.has(nc) && !comp.has(nc)) { comp.add(nc); queue.push(nc); }
       }
     }
-    if (bestPos) push('superficieLateral', bestPos, `Superficie lateral — ${depth * 1000} mm hacia adentro de la cara vertical más cercana, a la cota del núcleo`, set, red);
-    if (settings.includeBottom) push('fondo', [x, y, columnBottom(core.i, core.j) + depth], `Fondo — ${depth * 1000} mm sobre la cara inferior, misma (x, y) del núcleo`, set, red);
+    const acc: Vec3 = [0, 0, 0];
+    for (const c of comp) {
+      const p = center(c);
+      acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2];
+    }
+    cores.push([round3(acc[0] / comp.size), round3(acc[1] / comp.size), round3(acc[2] / comp.size)]);
+  }
+
+  cores.forEach((core, idx) => {
+    for (const d of deriveSetSensors(grid, faces, core, idx + 1, settings)) push(d.role, d.position, d.description, d.set, d.redundancy);
   });
 
   // Esquina más expuesta: arista vertical superior con menor suma de R de las dos caras laterales (t = 0).

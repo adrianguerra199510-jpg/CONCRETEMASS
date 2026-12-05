@@ -2,8 +2,11 @@ import { useEffect, useState } from 'react';
 import type { CriteriaCheck, ScenarioId, ScenarioResult } from '../../shared/types';
 import { ResultCharts } from '../charts/ResultCharts';
 import { exportChartImages } from '../charts/UPlotChart';
+import { drawLineChart } from '../report/chartCanvas';
+import { SCENARIO_LABEL, buildTcSeries } from '../report/tcSeries';
 import { buildReportHtml, exportReportPdf } from '../report/report';
 import { useStore } from '../store';
+import { RepresentativityNotice } from './RepresentativityNotice';
 
 const NAMES: Record<ScenarioId, string> = {
   sinEnfriamiento: 'Sin enfriamiento',
@@ -82,7 +85,18 @@ export function ResultsPanel() {
   const report = async () => {
     setBusy(true);
     try {
-      await exportReportPdf(buildReportHtml(project, results, exportChartImages()), project.name);
+      const images = exportChartImages();
+      // Termocuplas: una gráfica por escenario disponible, dibujada directamente en canvas 2D (no depende de la visible).
+      delete images.termocuplas;
+      for (const sc of ['sinEnfriamiento', 'conEnfriamiento'] as ScenarioId[]) {
+        const b = buildTcSeries(project, results[sc]);
+        if (!b) continue;
+        images[`termocuplas-${sc}`] = drawLineChart({
+          title: `Temperatura predicha en termocuplas (${SCENARIO_LABEL[sc]})`,
+          xLabel: 'Tiempo (h)', yLabel: 'Temperatura (°C)', x: b.x, series: b.series, width: 1000, height: 430,
+        }).toDataURL('image/png');
+      }
+      await exportReportPdf(buildReportHtml(project, results, images), project.name);
     } finally {
       setBusy(false);
     }
@@ -92,6 +106,7 @@ export function ResultsPanel() {
     <div>
       <h2>Resultados</h2>
       {state.stale && <p className="msg-warn">Los datos de entrada cambiaron: los resultados están desactualizados.</p>}
+      <RepresentativityNotice />
       {sin && <Card r={sin} />}
       {con && <Card r={con} />}
       {sin && con && (

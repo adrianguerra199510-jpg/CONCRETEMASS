@@ -3,6 +3,7 @@ import katex from 'katex';
 import katexCss from 'katex/dist/katex.min.css?inline';
 import type { CalcEntry, FaceBC, ProjectInput, ScenarioId, ScenarioResult } from '../../shared/types';
 import { sensorDimensions } from '../../core/sensors';
+import { ADJUST_NOTE } from '../sensorAdjust';
 import { buildElevationSvg, buildPlanSvg } from './plans';
 import { FACE_KIND_LABELS, FORMWORK_LABELS, fmtHours } from '../faceUi';
 import { ROLE_COLORS, ROLE_LABELS, concreteBBox, sensorColor, sensorPeak, totalThermocouples } from '../sensorUi';
@@ -186,7 +187,7 @@ function instrumentationHtml(
   const rows = sensors
     .map((s) => {
       const d = sensorDimensions(s.position, box);
-      return `<tr><td><span class="dot" style="background:${ROLE_COLORS[s.role]}"></span>${esc(s.label)}</td><td>${esc(ROLE_LABELS[s.role])}</td><td>${s.set}</td><td>${s.redundancy}</td><td>${m2(s.position[0])}</td><td>${m2(s.position[1])}</td><td>${m2(s.position[2])}</td><td>${m2(d.fromMinX)}</td><td>${m2(d.fromMinY)}</td><td>${m2(d.fromBottom)}</td><td>${m2(d.depthFromTop)}</td><td class="desc">${esc(s.description)}${s.auto ? '' : ' (ubicación manual)'}</td></tr>`;
+      return `<tr><td><span class="dot" style="background:${ROLE_COLORS[s.role]}"></span>${esc(s.label)}</td><td>${esc(ROLE_LABELS[s.role])}</td><td>${s.set}</td><td>${s.redundancy}</td><td>${m2(s.position[0])}</td><td>${m2(s.position[1])}</td><td>${m2(s.position[2])}</td><td>${m2(d.fromMinX)}</td><td>${m2(d.fromMinY)}</td><td>${m2(d.fromBottom)}</td><td>${m2(d.depthFromTop)}</td><td class="desc">${esc(s.description)}${s.auto || s.description.includes(ADJUST_NOTE) ? '' : ' (ubicación manual)'}</td></tr>`;
     })
     .join('');
   const peakRows = sensors
@@ -208,19 +209,23 @@ function instrumentationHtml(
       return list.length ? `<h4>${SCENARIO_NAMES[sc]}</h4>${list.map(entryHtml).join('')}` : '';
     })
     .join('');
-  const chart = chartImages.termocuplas
-    ? `<figure><img src="${esc(chartImages.termocuplas)}" alt="termocuplas" /><figcaption>${esc(CHART_CAPTIONS.termocuplas)}. Las curvas siguen el orden y el color de la columna “Curva” de la tabla siguiente.</figcaption></figure>`
-    : '';
+  const tcFig = (key: string, name: string) =>
+    chartImages[key]
+      ? `<figure><img src="${esc(chartImages[key])}" alt="termocuplas ${esc(name)}" /><figcaption>Temperatura predicha en las termocuplas — ${esc(name)}. Las curvas siguen el orden y el color de la columna “Curva / TC” de la tabla siguiente.</figcaption></figure>`
+      : '';
+  const perScenario = scenarios.map((sc) => tcFig(`termocuplas-${sc}`, SCENARIO_NAMES[sc])).join('');
+  const chart = perScenario || tcFig('termocuplas', 'escenario mostrado en pantalla');
   return `
 <h2 class="pagebreak">4. Plan de instrumentación con termocuplas</h2>
 <h3>4.1 Criterio de ubicación</h3>
 <p>La instrumentación sigue el criterio de ACI 207.1R y de las especificaciones de concreto masivo de los DOT (FDOT, TxDOT): se mide el punto más caliente (núcleo)
 y las superficies más frías cercanas para verificar el diferencial de temperatura, con redundancia de ${ss.redundancy} termocupla(s) por punto.</p>
 <ul class="lim">
-<li><b>Núcleo:</b> celda de concreto más alejada de toda cara con pérdida de calor (distancia euclidiana 3D; el suelo modelado pondera la distancia ×2). Se coloca un set por cada franja de máximo ${m2(ss.maxCoreSpacing)} m a lo largo de la dimensión horizontal mayor.</li>
+<li><b>Núcleo:</b> celda de concreto más alejada de toda cara con pérdida de calor (distancia euclidiana 3D; el suelo modelado pondera la distancia ×2; con enfriamiento, los tramos de tubería internos al concreto también cuentan como fuentes de pérdida). En caso de empate se toma el centroide de las celdas empatadas contiguas. Se coloca un set por cada franja de máximo ${m2(ss.maxCoreSpacing)} m a lo largo de la dimensión horizontal mayor.</li>
 <li><b>Superficie superior, lateral y fondo:</b> en cada set, a ${m2(ss.surfaceDepth)} m de la cara correspondiente, para medir el gradiente núcleo–superficie.</li>
 <li><b>Esquina:</b> ${ss.includeCorner ? 'arista vertical superior más expuesta, a ' + m2(ss.surfaceDepth) + ' m de cada una de las tres caras.' : 'no incluida.'}</li>
 <li><b>Ambiente:</b> 1.0 m fuera del centro de la cara −Y, a la cota superior. <b>Agua:</b> ${ss.includeWater ? 'entrada y salida de cada circuito.' : 'no incluida.'}</li>
+${sensors.some((x) => x.description.includes(ADJUST_NOTE)) ? '<li><b>Ubicación ajustada al pico simulado:</b> los sensores de núcleo (y sus superficies derivadas) se movieron a la celda más caliente del escenario simulado (con enfriamiento si existe); su descripción lo indica en la tabla.</li>' : ''}
 <li>Coordenadas redondeadas al milímetro; la T predicha se interpola trilinealmente de la malla en la posición del sensor.</li>
 </ul>
 <h3>4.2 Ubicación y medidas</h3>
@@ -296,7 +301,7 @@ export function buildReportHtml(
     .join('');
   const instr = instrumentationHtml(input, results, chartImages);
   const figures = Object.entries(chartImages)
-    .filter(([id]) => !(id === 'termocuplas' && instr))
+    .filter(([id]) => !(id.startsWith('termocuplas') && instr))
     .map(
       ([id, url]) =>
         `<figure><img src="${esc(url)}" alt="${esc(id)}" /><figcaption>${esc(CHART_CAPTIONS[id] ?? id)}</figcaption></figure>`,

@@ -2,6 +2,7 @@ import { sensorDimensions } from '../../core/sensors';
 import type { Vec3 } from '../../shared/types';
 import { ROLE_COLORS, ROLE_LABELS, concreteBBox, sensorPeak, totalThermocouples } from '../sensorUi';
 import { useProjectActions, useStore } from '../store';
+import { RepresentativityNotice } from './RepresentativityNotice';
 import { CheckField, NumField, Section } from './fields';
 
 const NAMES = { sinEnfriamiento: 'Sin enfriamiento', conEnfriamiento: 'Con enfriamiento' } as const;
@@ -45,6 +46,7 @@ export function SensorsPanel() {
           automática” o pulse “Reubicar automáticamente” para recalcularlas.
         </p>
       )}
+      <RepresentativityNotice />
       <div className="precheck">
         <strong>Total de termocuplas: {totalThermocouples(sensors)}</strong>
         <div>

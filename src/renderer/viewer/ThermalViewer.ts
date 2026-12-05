@@ -344,28 +344,35 @@ export class ThermalViewer {
     const diag = this.modelExtent().diag;
     const r = Math.max(0.07, 0.0125 * diag);
     const lh = Math.max(0.2, 0.028 * diag);
+    // Dos pasadas por termocupla: (a) con prueba de profundidad, opacidad 1 (si está oculta por el concreto no se ve);
+    // (b) sin prueba de profundidad, opacidad 0.35 (atraviesa el concreto), para distinguir las que están dentro.
     for (const s of this.sensorList) {
-      const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(r, 18, 12),
-        new THREE.MeshBasicMaterial({ color: ROLE_COLORS[s.role], depthTest: false, transparent: true }),
-      );
-      mesh.position.set(...s.position);
-      mesh.renderOrder = 11;
-      mesh.userData.sensorId = s.id;
-      const ring = new THREE.Mesh(
-        new THREE.SphereGeometry(r * 1.28, 18, 12),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.9, side: THREE.BackSide }),
-      );
-      ring.renderOrder = 10;
-      mesh.add(ring);
-      this.sensorGroup.add(mesh);
-      this.sensorMeshes.push(mesh);
-      const label = makeLabel(s.label, '#14202c', 'rgba(255,255,255,0.9)', 40);
-      label.renderOrder = 12;
-      const aspect = (label.userData as { aspect: number }).aspect;
-      label.scale.set(lh * aspect, lh, 1);
-      label.position.set(s.position[0], s.position[1], s.position[2] + r * 1.6 + lh / 2);
-      this.sensorGroup.add(label);
+      const color = ROLE_COLORS[s.role];
+      const lp = new THREE.Vector3(s.position[0], s.position[1], s.position[2] + r * 1.6 + lh / 2);
+      for (const front of [false, true]) {
+        const op = front ? 1 : 0.35;
+        const mesh = new THREE.Mesh(
+          new THREE.SphereGeometry(r, 18, 12),
+          new THREE.MeshBasicMaterial({ color, depthTest: front, depthWrite: front, transparent: !front, opacity: op }),
+        );
+        mesh.position.set(...s.position);
+        mesh.renderOrder = front ? 12 : 11;
+        mesh.userData.sensorId = s.id;
+        const ring = new THREE.Mesh(
+          new THREE.SphereGeometry(r * 1.28, 18, 12),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: front, depthWrite: false, transparent: true, opacity: front ? 0.9 : 0.3, side: THREE.BackSide }),
+        );
+        ring.renderOrder = front ? 11.5 : 10;
+        mesh.add(ring);
+        this.sensorGroup.add(mesh);
+        if (front) this.sensorMeshes.push(mesh);
+        const label = makeLabel(s.label, '#14202c', 'rgba(255,255,255,0.9)', 40, front, front ? 1 : 0.4);
+        label.renderOrder = front ? 14 : 13;
+        const aspect = (label.userData as { aspect: number }).aspect;
+        label.scale.set(lh * aspect, lh, 1);
+        label.position.copy(lp);
+        this.sensorGroup.add(label);
+      }
     }
     this.sensorGroup.visible = this.showSensors;
   }
@@ -1230,7 +1237,7 @@ function buildArrow(origin: THREE.Vector3, dir: THREE.Vector3, L: number, color:
 }
 
 /** Sprite de texto con canvas. `userData.aspect` = ancho/alto. */
-function makeLabel(text: string, fg: string, bg: string, px: number): THREE.Sprite {
+function makeLabel(text: string, fg: string, bg: string, px: number, depthTest = false, opacity = 1): THREE.Sprite {
   const cv = document.createElement('canvas');
   const ctx = cv.getContext('2d')!;
   const font = `bold ${px}px system-ui, Arial, sans-serif`;
@@ -1259,7 +1266,7 @@ function makeLabel(text: string, fg: string, bg: string, px: number): THREE.Spri
   ctx.fillText(text, w / 2, h / 2 + px * 0.05);
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest, transparent: true, opacity }));
   sp.renderOrder = 10;
   sp.userData.aspect = w / h;
   return sp;

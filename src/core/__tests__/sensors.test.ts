@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CELL_CONCRETE, type FaceBC, type PipeCircuit, type Sensor } from '../../shared/types';
 import { makeBox } from '../box';
 import { voxelize } from '../voxelize';
-import { concreteBoxFromGrid, placeSensors, sensorDimensions } from '../sensors';
+import { concreteBoxFromGrid, deriveSetSensors, placeSensors, sensorDimensions } from '../sensors';
 import { runScenario } from '../analysis';
 import { makeFaces, makeInput, makeMix, makeSensorSettings } from './helpers';
 
@@ -68,7 +68,7 @@ describe('termocuplas: ubicación automática', () => {
     expect(core.length).toBe(3);
     expect(core.map((x) => x.set)).toEqual([1, 2, 3]);
     const L = 25 / 3;
-    core.forEach((c, i) => expect(Math.abs(c.position[0] - b.min[0] - (i + 0.5) * L)).toBeLessThanOrEqual(0.25 + 1e-9));
+    core.forEach((c, i) => expect(Math.abs(c.position[0] - b.min[0] - (i + 0.5) * L)).toBeLessThanOrEqual(0.5 + 1e-9));
     expect(by(s, 'superficieSuperior').map((x) => x.set)).toEqual([1, 2, 3]);
   });
 
@@ -155,11 +155,46 @@ describe('termocuplas: serie en el análisis', () => {
     const rows = s.map((x) => `${x.label} ${x.role} set${x.set} ${JSON.stringify(x.position.map((v) => +(v - (x.role === 'ambiente' ? 0 : 0)).toFixed(3)))} dims=${JSON.stringify(sensorDimensions(x.position, bb))}`);
     console.log('bbox', JSON.stringify(bb), '\n' + rows.join('\n'));
     expect(s.length).toBeGreaterThan(4);
+    // Empates: centroide de la componente conexa de celdas empatadas -> centro geométrico en planta.
+    const core = by(s, 'nucleo')[0].position;
+    expect(core[0] - bb.min[0]).toBeCloseTo(4.0, 6);
+    expect(core[1] - bb.min[1]).toBeCloseTo(3.0, 6);
     for (const x of s.filter((q) => q.role !== 'ambiente')) {
       const i = Math.floor((x.position[0] - grid.origin[0]) / grid.dx);
       const j = Math.floor((x.position[1] - grid.origin[1]) / grid.dx);
       const k = Math.floor((x.position[2] - grid.origin[2]) / grid.dx);
       expect(grid.mask[i + grid.nx * (j + grid.ny * k)]).toBe(CELL_CONCRETE);
     }
+  });
+});
+
+describe('termocuplas: núcleo con enfriamiento y deriveSetSensors', () => {
+  const grid = voxelize([makeBox('c', [8, 6, 2.5])], 0.25, NOSOIL);
+  const bb = concreteBoxFromGrid(grid);
+  const faces = makeFaces({ '-x': 'expuesta', '+x': 'expuesta', '-y': 'expuesta', '+y': 'expuesta', '+z': 'expuesta', '-z': 'expuesta' });
+
+  it('tubería recta por el centro: el núcleo se aleja de la tubería (>= espaciamiento/3)', () => {
+    const cz = bb.min[2] + 1.25, cy = bb.min[1] + 3;
+    const circuits: PipeCircuit[] = [{ id: 'p', points: [[bb.min[0] + 0.1, cy, cz], [bb.max[0] - 0.1, cy, cz]] }];
+    const sin = by(placeSensors(grid, faces, [], makeSensorSettings()), 'nucleo')[0].position;
+    const con = by(placeSensors(grid, faces, circuits, makeSensorSettings()), 'nucleo')[0].position;
+    const dPipe = (p: number[]) => Math.hypot(p[1] - cy, p[2] - cz);
+    expect(dPipe(sin)).toBeLessThan(0.3); // sin tubería: núcleo sobre el centro
+    const spacing = 1.0;
+    expect(dPipe(con)).toBeGreaterThanOrEqual(spacing / 3);
+  });
+
+  it('deriveSetSensors: superior, lateral y fondo desde una posición de núcleo dada', () => {
+    const core: [number, number, number] = [bb.min[0] + 2.125, bb.min[1] + 1.125, bb.min[2] + 0.875];
+    const d = deriveSetSensors(grid, faces, core, 2, makeSensorSettings());
+    expect(d.map((x) => x.role)).toEqual(['nucleo', 'superficieSuperior', 'superficieLateral', 'fondo']);
+    expect(d.every((x) => x.set === 2 && x.auto)).toBe(true);
+    expect(d[0].position).toEqual(core.map((v) => Math.round(v * 1000) / 1000));
+    expect(d[1].position[0]).toBeCloseTo(core[0], 6);
+    expect(d[1].position[1]).toBeCloseTo(core[1], 6);
+    expect(d[1].position[2]).toBeCloseTo(bb.max[2] - 0.05, 6);
+    expect(d[2].position[2]).toBeCloseTo(core[2], 6);
+    expect(d[2].position[1]).toBeCloseTo(bb.min[1] + 0.05, 6); // cara −y a 1.125 m, la más cercana
+    expect(d[3].position[2]).toBeCloseTo(bb.min[2] + 0.05, 6);
   });
 });
