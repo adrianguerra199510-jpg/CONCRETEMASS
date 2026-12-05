@@ -4,7 +4,7 @@
  * Ecuación: ρc ∂T/∂t = ∇·(k∇T) + q̇ ; unidades SI (m, s, W, J, °C).
  * Referencias: ACI 207.2R (modelo térmico), Schindler & Folliard (2005) (hidratación), Peaceman (1978) (tubería).
  */
-import { CELL_AIR, CELL_CONCRETE, CELL_SOIL, type FaceId, type ProjectInput, type VoxelGrid } from '../shared/types';
+import { CELL_AIR, CELL_CONCRETE, CELL_SOIL, type FaceId, type PourStage, type ProjectInput, type VoxelGrid } from '../shared/types';
 import { faceExternalTemperature, faceSolar, faceU, isAirFace } from './boundary';
 import { arrheniusFactor, Cc, degreeOfHydration, effectiveAlphaU, Hu } from './hydration';
 import type { PipeNetwork } from './pipes';
@@ -23,6 +23,8 @@ export interface StepStats {
   deepJ: number;
   /** Calor transferido al agua según el acoplamiento implícito Σ G(T − T_w,in), J. */
   pipeJ: number;
+  /** Energía inicial aportada en el paso por celdas recién colocadas, Σ ρcV·T_colocación, J (0 sin etapas). ARQUITECTURA 3.9. */
+  activatedJ: number;
   iterations: number;
   converged: boolean;
 }
@@ -38,10 +40,17 @@ export class ThermalSolver {
   readonly alpha: Float64Array;
   /** Capacidad ρcV por celda, J/K. */
   readonly cap: Float64Array;
-  readonly act: Int32Array;
-  readonly conc: Int32Array;
+  /** Celdas activas (suelo + concreto ya colocado). Se reconstruye en cada colocación de etapa. */
+  act!: Int32Array;
+  /** Celdas de concreto ya colocadas. */
+  conc!: Int32Array;
   /** Celdas de concreto con al menos una cara libre en BC 'encofrado' o 'expuesta' (en contacto con el aire). */
-  readonly surface: Int32Array;
+  surface!: Int32Array;
+  /**
+   * Máscara efectiva: como grid.mask pero con las celdas de concreto aún no colocadas como CELL_AIR
+   * (element birth, ARQUITECTURA 3.9). Sin etapas coincide con grid.mask.
+   */
+  readonly emask: Uint8Array;
 
   private readonly input: ProjectInput;
   private readonly mask: Uint8Array;
@@ -53,12 +62,16 @@ export class ThermalSolver {
   private readonly gzp: Float64Array;
   private readonly gzm: Float64Array;
   private readonly deepG: Float64Array;
-  private readonly deepList: Int32Array;
-  private readonly bcCell: Int32Array;
-  private readonly bcBits: Uint8Array;
-  private readonly gB: Float64Array;
+  private deepList!: Int32Array;
+  private bcCell!: Int32Array;
+  private bcBits!: Uint8Array;
+  private gB!: Float64Array;
   /** Σ (G·T_ext + q_sol·A) por celda de contorno, W. */
-  private readonly qB: Float64Array;
+  private qB!: Float64Array;
+  private readonly stageTime: number[];
+  private readonly stageCells: Int32Array[];
+  private readonly stageDone: Uint8Array;
+  private readonly stagePlaceT: number[];
   private readonly diagBase: Float64Array;
   private readonly dg: Float64Array;
   private readonly rhs: Float64Array;
@@ -73,6 +86,7 @@ export class ThermalSolver {
   private readonly pp: Float64Array;
   private readonly off: number;
   private dtCached = -1;
+  private dirty = false;
   private readonly HuCc: number;
   private readonly au: number;
   maxIter = 1000;
@@ -80,8 +94,11 @@ export class ThermalSolver {
   /** Máx. iteraciones usadas en el último paso (diagnóstico). */
   lastIterations = 0;
   nonConverged = 0;
+  /** Energía inicial Σ ρcV·T_colocación de las etapas activadas en t = 0 (constructor), J. */
+  initialActivatedJ = 0;
 
-  constructor(input: ProjectInput, grid: VoxelGrid) {
+  /** Sin `stages` (o sin grid.stageOf) todo el concreto se coloca en t = 0 a input.placementTemperature. */
+  constructor(input: ProjectInput, grid: VoxelGrid, stages?: PourStage[]) {
     this.input = input;
     this.mask = grid.mask;
     this.grid = grid;
@@ -99,27 +116,92 @@ export class ThermalSolver {
     const mix = input.mix;
     const soil = input.soil;
     const V = dx * dx * dx;
+    this.emask = new Uint8Array(n);
+    const stageLists: number[][] = [];
+    const useStages = !!stages && stages.length > 0 && !!grid.stageOf;
+    if (useStages) {
+      this.stageTime = stages!.map((s) => s.placementTimeH);
+      this.stagePlaceT = stages!.map((s) => s.placementTemperature);
+      for (let s = 0; s < stages!.length; s++) stageLists.push([]);
+    } else {
+      // Sin etapas: todo el concreto se coloca en t = 0 a input.placementTemperature (comportamiento anterior).
+      this.stageTime = [0];
+      this.stagePlaceT = [input.placementTemperature];
+      stageLists.push([]);
+    }
+    for (let c = 0; c < n; c++) {
+      const m = mask[c];
+      if (m === CELL_AIR) continue;
+      if (m === CELL_CONCRETE) {
+        this.kcell[c] = mix.conductivity;
+        this.cap[c] = mix.density * mix.specificHeat * V;
+        let s = 0;
+        if (useStages) {
+          s = grid.stageOf![c];
+          if (s >= stageLists.length) s = 0;
+        }
+        stageLists[s].push(c);
+        this.T[c] = this.stagePlaceT[s];
+      } else {
+        this.emask[c] = CELL_SOIL;
+        this.kcell[c] = soil.conductivity;
+        this.cap[c] = soil.density * soil.specificHeat * V;
+        this.T[c] = soil.deepTemperature;
+      }
+    }
+    this.stageCells = stageLists.map((l) => Int32Array.from(l));
+    this.stageDone = new Uint8Array(stageLists.length);
+    this.HuCc = Hu(mix) * Cc(mix);
+    this.au = effectiveAlphaU(mix);
+    this.initialActivatedJ = this.activateDue(0);
+    this.rebuild();
+  }
+
+  /**
+   * Element birth (ARQUITECTURA 3.9): activa las etapas con placementTimeH ≤ tNew. Las celdas pasan a T = T_colocación,
+   * t_e = 0, α = 0. Devuelve la energía inicial aportada Σ ρcV·T_colocación, J, y marca `needsRebuild`.
+   */
+  private activateDue(tNew: number): number {
+    let J = 0;
+    for (let s = 0; s < this.stageCells.length; s++) {
+      if (this.stageDone[s] || this.stageTime[s] > tNew + 1e-9) continue;
+      this.stageDone[s] = 1;
+      this.dirty = true;
+      const cells = this.stageCells[s];
+      for (let a = 0; a < cells.length; a++) {
+        const c = cells[a];
+        this.emask[c] = CELL_CONCRETE;
+        this.T[c] = this.stagePlaceT[s];
+        this.te[c] = 0;
+        this.alpha[c] = 0;
+        J += this.cap[c] * this.stagePlaceT[s];
+      }
+    }
+    return J;
+  }
+
+  /** true si la etapa s ya fue colocada. */
+  isStageActive(s: number): boolean {
+    return !!this.stageDone[s];
+  }
+
+  /** Reconstruye conductancias entre celdas activas, contornos dinámicos y listas de celdas (usa emask). */
+  private rebuild(): void {
+    const { nx, ny, nz, dx } = this.grid;
+    const mask = this.emask;
+    const n = this.n;
+    const nxy = nx * ny;
+    for (const g of [this.gxp, this.gxm, this.gyp, this.gym, this.gzp, this.gzm, this.deepG]) g.fill(0);
     const act: number[] = [];
     const conc: number[] = [];
     for (let c = 0; c < n; c++) {
       const m = mask[c];
       if (m === CELL_AIR) continue;
       act.push(c);
-      if (m === CELL_CONCRETE) {
-        conc.push(c);
-        this.kcell[c] = mix.conductivity;
-        this.cap[c] = mix.density * mix.specificHeat * V;
-        this.T[c] = input.placementTemperature;
-      } else {
-        this.kcell[c] = soil.conductivity;
-        this.cap[c] = soil.density * soil.specificHeat * V;
-        this.T[c] = soil.deepTemperature;
-      }
+      if (m === CELL_CONCRETE) conc.push(c);
     }
     this.act = Int32Array.from(act);
     this.conc = Int32Array.from(conc);
-    this.HuCc = Hu(mix) * Cc(mix);
-    this.au = effectiveAlphaU(mix);
 
     // Conductancias entre celdas activas: G = A·k_h/dx = dx·k_h, k_h = 2k1k2/(k1+k2).
     const link = (a: number, b: number, gp: Float64Array, gm: Float64Array) => {
@@ -135,7 +217,7 @@ export class ThermalSolver {
     const deep: number[] = [];
     const surf: number[] = [];
     const faceAmbient = FACE_ORDER.map((f) => {
-      const b = input.faces.find((x) => x.face === f);
+      const b = this.input.faces.find((x) => x.face === f);
       return !!b && isAirFace(b);
     });
     for (let k = 0; k < nz; k++) {
@@ -148,6 +230,7 @@ export class ThermalSolver {
           if (k + 1 < nz) link(c, c + nxy, this.gzp, this.gzm);
           const isSoil = mask[c] === CELL_SOIL;
           let bits = 0;
+          // Caras que tocan aire, el borde de la malla o concreto aún no colocado (contorno dinámico).
           const free = [
             i === 0 || mask[c - 1] === CELL_AIR,
             i === nx - 1 || mask[c + 1] === CELL_AIR,
@@ -183,6 +266,8 @@ export class ThermalSolver {
     this.surface = Int32Array.from(surf);
     this.gB = new Float64Array(bcCell.length);
     this.qB = new Float64Array(bcCell.length);
+    this.dtCached = -1;
+    this.dirty = false;
   }
 
   private prepare(dt: number): void {
@@ -194,9 +279,13 @@ export class ThermalSolver {
   }
 
   /** Avanza un paso implícito [tH0, tH0+dtH]. net = red de tuberías activa (o null/undefined). */
-  step(tH0: number, dtH: number, net?: PipeNetwork | null): StepStats {
+  step(tH0: number, dtH: number, netIn?: PipeNetwork | PipeNetwork[] | null): StepStats {
     const dt = dtH * 3600;
     const tNew = tH0 + dtH;
+    const nets: PipeNetwork[] = !netIn ? [] : Array.isArray(netIn) ? netIn : [netIn];
+    // Element birth: las etapas con placementTimeH ≤ t_new se activan al inicio del paso (ARQUITECTURA 3.9).
+    const activatedJ = this.activateDue(tNew);
+    if (this.dirty) this.rebuild();
     const { climate, faces, soil } = this.input;
     const A = this.grid.dx * this.grid.dx;
     const V = A * this.grid.dx;
@@ -248,10 +337,10 @@ export class ThermalSolver {
       const c = this.deepList[b];
       this.rhsBase[c] += this.deepG[c] * soil.deepTemperature;
     }
-    if (net) {
+    for (const net of nets) {
       for (let s = 0; s < net.nSeg; s++) {
         const c = net.cell[s];
-        if (c < 0 || net.G[s] === 0) continue;
+        if (c < 0 || net.G[s] === 0 || this.emask[c] === CELL_AIR) continue;
         this.dg[c] += net.G[s];
         this.rhsBase[c] += net.G[s] * net.Tin[s];
       }
@@ -306,13 +395,13 @@ export class ThermalSolver {
       deepJ += this.deepG[c] * (T[c] - soil.deepTemperature) * dt;
     }
     let pipeJ = 0;
-    if (net) {
+    for (const net of nets) {
       for (let s = 0; s < net.nSeg; s++) {
         const c = net.cell[s];
-        if (c >= 0) pipeJ += net.G[s] * (T[c] - net.Tin[s]) * dt;
+        if (c >= 0 && this.emask[c] !== CELL_AIR) pipeJ += net.G[s] * (T[c] - net.Tin[s]) * dt;
       }
     }
-    return { generatedJ, storedJ, boundaryJ, deepJ, pipeJ, iterations: iters, converged: conv };
+    return { generatedJ, storedJ, boundaryJ, deepJ, pipeJ, activatedJ, iterations: iters, converged: conv };
   }
 
   /** q̇ = H_u·C_c·[α(t_e,new) − α(t_e,old)]/Δt (W/m³), con T_avg = (T_old+T_new)/2 y Arrhenius. */

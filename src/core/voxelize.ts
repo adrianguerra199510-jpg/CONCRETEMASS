@@ -1,6 +1,7 @@
 import {
   CELL_CONCRETE,
   CELL_SOIL,
+  NO_BODY,
   type BBox,
   type ConcreteBody,
   type SoilProps,
@@ -51,6 +52,7 @@ const EPS_Y = Math.PI * 1e-7;
 /**
  * Voxeliza los cuerpos seleccionados. Celda de concreto: su centro está dentro de algún cuerpo
  * (paridad de intersecciones de un rayo +z por columna). Margen de 1 celda de aire en todos los lados.
+ * Llena grid.bodyOf (índice del cuerpo seleccionado; NO_BODY fuera del concreto).
  * Suelo: ceil(depth/dx) capas bajo el concreto; en planta, bbox del concreto + max(1 m, depth) por lado.
  */
 export const voxelize: VoxelizeFn = (bodies: ConcreteBody[], dx: number, soil: SoilProps): VoxelGrid => {
@@ -78,11 +80,13 @@ export const voxelize: VoxelizeFn = (bodies: ConcreteBody[], dx: number, soil: S
   const nz = nc[2] + offZ + 1;
   const origin: Vec3 = [bmin[0] - offXY * dx, bmin[1] - offXY * dx, bmin[2] - offZ * dx];
   const mask = new Uint8Array(nx * ny * nz);
-  const grid: VoxelGrid = { origin, dx, nx, ny, nz, mask, soilLayers };
+  const bodyOf = new Uint16Array(nx * ny * nz).fill(NO_BODY);
+  const grid: VoxelGrid = { origin, dx, nx, ny, nz, mask, soilLayers, bodyOf };
 
   // Concreto: paridad por columna, por cuerpo (la unión de cuerpos solapados es válida).
   const i0 = offXY, j0 = offXY, k0 = offZ;
-  for (const body of sel) {
+  for (let bi = 0; bi < sel.length; bi++) {
+    const body = sel[bi];
     const P = body.positions, T = body.indices;
     const hits: (number[] | undefined)[] = new Array(nc[0] * nc[1]);
     for (let t = 0; t < T.length; t += 3) {
@@ -122,7 +126,12 @@ export const voxelize: VoxelizeFn = (bodies: ConcreteBody[], dx: number, soil: S
           // centros zc = bmin_z + (k+0.5)dx dentro de [zs[m], zs[m+1])
           const kA = Math.max(0, Math.ceil((zs[m] - bmin[2]) / dx - 0.5));
           const kB = Math.min(nc[2] - 1, Math.ceil((zs[m + 1] - bmin[2]) / dx - 0.5) - 1);
-          for (let k = kA; k <= kB; k++) mask[cellIndex(grid, i0 + i, j0 + j, k0 + k)] = CELL_CONCRETE;
+          for (let k = kA; k <= kB; k++) {
+            const idx = cellIndex(grid, i0 + i, j0 + j, k0 + k);
+            mask[idx] = CELL_CONCRETE;
+            // bodyOf: índice (en los cuerpos seleccionados) del primer cuerpo que contiene la celda (ARQUITECTURA 3.9).
+            if (bodyOf[idx] === NO_BODY) bodyOf[idx] = bi;
+          }
         }
       }
   }

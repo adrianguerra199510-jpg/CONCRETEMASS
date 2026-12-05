@@ -221,7 +221,7 @@ describe('5. enfriamiento reduce el pico', () => {
 });
 
 describe('rendimiento', () => {
-  it('168 h, dt 0.5 h, 40×32×20 en < 30 s', () => {
+  it('168 h, dt 0.5 h, 40×32×20 en < 10 s', () => {
     const grid = makeGrid(40, 32, 20, 0.25);
     const input = makeInput({
       faces: makeFaces({ '+z': 'expuesta', '+x': 'expuesta', '-x': 'expuesta', '+y': 'expuesta', '-y': 'expuesta' }),
@@ -231,7 +231,7 @@ describe('rendimiento', () => {
     const res = runScenario(input, grid, [], 'sinEnfriamiento');
     const sec = (performance.now() - t0) / 1000;
     console.log(`rendimiento: ${sec.toFixed(2)} s, pico ${res.peak.temperature.toFixed(1)} °C`);
-    expect(sec).toBeLessThan(30);
+    expect(sec).toBeLessThan(10);
   });
 });
 

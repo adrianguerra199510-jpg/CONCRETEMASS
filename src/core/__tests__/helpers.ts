@@ -1,4 +1,4 @@
-import { CELL_CONCRETE, type FaceBC, type FaceId, type FaceKind, type MixDesign, type ProjectInput, type SensorSettings, type VoxelGrid } from '../../shared/types';
+import { CELL_CONCRETE, type FaceBC, type FaceId, type FaceKind, type MixDesign, type OptimizerSettings, type ProjectInput, type StageSettings, type SensorSettings, type VoxelGrid } from '../../shared/types';
 
 export function makeMix(over: Partial<MixDesign> = {}): MixDesign {
   return {
@@ -26,6 +26,20 @@ export function makeSensorSettings(over: Partial<SensorSettings> = {}): SensorSe
   return { autoPlace: true, surfaceDepth: 0.05, redundancy: 2, maxCoreSpacing: 10, includeCorner: true, includeBottom: true, includeWater: true, ...over };
 }
 
+export function makeStageSettings(over: Partial<StageSettings> = {}): StageSettings {
+  return { mode: 'unico', stages: [], liftHeight: 1.25, liftIntervalH: 72, ...over };
+}
+
+/** Valores del proyecto por defecto (ARQUITECTURA §5). */
+export function makeOptimizerSettings(over: Partial<OptimizerSettings> = {}): OptimizerSettings {
+  return {
+    spacings: [0.75, 1.0, 1.25], flows: [15, 25, 40], inletTemperatures: [12, 18, 24], circuitModes: ['perLayer'],
+    insulationOptions: [0, 0.5], placementTemperatures: [25, 20],
+    costs: { pipePerM: 4, insulationPerM2: 6, chillingPerKWh: 0.05, precoolingPerDegM3: 1.5 },
+    screeningDx: 0.375, screeningDtH: 1.0, verifyTop: 3, ...over,
+  };
+}
+
 export function makeInput(over: Partial<ProjectInput> = {}): ProjectInput {
   return {
     name: 't', bodies: [], mix: makeMix(), placementTemperature: 25,
@@ -41,6 +55,8 @@ export function makeInput(over: Partial<ProjectInput> = {}): ProjectInput {
     criteria: { maxTemperature: 70, maxDifferential: 19, minCrackIndex: 1.45 },
     sensors: [],
     sensorSettings: makeSensorSettings(),
+    stages: makeStageSettings(),
+    optimizer: makeOptimizerSettings(),
     ...over,
   };
 }

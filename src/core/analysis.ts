@@ -8,6 +8,7 @@ import {
   CONTACT_LENGTH_CONCRETE,
   CONTACT_LENGTH_SOIL,
   type CalcEntry,
+  type PourStage,
   type Sensor,
   type PipeCircuit,
   type ProjectInput,
@@ -29,6 +30,7 @@ import {
   mixFractions,
 } from './hydration';
 import { pipeHydraulics, PipeNetwork, waterProps } from './pipes';
+import { assignStages, stageBBox, stageVolumes } from './stages';
 import { FACE_ORDER, ThermalSolver } from './thermal';
 
 /** Formatea a 3 cifras significativas en LaTeX (notación científica con \times10^{n} si procede). */
@@ -93,19 +95,66 @@ function interpolationWeights(grid: VoxelGrid, pos: [number, number, number]): {
   return best >= 0 ? { cells: [best], w: [1] } : { cells: [], w: [] };
 }
 
+/** Red de tuberías de una etapa (los circuitos de la etapa comparten ventana de enfriamiento relativa a su colocación). */
+interface StageNet {
+  stage: number;
+  net: PipeNetwork;
+  /** Estado del último paso resuelto. */
+  active: boolean;
+  rev: boolean;
+  wasActive: boolean;
+  lastRev: boolean;
+  removedW: number;
+  outletMean: number;
+}
+
+/**
+ * Orquesta el análisis. Las etapas de vaciado (ARQUITECTURA 3.9) se obtienen SIEMPRE llamando a assignStages(grid, input.bodies, input),
+ * que reconstruye grid.stageOf (idempotente, O(celdas)); así el resultado es consistente aunque la malla se haya reutilizado
+ * con otra configuración de etapas. Modo 'unico' = una etapa a t = 0 (resultados idénticos al comportamiento anterior).
+ */
 export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onProgress): ScenarioResult => {
   const { mix, settings, cooling, climate, criteria } = input;
+  const stages: PourStage[] = assignStages(grid, input.bodies ?? [], input);
+  const nStages = stages.length;
   const useCooling = scenario === 'conEnfriamiento' && cooling.enabled && circuits.length > 0;
   const usedCircuits: PipeCircuit[] = scenario === 'conEnfriamiento' ? circuits : [];
-  const solver = new ThermalSolver(input, grid);
+  const solver = new ThermalSolver(input, grid, stages);
   const hyd = useCooling ? pipeHydraulics(cooling.pipe, cooling.flowLpm, grid.dx, mix.conductivity) : null;
-  const net = useCooling && hyd ? new PipeNetwork(circuits, grid, hyd) : null;
+  // Una red por etapa con circuitos; circuito -> (grupo, índice local).
+  const groups: StageNet[] = [];
+  const circGroup = new Int32Array(circuits.length).fill(-1);
+  const circLocal = new Int32Array(circuits.length).fill(-1);
+  if (useCooling && hyd) {
+    const byStage = new Map<number, number[]>();
+    circuits.forEach((c, ci) => {
+      const st = Math.min(Math.max(0, c.stage ?? 0), nStages - 1);
+      if (!byStage.has(st)) byStage.set(st, []);
+      byStage.get(st)!.push(ci);
+    });
+    for (const st of [...byStage.keys()].sort((x, y) => x - y)) {
+      const idxs = byStage.get(st)!;
+      const net = new PipeNetwork(idxs.map((ci) => circuits[ci]), grid, hyd);
+      idxs.forEach((ci, li) => { circGroup[ci] = groups.length; circLocal[ci] = li; });
+      groups.push({ stage: st, net, active: false, rev: false, wasActive: false, lastRev: false, removedW: 0, outletMean: NaN });
+    }
+  }
+  const hasNet = groups.length > 0;
+  const netInfo = hasNet ? { totalLength: groups.reduce((a, g) => a + g.net.totalLength, 0), insideLength: groups.reduce((a, g) => a + g.net.insideLength, 0) } : null;
   const dtH = settings.dtH;
   const nSteps = Math.max(1, Math.round(settings.durationH / dtH));
   const snapEvery = Math.max(1, Math.round(settings.snapshotEveryH / dtH));
   const n = grid.nx * grid.ny * grid.nz;
   const { nx, ny } = grid;
   const T = solver.T;
+  const emask = solver.emask;
+  const stageOf = grid.stageOf!;
+
+  /** Temperatura del agua por circuito (orden de `circuits`); NaN en redes inactivas. */
+  const waterField = (): Float32Array[] => {
+    const per = groups.map((g) => (g.active ? g.net.vertexTemperatures(g.rev) : g.net.nanTemperatures()));
+    return circuits.map((_, ci) => per[circGroup[ci]][circLocal[ci]]);
+  };
 
   // Termocuplas: pesos precalculados una vez.
   const sensors: Sensor[] = input.sensors ?? [];
@@ -121,22 +170,19 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
   let peakCell = 0;
   let peakField: Float32Array | null = null;
   let peakWater: Float32Array[] = [];
+  const stagePk = Array.from({ length: nStages }, (_, k) => ({ temperature: -Infinity, timeH: stages[k].placementTimeH }));
+  const stMax = new Float64Array(nStages);
   let maxDiff = -Infinity;
   let maxDiffTime = 0;
   let lastPct = -1;
 
   const toField = (): Float32Array => {
     const f = new Float32Array(n);
-    for (let c = 0; c < n; c++) f[c] = grid.mask[c] === CELL_AIR ? NaN : T[c];
+    for (let c = 0; c < n; c++) f[c] = emask[c] === CELL_AIR ? NaN : T[c]; // NaN en aire y en concreto aún no colocado
     return f;
   };
 
-  let wasActive = false;
-  let lastRev = false;
-  let removedW = 0;
-  let outletMean = NaN;
-
-  const sample = (tH: number, i: number, active: boolean, rev: boolean) => {
+  const sample = (tH: number, i: number) => {
     let tmax = -Infinity;
     let cmax = -1;
     for (let a = 0; a < solver.conc.length; a++) {
@@ -146,6 +192,36 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
         cmax = c;
       }
     }
+    if (nStages > 1) {
+      stMax.fill(-Infinity);
+      for (let a = 0; a < solver.conc.length; a++) {
+        const c = solver.conc[a];
+        const sg = stageOf[c];
+        if (T[c] > stMax[sg]) stMax[sg] = T[c];
+      }
+      for (let k = 0; k < nStages; k++) {
+        if (stMax[k] > stagePk[k].temperature) {
+          stagePk[k].temperature = stMax[k];
+          stagePk[k].timeH = tH;
+        }
+      }
+    }
+    // Tuberías activas en el paso resuelto (por etapa).
+    let removedW = 0;
+    let outSum = 0;
+    let outCnt = 0;
+    let nActive = 0;
+    let lastOut = NaN;
+    for (const g of groups) {
+      if (!g.active) continue;
+      nActive++;
+      removedW += g.removedW;
+      lastOut = g.outletMean;
+      outSum += g.outletMean * g.net.nCircuits;
+      outCnt += g.net.nCircuits;
+    }
+    const active = nActive > 0;
+    const outletMean = nActive === 1 ? lastOut : outCnt > 0 ? outSum / outCnt : NaN;
     let smin = Infinity;
     let smean = 0;
     let cmin = -1;
@@ -172,25 +248,39 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
       let val = NaN;
       if (sn.role === 'ambiente') val = ambientTemperature(tH, climate);
       else if (sn.role === 'aguaEntrada' || sn.role === 'aguaSalida') {
-        const ci = sensorCirc[q];
-        if (net && active && ci >= 0 && ci < net.nCircuits && net.circStart[ci + 1] > net.circStart[ci]) {
-          const a0 = net.circStart[ci];
-          const b0 = net.circStart[ci + 1] - 1;
-          // Agua en el vértice geométrico: primer vértice (a0) o último (b0); invertido: entra por b0 y sale por a0.
-          if (sn.role === 'aguaEntrada') val = rev ? net.Tout[a0] : net.Tin[a0];
-          else val = rev ? net.Tin[b0] : net.Tout[b0];
+        const cg = sensorCirc[q];
+        const g = cg >= 0 ? groups[circGroup[cg]] : undefined;
+        if (g && g.active) {
+          const net = g.net;
+          const li = circLocal[cg];
+          if (net.circStart[li + 1] > net.circStart[li]) {
+            const a0 = net.circStart[li];
+            const b0 = net.circStart[li + 1] - 1;
+            // Agua en el vértice geométrico: primer vértice (a0) o último (b0); invertido: entra por b0 y sale por a0.
+            if (sn.role === 'aguaEntrada') val = g.rev ? net.Tout[a0] : net.Tin[a0];
+            else val = g.rev ? net.Tin[b0] : net.Tout[b0];
+          }
         }
       } else {
         const iw = sensorW[q];
         if (iw && iw.cells.length > 0) {
+          let allLive = true;
+          for (let m = 0; m < iw.cells.length; m++) if (emask[iw.cells[m]] === CELL_AIR) { allLive = false; break; }
           val = 0;
-          for (let m = 0; m < iw.cells.length; m++) val += iw.w[m] * T[iw.cells[m]];
+          if (allLive) {
+            for (let m = 0; m < iw.cells.length; m++) val += iw.w[m] * T[iw.cells[m]];
+          } else {
+            // Celdas aún no colocadas: se interpola solo con las activas (NaN si ninguna lo está).
+            let ws = 0;
+            for (let m = 0; m < iw.cells.length; m++) if (emask[iw.cells[m]] !== CELL_AIR) { val += iw.w[m] * T[iw.cells[m]]; ws += iw.w[m]; }
+            val = ws > 1e-12 ? val / ws : NaN;
+          }
         }
       }
       sensorSeries[q].temperature.push(val);
     }
     series.timeH.push(tH);
-    series.maxConcrete.push(tmax);
+    series.maxConcrete.push(solver.conc.length > 0 ? tmax : NaN);
     series.surfaceMean.push(smean);
     series.differential.push(diff);
     series.ambient.push(ambientTemperature(tH, climate));
@@ -207,38 +297,46 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
       peakTime = tH;
       peakCell = cmax;
       if (!peakField) peakField = new Float32Array(n);
-      for (let c = 0; c < n; c++) peakField[c] = grid.mask[c] === CELL_AIR ? NaN : T[c];
-      peakWater = net ? (active ? net.vertexTemperatures(rev) : net.nanTemperatures()) : [];
+      for (let c = 0; c < n; c++) peakField[c] = emask[c] === CELL_AIR ? NaN : T[c];
+      peakWater = hasNet ? waterField() : [];
     }
     if (i % snapEvery === 0) {
-      snapshots.push({ timeH: tH, temperature: toField(), waterTemperature: net ? (active ? net.vertexTemperatures(rev) : net.nanTemperatures()) : [] });
+      snapshots.push({ timeH: tH, temperature: toField(), waterTemperature: hasNet ? waterField() : [] });
     }
   };
 
-  sample(0, 0, false, false);
+  sample(0, 0);
   for (let i = 1; i <= nSteps; i++) {
     const t0 = (i - 1) * dtH;
     const t1 = i * dtH;
-    let active = false;
-    let rev = false;
-    if (net) {
-      active = t0 >= cooling.startH - 1e-9 && t0 < cooling.endH - 1e-9;
-      if (active && cooling.reverseEveryH > 0) rev = Math.floor((t0 - cooling.startH) / cooling.reverseEveryH) % 2 === 1;
-      if (active && (!wasActive || rev !== lastRev)) {
-        net.initWater(cooling.inletTemperature);
-        net.march(T, rev, cooling.inletTemperature);
+    const activeNets: PipeNetwork[] = [];
+    // Tuberías por etapa: ventana [p_s + startH, p_s + endH) e inversión relativas a la colocación p_s (ARQUITECTURA 3.9).
+    for (const g of groups) {
+      const p = stages[g.stage].placementTimeH;
+      const tStart = p + cooling.startH;
+      g.active = t0 >= Math.max(tStart, p) - 1e-9 && t0 < p + cooling.endH - 1e-9;
+      g.rev = false;
+      if (g.active && cooling.reverseEveryH > 0) g.rev = Math.floor((t0 - tStart) / cooling.reverseEveryH) % 2 === 1;
+      if (g.active && (!g.wasActive || g.rev !== g.lastRev)) {
+        g.net.initWater(cooling.inletTemperature);
+        g.net.march(T, g.rev, cooling.inletTemperature);
       }
-      if (active) net.setInlet(rev, cooling.inletTemperature);
+      if (g.active) {
+        g.net.setInlet(g.rev, cooling.inletTemperature);
+        activeNets.push(g.net);
+      }
     }
-    solver.step(t0, dtH, active ? net : null);
-    if (net && active) {
-      const m = net.march(T, rev, cooling.inletTemperature);
-      removedW = m.removedW;
-      outletMean = m.outletMean;
+    solver.step(t0, dtH, activeNets);
+    for (const g of groups) {
+      if (g.active) {
+        const m = g.net.march(T, g.rev, cooling.inletTemperature);
+        g.removedW = m.removedW;
+        g.outletMean = m.outletMean;
+      }
+      g.wasActive = g.active;
+      g.lastRev = g.rev;
     }
-    wasActive = active;
-    lastRev = rev;
-    sample(t1, i, active, rev);
+    sample(t1, i);
     if (onProgress) {
       const pct = Math.floor((i / nSteps) * 100);
       if (pct !== lastPct) {
@@ -273,7 +371,21 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     tIcr: series.timeH[crit],
   });
 
-  const calcLog = buildCalcLog(input, grid, usedCircuits, scenario, hyd, net, {
+  // Pico por etapa: con una sola etapa coincide con el pico global.
+  if (nStages === 1) {
+    stagePk[0].temperature = peakT;
+    stagePk[0].timeH = peakTime;
+  }
+  const stagePeaks = stagePk.map((pk, k) => ({
+    stage: k,
+    name: stages[k].name,
+    temperature: Number.isFinite(pk.temperature) ? pk.temperature : NaN,
+    timeH: pk.timeH,
+  }));
+
+  const calcLog = buildCalcLog(input, grid, usedCircuits, scenario, hyd, netInfo, {
+    stages,
+    stagePeaks,
     peak: peakT,
     peakTime,
     maxDiff,
@@ -296,12 +408,15 @@ export const runScenario: RunScenarioFn = (input, grid, circuits, scenario, onPr
     peak,
     maxDifferential: { value: maxDiff, timeH: maxDiffTime },
     checks,
+    stagePeaks,
     sensorSeries,
     calcLog,
   };
 };
 
 interface LogCtx {
+  stages: PourStage[];
+  stagePeaks: ScenarioResult['stagePeaks'];
   peak: number;
   peakTime: number;
   maxDiff: number;
@@ -321,7 +436,7 @@ function buildCalcLog(
   circuits: PipeCircuit[],
   scenario: string,
   hyd: ReturnType<typeof pipeHydraulics> | null,
-  net: PipeNetwork | null,
+  net: { totalLength: number; insideLength: number } | null,
   ctx: LogCtx,
 ): CalcEntry[] {
   const { mix, climate, faces, cooling, settings } = input;
@@ -343,6 +458,7 @@ function buildCalcLog(
   const Qinf = hu * cc * au;
   const dTad = adiabaticRise(mix);
   const T0 = input.placementTemperature;
+  const dxm = settings.dx;
   add('Hidratación', 'Material cementante total', 'C_c = C_{cem} + C_{esc} + C_{ca}', `C_c = ${t(mix.cement)} + ${t(mix.slag)} + ${t(mix.flyAsh)}`, cc, 'kg/m³', 'Schindler & Folliard (2005)');
   add('Hidratación', 'Relación agua/cementante', '\\mathrm{w/cm} = \\dfrac{w}{C_c}', `\\mathrm{w/cm} = \\dfrac{${t(mix.water)}}{${t(cc)}}`, fr.wcm, '–', SF);
   add('Hidratación', 'Fracción de cemento', 'p_{cem} = \\dfrac{C_{cem}}{C_c}', `p_{cem} = \\dfrac{${t(mix.cement)}}{${t(cc)}}`, fr.pCem, '–', SF);
@@ -365,12 +481,30 @@ function buildCalcLog(
   add('Hidratación', `Grado de hidratación α(t_e = ${t(teEnd)} h)`, '\\alpha(t_e) = \\alpha_u\\exp\\!\\left[-\\left(\\dfrac{\\tau}{t_e}\\right)^{\\beta}\\right]',
     `\\alpha = ${t(au)}\\exp\\!\\left[-\\left(\\dfrac{${t(mix.tau)}}{${t(teEnd)}}\\right)^{${t(mix.beta)}}\\right]`, degreeOfHydration(teEnd, mix.tau, mix.beta, au), '–', SF);
 
+  // ── Etapas de vaciado (ARQUITECTURA 3.9) ──
+  if (ctx.stages.length > 1 || (input.stages && input.stages.mode !== 'unico')) {
+    const vols = stageVolumes(grid, ctx.stages);
+    const distinctT = new Set(ctx.stages.map((x) => x.placementTemperature)).size > 1;
+    const REF = 'ARQUITECTURA 3.9; ACI 207.1R';
+    ctx.stages.forEach((st, k) => {
+      const bb = stageBBox(grid, k);
+      const cotas = bb ? `${t(bb.min[2])} a ${t(bb.max[2])} m` : 'sin celdas';
+      add('Etapas', `Etapa ${k + 1} — ${st.name}: cotas ${cotas}, colocación a t = ${t(st.placementTimeH)} h con T = ${t(st.placementTemperature)} °C`,
+        'V_s = N_s\\,\\Delta x^{3}', `V_s = ${t(vols[k] / dxm ** 3)}\\cdot${t(dxm)}^{3}`, vols[k], 'm³', REF);
+      add('Etapas', `Etapa ${k + 1} — elevación adiabática de temperatura ΔT_ad`, '\\Delta T_{ad} = \\dfrac{H_u\\,C_c\\,\\alpha_u}{\\rho\\,c}', `\\Delta T_{ad} = ${t(dTad)}`, dTad, 'K', 'ACI 207.1R');
+      if (distinctT) add('Etapas', `Etapa ${k + 1} — temperatura máxima adiabática`, 'T_{0,s} + \\Delta T_{ad}', `${t(st.placementTemperature)} + ${t(dTad)}`, st.placementTemperature + dTad, '°C', 'ACI 207.1R');
+      const pk = ctx.stagePeaks[k];
+      if (pk && Number.isFinite(pk.temperature)) {
+        add('Etapas', `Etapa ${k + 1} — temperatura pico simulada (t = ${t(pk.timeH)} h)`, 'T_{pico,s} = \\max_{celdas\\in s,\\,t} T', `T_{pico,${k + 1}} = ${t(pk.temperature)}`, pk.temperature, '°C', REF);
+      }
+    });
+  }
+
   // ── Contornos ──
   const hw = hCombined(climate.wind);
   add('Contornos', 'Coeficiente combinado convección+radiación', climate.wind <= 5 ? 'h = 5.6 + 3.9\\,v' : 'h = 7.2\\,v^{0.78}',
     climate.wind <= 5 ? `h = 5.6 + 3.9\\cdot${t(climate.wind)}` : `h = 7.2\\cdot${t(climate.wind)}^{0.78}`, hw, 'W/(m²·K)', 'Jürges (1924); ACI 207.2R');
   const kSoil = input.soil.conductivity;
-  const dxm = settings.dx;
   for (const d of FACE_ORDER) {
     const bc = faces.find((b) => b.face === d);
     if (!bc) continue;
@@ -464,11 +598,14 @@ function buildCalcLog(
   ctx.sensors.forEach((sn, q) => {
     if (sn.role !== 'nucleo') return;
     const tmax = Math.max(...ctx.sensorSeries[q].temperature.filter((x) => Number.isFinite(x)));
-    const diff = Math.abs(tmax - gMax);
+    // Con varias etapas el sensor de núcleo se compara con el pico de su etapa.
+    const sp = ctx.stages.length > 1 && sn.stage !== undefined ? ctx.stagePeaks[sn.stage] : undefined;
+    const ref = sp && Number.isFinite(sp.temperature) ? sp.temperature : gMax;
+    const diff = Math.abs(tmax - ref);
     const ok = diff <= 2;
     const [pi, pj, pk] = ctx.peakCell;
     add('Termocuplas', `${sn.label} (set ${sn.set}): T máx predicha vs T máx global — ${ok ? 'representativa' : `reubicar; celda del pico (${pi}, ${pj}, ${pk})`}`,
-      '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(gMax)}\\right| = ${t(diff)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
+      '\\left|T_{max,TC} - T_{max}\\right| \\le 2\\,^{\\circ}\\mathrm{C}', `\\left|${t(tmax)} - ${t(ref)}\\right| = ${t(diff)} \\le 2`, tmax, '°C', 'ACI 207.1R; ARQUITECTURA 3.8', ok);
   });
   void scenario;
   void rhoc;

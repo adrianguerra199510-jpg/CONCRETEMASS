@@ -21,6 +21,7 @@ import {
   type Vec3,
   type VoxelGrid,
 } from '../shared/types';
+import { presentStages, stageBBox } from './stages';
 import { concreteBBox } from './voxelize';
 
 /** BBox (caras de celda) del concreto de la malla. */
@@ -105,8 +106,12 @@ const DIRS: { f: FaceId; d: Vec3 }[] = [
  * Con enfriamiento, las celdas de concreto atravesadas por tramos de tubería (muestreo cada dx/4, peso 1.0) también son
  * fuentes de pérdida (ARQUITECTURA 3.8 punto 1b), de modo que el núcleo queda entre tuberías y lejos de superficies.
  */
-function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] = []): Float64Array {
+function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] = [], stage?: number): Float64Array {
   const { nx, ny, nz, dx, mask } = grid;
+  // Con `stage` (ARQUITECTURA 3.9): solo cuentan las celdas de esa etapa; la interfaz con concreto de otra etapa es una
+  // fuente de pérdida con peso 1.
+  const stageOf = stage === undefined ? undefined : grid.stageOf;
+  const inStage = (c: number) => !stageOf || stageOf[c] === stage;
   const Lx = 2 * nx + 1;
   const Ly = 2 * ny + 1;
   const Lz = 2 * nz + 1;
@@ -118,16 +123,20 @@ function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] 
   for (let k = 0; k < nz; k++)
     for (let j = 0; j < ny; j++)
       for (let i = 0; i < nx; i++) {
-        if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE) continue;
+        if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE || !inStage(i + nx * (j + ny * k))) continue;
         for (const { f, d } of DIRS) {
           const ni = i + d[0], nj = j + d[1], nk = k + d[2];
           const inside = ni >= 0 && ni < nx && nj >= 0 && nj < ny && nk >= 0 && nk < nz;
           const nm = inside ? mask[ni + nx * (nj + ny * nk)] : CELL_AIR;
-          if (nm === CELL_CONCRETE) continue;
+          const sameStage = nm === CELL_CONCRETE && inStage(ni + nx * (nj + ny * nk));
+          if (sameStage) continue;
           // centro de la cara en la red doble: 2·(i,j,k)+1 + d
           const li = 2 * i + 1 + d[0], lj = 2 * j + 1 + d[1], lk = 2 * k + 1 + d[2];
           const idx = li + Lx * (lj + Ly * lk);
-          if (nm === CELL_SOIL) {
+          if (nm === CELL_CONCRETE) {
+            air[idx] = 1; // interfaz con otra etapa
+            anyAir = true;
+          } else if (nm === CELL_SOIL) {
             soil[idx] = 1;
             anySoil = true;
           } else {
@@ -152,7 +161,7 @@ function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] 
         const j = Math.floor((a[1] + (b[1] - a[1]) * t - grid.origin[1]) / dx);
         const k = Math.floor((a[2] + (b[2] - a[2]) * t - grid.origin[2]) / dx);
         if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) continue;
-        if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE) continue;
+        if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE || !inStage(i + nx * (j + ny * k))) continue;
         air[2 * i + 1 + Lx * (2 * j + 1 + Ly * (2 * k + 1))] = 1;
         anyAir = true;
       }
@@ -166,7 +175,7 @@ function lossDistance(grid: VoxelGrid, faces: FaceBC[], circuits: PipeCircuit[] 
     for (let j = 0; j < ny; j++)
       for (let i = 0; i < nx; i++) {
         const c = i + nx * (j + ny * k);
-        if (mask[c] !== CELL_CONCRETE) continue;
+        if (mask[c] !== CELL_CONCRETE || !inStage(c)) continue;
         const li = 2 * i + 1 + Lx * (2 * j + 1 + Ly * (2 * k + 1));
         let best = INF;
         if (dA && dA[li] < INF) best = Math.sqrt(dA[li]) * half;
@@ -197,8 +206,10 @@ function faceR0(bc: FaceBC | undefined): number {
  * Deriva los sensores de un set a partir de la posición del núcleo (m): núcleo, superficie superior, lateral y fondo
  * (ARQUITECTURA 3.8 punto 3). Devuelve sensores con id/label provisionales (los reasigna quien los use).
  */
-export function deriveSetSensors(grid: VoxelGrid, faces: FaceBC[], core: Vec3, set: number, settings: SensorSettings): Sensor[] {
-  const { nx, ny, nz, dx, mask, origin } = grid;
+export function deriveSetSensors(grid: VoxelGrid, faces: FaceBC[], core: Vec3, set: number, settings: SensorSettings, stage?: number): Sensor[] {
+  const { nx, ny, nz, dx, mask: gmask, origin } = grid;
+  // Con `stage` (ARQUITECTURA 3.9) solo se consideran las celdas de concreto de esa etapa.
+  const mask = stage !== undefined && grid.stageOf ? gmask.map((m, c) => (m === CELL_CONCRETE && grid.stageOf![c] !== stage ? 3 : m)) : gmask;
   const depth = settings.surfaceDepth;
   const red = Math.max(1, settings.redundancy);
   const faceOf = (f: FaceId) => faces.find((b) => b.face === f);
@@ -207,7 +218,7 @@ export function deriveSetSensors(grid: VoxelGrid, faces: FaceBC[], core: Vec3, s
     out.push({
       id: `tc-set${set}-${role}`, label: '', role,
       position: [round3(position[0]), round3(position[1]), round3(position[2])],
-      redundancy: red, auto: true, description, set,
+      redundancy: red, auto: true, description, set, ...(stage !== undefined ? { stage } : {}),
     });
   };
   const cellAt = (p: Vec3): [number, number, number] | null => {
@@ -274,133 +285,155 @@ export const placeSensors: PlaceSensorsFn = (grid: VoxelGrid, faces: FaceBC[], c
   if (!hasConcrete) return sensors;
   const depth = settings.surfaceDepth;
   const red = Math.max(1, settings.redundancy);
-  // Con circuitos (enfriamiento activo) las tuberías internas actúan como fuentes de pérdida en la EDT.
-  const dist = lossDistance(grid, faces, circuits);
   const faceOf = (f: FaceId) => faces.find((b) => b.face === f);
 
-  const push = (role: SensorRole, position: Vec3, description: string, set: number, redundancy: number, circuitId?: string) => {
+  // Por etapa (ARQUITECTURA 3.9) si hay más de una etapa con concreto; si no, un solo bloque (comportamiento 3.8).
+  const present = presentStages(grid);
+  const staged = present.length > 1;
+  const blocks: (number | undefined)[] = staged ? present : [undefined];
+  const tagOf = (st: number | undefined): number => (st !== undefined ? st : present.length === 1 ? present[0] : 0);
+  const stageOf = grid.stageOf;
+
+  const push = (role: SensorRole, position: Vec3, description: string, set: number, redundancy: number, stage: number, circuitId?: string) => {
     const n = sensors.length + 1;
     const label = `TC-${String(n).padStart(2, '0')}`;
     const s: Sensor = {
       id: `tc-${n}`, label, role,
       position: [round3(position[0]), round3(position[1]), round3(position[2])],
-      redundancy, auto: true, description, set,
+      redundancy, auto: true, description, set, stage,
     };
     if (circuitId !== undefined) s.circuitId = circuitId;
     sensors.push(s);
   };
 
-  // Set de núcleo: franjas a lo largo del eje horizontal mayor.
-  const Lx = bb.max[0] - bb.min[0];
-  const Ly = bb.max[1] - bb.min[1];
-  const axis = Lx >= Ly ? 0 : 1;
-  const L = axis === 0 ? Lx : Ly;
-  const nSets = Math.max(1, Math.ceil(L / settings.maxCoreSpacing - 1e-9));
-  const stripLen = L / nSets;
-  const cen: Vec3 = [(bb.min[0] + bb.max[0]) / 2, (bb.min[1] + bb.max[1]) / 2, (bb.min[2] + bb.max[2]) / 2];
-  const tol = 1e-6 * dx;
+  let setCounter = 0;
+  for (const st of blocks) {
+    const sbb = st === undefined ? bb : stageBBox(grid, st);
+    if (!sbb) continue;
+    const inStage = (c: number) => st === undefined || !stageOf || stageOf[c] === st;
+    const tag = tagOf(st);
+    const stageNote = staged ? ` (etapa ${tag + 1})` : '';
+    // Con circuitos (enfriamiento activo) las tuberías internas actúan como fuentes de pérdida en la EDT.
+    const circs = st === undefined ? circuits : circuits.filter((c) => (c.stage ?? 0) === st);
+    const dist = lossDistance(grid, faces, circs, st);
 
-  const cores: Vec3[] = [];
-  for (let s = 0; s < nSets; s++) {
-    const lo = bb.min[axis] + s * stripLen;
-    const hi = lo + stripLen;
-    const sc: Vec3 = [cen[0], cen[1], cen[2]];
-    sc[axis] = (lo + hi) / 2;
-    // Celdas de la franja y distancia máxima.
-    const strip: number[] = [];
-    let bd = -1;
-    for (let k = 0; k < nz; k++)
-      for (let j = 0; j < ny; j++)
-        for (let i = 0; i < nx; i++) {
-          const c = i + nx * (j + ny * k);
-          if (mask[c] !== CELL_CONCRETE) continue;
-          const a = origin[axis] + ((axis === 0 ? i : j) + 0.5) * dx;
-          // franja [lo, hi); la última incluye su extremo
-          if (a < lo - EPS || (a >= hi - EPS && s < nSets - 1) || a > hi + EPS) continue;
-          strip.push(c);
-          if (dist[c] > bd) bd = dist[c];
-        }
-    if (!strip.length) continue;
-    const center = (c: number): Vec3 => {
-      const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
-      return [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
-    };
-    // Empate (tolerancia 1e-6·dx): ganadora = la más cercana al centroide de la franja; núcleo = centroide de la
-    // componente conexa (6 vecinos) de celdas empatadas que contiene a la ganadora (ARQUITECTURA 3.8 punto 2).
-    const tied = new Set<number>();
-    for (const c of strip) if (dist[c] >= bd - tol) tied.add(c);
-    let win = -1;
-    let bdc = Infinity;
-    for (const c of tied) {
-      const p = center(c);
-      const dc = Math.hypot(p[0] - sc[0], p[1] - sc[1], p[2] - sc[2]);
-      if (dc < bdc - EPS || (Math.abs(dc - bdc) <= EPS && c < win)) { bdc = dc; win = c; }
-    }
-    const comp = new Set<number>([win]);
-    const queue = [win];
-    while (queue.length) {
-      const c = queue.pop()!;
-      const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
-      for (const { d } of DIRS) {
-        const ni = i + d[0], nj = j + d[1], nk = k + d[2];
-        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) continue;
-        const nc = ni + nx * (nj + ny * nk);
-        if (tied.has(nc) && !comp.has(nc)) { comp.add(nc); queue.push(nc); }
-      }
-    }
-    const acc: Vec3 = [0, 0, 0];
-    for (const c of comp) {
-      const p = center(c);
-      acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2];
-    }
-    cores.push([round3(acc[0] / comp.size), round3(acc[1] / comp.size), round3(acc[2] / comp.size)]);
-  }
+    // Set de núcleo: franjas a lo largo del eje horizontal mayor.
+    const Lx = sbb.max[0] - sbb.min[0];
+    const Ly = sbb.max[1] - sbb.min[1];
+    const axis = Lx >= Ly ? 0 : 1;
+    const L = axis === 0 ? Lx : Ly;
+    const nSets = Math.max(1, Math.ceil(L / settings.maxCoreSpacing - 1e-9));
+    const stripLen = L / nSets;
+    const cen: Vec3 = [(sbb.min[0] + sbb.max[0]) / 2, (sbb.min[1] + sbb.max[1]) / 2, (sbb.min[2] + sbb.max[2]) / 2];
+    const tol = 1e-6 * dx;
 
-  cores.forEach((core, idx) => {
-    for (const d of deriveSetSensors(grid, faces, core, idx + 1, settings)) push(d.role, d.position, d.description, d.set, d.redundancy);
-  });
-
-  // Esquina más expuesta: arista vertical superior con menor suma de R de las dos caras laterales (t = 0).
-  if (settings.includeCorner) {
-    const cands: { sx: -1 | 1; sy: -1 | 1 }[] = [
-      { sx: -1, sy: -1 }, { sx: 1, sy: -1 }, { sx: -1, sy: 1 }, { sx: 1, sy: 1 },
-    ];
-    let bestC = cands[0];
-    let bestR = Infinity;
-    for (const c of cands) {
-      const r = faceR0(faceOf(c.sx < 0 ? '-x' : '+x')) + faceR0(faceOf(c.sy < 0 ? '-y' : '+y'));
-      if (r < bestR - EPS) { bestR = r; bestC = c; }
-    }
-    let p: Vec3 = [
-      bestC.sx < 0 ? bb.min[0] + depth : bb.max[0] - depth,
-      bestC.sy < 0 ? bb.min[1] + depth : bb.max[1] - depth,
-      bb.max[2] - depth,
-    ];
-    const ci = Math.floor((p[0] - origin[0]) / dx), cj = Math.floor((p[1] - origin[1]) / dx), ck = Math.floor((p[2] - origin[2]) / dx);
-    const ok = ci >= 0 && ci < nx && cj >= 0 && cj < ny && ck >= 0 && ck < nz && mask[ci + nx * (cj + ny * ck)] === CELL_CONCRETE;
-    if (!ok) {
-      let bd = Infinity;
+    const cores: Vec3[] = [];
+    for (let s = 0; s < nSets; s++) {
+      const lo = sbb.min[axis] + s * stripLen;
+      const hi = lo + stripLen;
+      const sc: Vec3 = [cen[0], cen[1], cen[2]];
+      sc[axis] = (lo + hi) / 2;
+      // Celdas de la franja y distancia máxima.
+      const strip: number[] = [];
+      let bd = -1;
       for (let k = 0; k < nz; k++)
         for (let j = 0; j < ny; j++)
           for (let i = 0; i < nx; i++) {
-            if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE) continue;
-            const q: Vec3 = [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
-            const dd = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
-            if (dd < bd - EPS) { bd = dd; p = q; }
+            const c = i + nx * (j + ny * k);
+            if (mask[c] !== CELL_CONCRETE || !inStage(c)) continue;
+            const a = origin[axis] + ((axis === 0 ? i : j) + 0.5) * dx;
+            // franja [lo, hi); la última incluye su extremo
+            if (a < lo - EPS || (a >= hi - EPS && s < nSets - 1) || a > hi + EPS) continue;
+            strip.push(c);
+            if (dist[c] > bd) bd = dist[c];
           }
+      if (!strip.length) continue;
+      const center = (c: number): Vec3 => {
+        const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+        return [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
+      };
+      // Empate (tolerancia 1e-6·dx): ganadora = la más cercana al centroide de la franja; núcleo = centroide de la
+      // componente conexa (6 vecinos) de celdas empatadas que contiene a la ganadora (ARQUITECTURA 3.8 punto 2).
+      const tied = new Set<number>();
+      for (const c of strip) if (dist[c] >= bd - tol) tied.add(c);
+      let win = -1;
+      let bdc = Infinity;
+      for (const c of tied) {
+        const p = center(c);
+        const dc = Math.hypot(p[0] - sc[0], p[1] - sc[1], p[2] - sc[2]);
+        if (dc < bdc - EPS || (Math.abs(dc - bdc) <= EPS && c < win)) { bdc = dc; win = c; }
+      }
+      const comp = new Set<number>([win]);
+      const queue = [win];
+      while (queue.length) {
+        const c = queue.pop()!;
+        const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+        for (const { d } of DIRS) {
+          const ni = i + d[0], nj = j + d[1], nk = k + d[2];
+          if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) continue;
+          const nc = ni + nx * (nj + ny * nk);
+          if (tied.has(nc) && !comp.has(nc)) { comp.add(nc); queue.push(nc); }
+        }
+      }
+      const acc: Vec3 = [0, 0, 0];
+      for (const c of comp) {
+        const p = center(c);
+        acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2];
+      }
+      cores.push([round3(acc[0] / comp.size), round3(acc[1] / comp.size), round3(acc[2] / comp.size)]);
     }
-    push('esquina', p, `Esquina más expuesta — arista vertical superior (${bestC.sx < 0 ? '−x' : '+x'}, ${bestC.sy < 0 ? '−y' : '+y'}), ${depth * 1000} mm de cada cara`, 0, red);
+
+    cores.forEach((core) => {
+      setCounter++;
+      for (const d of deriveSetSensors(grid, faces, core, setCounter, settings, staged ? st : undefined)) {
+        push(d.role, d.position, d.description + stageNote, d.set, d.redundancy, tag);
+      }
+    });
+
+    // Esquina más expuesta: arista vertical superior con menor suma de R de las dos caras laterales (t = 0).
+    if (settings.includeCorner) {
+      const cands: { sx: -1 | 1; sy: -1 | 1 }[] = [
+        { sx: -1, sy: -1 }, { sx: 1, sy: -1 }, { sx: -1, sy: 1 }, { sx: 1, sy: 1 },
+      ];
+      let bestC = cands[0];
+      let bestR = Infinity;
+      for (const c of cands) {
+        const r = faceR0(faceOf(c.sx < 0 ? '-x' : '+x')) + faceR0(faceOf(c.sy < 0 ? '-y' : '+y'));
+        if (r < bestR - EPS) { bestR = r; bestC = c; }
+      }
+      let p: Vec3 = [
+        bestC.sx < 0 ? sbb.min[0] + depth : sbb.max[0] - depth,
+        bestC.sy < 0 ? sbb.min[1] + depth : sbb.max[1] - depth,
+        sbb.max[2] - depth,
+      ];
+      const ci = Math.floor((p[0] - origin[0]) / dx), cj = Math.floor((p[1] - origin[1]) / dx), ck = Math.floor((p[2] - origin[2]) / dx);
+      const ok = ci >= 0 && ci < nx && cj >= 0 && cj < ny && ck >= 0 && ck < nz
+        && mask[ci + nx * (cj + ny * ck)] === CELL_CONCRETE && inStage(ci + nx * (cj + ny * ck));
+      if (!ok) {
+        let bd = Infinity;
+        for (let k = 0; k < nz; k++)
+          for (let j = 0; j < ny; j++)
+            for (let i = 0; i < nx; i++) {
+              if (mask[i + nx * (j + ny * k)] !== CELL_CONCRETE || !inStage(i + nx * (j + ny * k))) continue;
+              const q: Vec3 = [origin[0] + (i + 0.5) * dx, origin[1] + (j + 0.5) * dx, origin[2] + (k + 0.5) * dx];
+              const dd = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+              if (dd < bd - EPS) { bd = dd; p = q; }
+            }
+      }
+      push('esquina', p, `Esquina más expuesta${stageNote} — arista vertical superior (${bestC.sx < 0 ? '−x' : '+x'}, ${bestC.sy < 0 ? '−y' : '+y'}), ${depth * 1000} mm de cada cara`, 0, red, tag);
+    }
   }
 
   // Ambiente: 1.0 m fuera del centro de la cara −y, a la cota superior del concreto.
-  push('ambiente', [cen[0], bb.min[1] - 1.0, bb.max[2]], 'Ambiente — 1.0 m fuera de la cara −y, a la cota superior', 0, 1);
+  push('ambiente', [(bb.min[0] + bb.max[0]) / 2, bb.min[1] - 1.0, bb.max[2]], 'Ambiente — 1.0 m fuera de la cara −y, a la cota superior', 0, 1, 0);
 
   // Agua: entrada y salida de cada circuito.
   if (settings.includeWater) {
     for (const c of circuits) {
       if (c.points.length < 2) continue;
-      push('aguaEntrada', c.points[0], `Agua — entrada del circuito ${c.id}`, 0, 1, c.id);
-      push('aguaSalida', c.points[c.points.length - 1], `Agua — salida del circuito ${c.id}`, 0, 1, c.id);
+      const cs = c.stage ?? 0;
+      push('aguaEntrada', c.points[0], `Agua — entrada del circuito ${c.id}`, 0, 1, cs, c.id);
+      push('aguaSalida', c.points[c.points.length - 1], `Agua — salida del circuito ${c.id}`, 0, 1, cs, c.id);
     }
   }
   return sensors;

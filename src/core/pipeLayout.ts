@@ -1,4 +1,5 @@
-import type { FaceId, PipeCircuit, PipeLayoutFn, PipeLayoutParams, Vec3, VoxelGrid } from '../shared/types';
+import type { BBox, FaceId, PipeCircuit, PipeLayoutFn, PipeLayoutParams, Vec3, VoxelGrid } from '../shared/types';
+import { presentStages, stageBBox } from './stages';
 import { concreteBBox } from './voxelize';
 
 const axisIdx = (f: FaceId): number => (f[1] === 'x' ? 0 : f[1] === 'y' ? 1 : 2);
@@ -29,7 +30,24 @@ function dedupe(pts: Vec3[]): Vec3[] {
  * Stubs: segmentos ortogonales hasta `stubLength` más allá de las caras de entrada/salida del bbox del concreto.
  */
 export const generatePipeLayout: PipeLayoutFn = (grid: VoxelGrid, params: PipeLayoutParams): PipeCircuit[] => {
-  const bb = concreteBBox(grid);
+  // Por etapa (ARQUITECTURA 3.9) cuando grid.stageOf existe y hay más de una etapa con concreto:
+  // ids E{s+1}-C{n}, circuit.stage = s, trazado sobre el bbox de las celdas de la etapa.
+  const present = presentStages(grid);
+  if (present.length > 1) {
+    const out: PipeCircuit[] = [];
+    for (const s of present) {
+      const bbs = stageBBox(grid, s);
+      if (!bbs) continue;
+      for (const c of layoutInBBox(bbs, params)) out.push({ id: `E${s + 1}-${c.id}`, points: c.points, stage: s });
+    }
+    return out;
+  }
+  const stage = present.length === 1 ? present[0] : 0;
+  return layoutInBBox(concreteBBox(grid), params).map((c) => ({ ...c, stage }));
+};
+
+/** Serpentines de un volumen cuyo bbox es `bb` (recubrimiento respecto a `bb`). Ids C1..Cn. */
+function layoutInBBox(bb: BBox, params: PipeLayoutParams): PipeCircuit[] {
   const { spacing, layerSpacing, cover, runAxis, inletFace, outletFace, circuitMode, stubLength } = params;
   const a = runAxis === 'x' ? 0 : 1; // eje de los tramos
   const b = runAxis === 'x' ? 1 : 0; // eje de apilado de tramos (horizontal)
@@ -136,4 +154,4 @@ export const generatePipeLayout: PipeLayoutFn = (grid: VoxelGrid, params: PipeLa
     circuits.push({ id: 'C1', points: addStubs(dedupe(all)) });
   }
   return circuits;
-};
+}
