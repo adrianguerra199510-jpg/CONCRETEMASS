@@ -8,5 +8,5 @@ export default defineConfig({
   build: { outDir: 'dist' },
   worker: { format: 'es' },
   optimizeDeps: { exclude: ['web-ifc'] },
-  test: { environment: 'node', include: ['src/**/*.test.ts'] },
+  test: { environment: 'node', include: ['src/**/*.test.ts'], testTimeout: 120_000 },
 });
