@@ -7,7 +7,7 @@ Contrato de tipos: `src/shared/types.ts` (no modificar sin aprobación del líde
 | Módulo | Archivos | Depende de |
 |---|---|---|
 | Núcleo de cálculo (puro TS, sin DOM) | `src/core/hydration.ts`, `boundary.ts`, `pipes.ts`, `thermal.ts`, `criteria.ts`, `analysis.ts` | types |
-| Geometría | `src/core/box.ts`, `voxelize.ts`, `pipeLayout.ts`, `src/ifc/importIfc.ts`, `samples/zapata.ifc` | types, web-ifc |
+| Geometría | `src/core/box.ts`, `shapes.ts`, `voxelize.ts`, `pipeLayout.ts`, `src/ifc/importIfc.ts`, `samples/zapata.ifc` | types, web-ifc |
 | Visor 3D | `src/renderer/viewer/ThermalViewer.ts`, `colormap.ts`, `ViewerPanel.tsx`, `viewer.css` | types, three |
 | UI / flujo | `src/renderer/App.tsx`, `store.ts`, `defaults.ts`, `panels/*.tsx`, `src/worker/analysis.worker.ts`, `src/renderer/report/report.ts`, `charts/*.tsx` | todo lo anterior |
 
@@ -34,6 +34,37 @@ Euler implícito (θ = 1), paso `dtH`. Por celda P:
 
 - Conductancia entre celdas activas: G = A·k_h/dx, con k_h = 2k₁k₂/(k₁+k₂), A = dx².
 - Sistema SPD → **PCG con precondicionador Jacobi, sin matriz** (stencil de 7 puntos), tol relativa 1e-8, máx 1000 iter.
+
+### 3.1b Trazado de tuberías sobre la máscara (`src/core/pipeLayout.ts`, `src/core/shapes.ts`)
+Causa del defecto original: el trazado usaba el bbox del concreto (o de la etapa) y asumía una sección rectangular llena. En formas con
+partes menores que el bbox (zapata + pedestal del IFC: capas a cotas donde solo hay pedestal), caras inclinadas o huecos, los tramos
+y retornos caían en aire; en losas delgadas (altura < 2·cover) forzaba una capa al centro sin cumplir el recubrimiento.
+
+Algoritmo (válido para cualquier forma; unidades SI; recubrimiento según ACI 207.1R/207.4R):
+1. **Región factible** por etapa: celdas de concreto cuya distancia euclidiana d (EDT exacta, Felzenszwalb) al centro de la celda
+   no-concreto más cercana (aire, hueco interno, suelo, borde de malla, celdas de otras etapas) es d ≥ cover; la distancia a la
+   superficie es d − dx/2, es decir ≥ cover − dx/2 (tolerancia de discretización, también usada por `validatePipeLayout`).
+   Los extremos de cada rango se refinan interpolando d hasta d = cover + dx/2, de modo que en caras alineadas con la malla el
+   recubrimiento es exactamente `cover`.
+2. **Capas**: cotas z cada `layerSpacing` centradas en el rango z factible (si no cabe más de una, una al centro; si la región es
+   vacía, 0 circuitos y la UI avisa). En cada capa, líneas paralelas a `runAxis` cada `spacing`, centradas en el rango factible del
+   eje perpendicular de ESA capa. En cada línea, cada intervalo factible contiguo de longitud ≥ 2·dx es un tramo (varios por línea si hay huecos).
+3. **Serpentín**: tramos ordenados por línea (sentido alternado). Entre tramos de líneas adyacentes: retorno ortogonal directo a una
+   coordenada común (se recortan ambos extremos) si el segmento queda en la región; si no, BFS 4-conexo en la rejilla 2D factible
+   (reconstrucción con preferencia de seguir recto, polilínea ortogonal con colineales fusionados), evitando los tramos con margen
+   ~spacing/2 (si no hay camino con margen se relaja). Sin camino ⇒ circuito nuevo (ids consecutivos).
+4. **series**: capas consecutivas unidas por subida vertical (columna factible + camino 2D en la capa destino, o BFS 3D); si no hay, circuito nuevo.
+5. **Stubs**: el primer punto es el extremo del tramo del lado de `inletFace` (el último, el de `outletFace`). El stub es UN segmento recto
+   en la dirección de la normal que atraviesa el concreto y termina `stubLength` fuera de la superficie real (primera celda del
+   exterior conectado con el borde de la malla; los huecos internos no cuentan como exterior). Si choca con otra tubería (< spacing/2 o 0.5 m)
+   se desplaza el punto de salida a lo largo del tramo. Si el tramo termina en el lado opuesto a la cara de salida (paridad), se conecta POR DENTRO de la región
+   (BFS 2D en la capa, evitando tramos) hasta la celda libre más cercana a la cara y desde ahí sale el stub recto; nunca se rodea por fuera.
+   Fuera del concreto solo existen los dos stubs rectos (≤ stubLength cada uno).
+   **Convención**: el primer y el último segmento de cada circuito son stubs; el validador solo omite esos dos.
+6. `validatePipeLayout(grid, circuits, params)` muestrea los segmentos internos cada dx/4 y verifica concreto con d ≥ cover (distancia a la
+   superficie ≥ cover − dx/2); devuelve `{ ok, violations[{circuitId, point, distance}] }`. CoolingPanel muestra un aviso si hay violaciones o 0 circuitos.
+7. **Formas paramétricas** (`shapes.ts`): `makeTruncatedPyramid`, `makePrism` (ear clipping, polígono simple), `makeHollowBox` (superficie interior con
+   normales hacia el hueco; la paridad de voxelize lo deja vacío); mallas cerradas orientadas. La UI las ofrece en «Crear bloque paramétrico».
 
 ### 3.2 Hidratación (Schindler & Folliard 2005)
 - Edad equivalente (Arrhenius, Freiesleben Hansen–Pedersen): Δt_e = exp[(E_a/R)(1/T_r − 1/T)]·Δt, T_r = 296.15 K, R = 8.314 J/(mol·K), T en K. Se usa T = (T^old + T^new)/2 con **una corrección de Picard** por paso (resolver, recalcular fuente, resolver de nuevo).
@@ -132,7 +163,7 @@ Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT).
 - **Activación de elementos (element birth).** Una celda de concreto está activa si su etapa ya se colocó: placementTimeH ≤ t_new del paso. Antes de eso se trata como aire (sin conducción ni contorno). Al activarse, T = placementTemperature, t_e = 0, α = 0. El suelo siempre está activo.
 - **Contornos dinámicos.** Las caras de una celda activa que tocan una celda aún no colocada son contorno con la FaceBC de su orientación (normalmente la cara superior de una capa queda expuesta con la BC '+z' hasta la siguiente colocación). Las celdas de superficie se recalculan en cada activación.
 - **Tuberías.** El circuito de la etapa s está activo entre placement_s + startH y placement_s + endH. La inversión de flujo se cuenta desde placement_s + startH.
-- **Trazado.** Con grid.stageOf y modo ≠ `unico`, generatePipeLayout se aplica por etapa sobre el bbox de las celdas de esa etapa (recubrimiento respecto a ese bbox). Ids: `E{s+1}-C{n}`, con circuit.stage = s.
+- **Trazado.** Con grid.stageOf y más de una etapa con concreto, generatePipeLayout se aplica por etapa sobre la región factible de las celdas de esa etapa (§3.1b; las celdas de otras etapas cuentan como superficie). Ids: `E{s+1}-C{n}`, con circuit.stage = s.
 - **Termocuplas.** Se ubican por etapa: la EDT se restringe a las celdas de la etapa, y las interfaces con otras etapas cuentan como fuente de pérdida con peso 1. Hay sets de núcleo, superficie superior, lateral y fondo por etapa, y una esquina por etapa. El sensor de ambiente es uno solo, y los de agua uno por circuito. Las etiquetas son continuas y cada sensor lleva su etapa.
 - **Resultados.** Se agrega `stagePeaks` (pico de cada etapa). Las series usan solo celdas activas. En el calcLog, sección 'Etapas': tabla de etapas (nombre, cotas, hora, T de colocación, volumen) y ΔT_ad de cada una. Si alguna T de colocación difiere, T_pico adiabático por etapa.
 - La duración del análisis se cuenta desde t = 0. La UI avisa si durationH < última colocación + 120 h.
@@ -164,7 +195,7 @@ Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT).
 ### 3.11 Análisis de esfuerzos y agrietamiento (`src/core/mechanical.ts`)
 Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de runScenario. Si stress.enabled, se hace un paso mecánico cada everyH (múltiplo de dt) con los campos T y t_e actuales.
 - **Elementos.**
-  - Hexaedros de 8 nodos trilineales, integración 2×2×2, sobre la malla de vóxeles agrupada por `coarsen` (0 = automático: el menor factor con ≤ 15 000 elementos activos).
+  - Hexaedros de 8 nodos trilineales, integración 2×2×2, sobre la malla de vóxeles agrupada por `coarsen` (0 = automático: coarsen 1 si los elementos activos ≤ 60 000; si no, 2).
   - Un elemento es concreto si la mayoría de sus celdas son concreto, y suelo si la mayoría son suelo; si no, es inactivo. Su T y su t_e son el promedio de sus celdas activas.
   - Como todos los elementos son cubos iguales, se precalcula una sola **K_e0 (24×24) para E = 1**, y K_e = E_ef·K_e0(ν).
 - **Propiedades con la edad** (t_e en días; las de criteria.ts):
@@ -182,7 +213,13 @@ Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de run
   - Caras `suelo` no modeladas: resortes de balasto, normal k = subgradeModulus·A_trib y tangencial 0.5k, en la diagonal.
   - Si no hay ninguna restricción, se aplican apoyos mínimos 3-2-1 en la cara inferior: solo restricción interna.
   - Peso propio: no se considera (se declara en el reporte). Retracción: ver §3.12.
-- **Solver.** PCG sin matriz (producto elemento por elemento con K_e0 escalada), con precondicionador Jacobi por bloques nodales 3×3. Arranque en caliente con el Δu del paso anterior, tolerancia 1e-6 y máximo 2000 iteraciones. Si no converge, se registra una advertencia.
+- **Solver.** PCG con arranque en caliente (Δu del paso anterior, escalado óptimo), tolerancia relativa 1e-6 y máximo 2000 iteraciones; si no converge, se registra una advertencia.
+  - **Precondicionador multinivel** (V-cycle simétrico y definido positivo, válido para CG; `MgPrecond` en `mechanical.ts`):
+    - Suavizador: Gauss-Seidel por bloques nodales 3×3, hacia adelante antes de la corrección y hacia atrás después (par adjunto ⇒ operador simétrico).
+    - Mallas gruesas: agrupación 2×2×2 de elementos, prolongación trilineal nodal P y operador de Galerkin A_c = PᵀAP, ensamblado por elemento (P es local al elemento grueso; el nivel 1 usa PᵀK₀P precalculada por tipo y posición de hijo, escalada por E). Se cumple la consistencia de apoyos: filas de P de gdl fijados y columnas de nodos gruesos coincidentes con apoyos fijados valen 0. Resortes por restricción (suma de filas).
+    - Niveles hasta ≤ 300 gdl, donde se resuelve con Cholesky denso.
+    - El operador de cada nivel se guarda como stencil de 27 vecinos × bloque 3×3 (también el fino, que sirve para el producto matriz-vector del PCG). La topología se reconstruye solo cuando cambian los elementos activos (rebuild); en cada paso solo se reensamblan los valores con el nuevo E.
+  - Con Jacobi por bloques (opción de pruebas `precond: 'jacobi'`) el PCG necesitaba ≈ 85–290 iteraciones; con el multinivel ≈ 10–15 en el proyecto por defecto.
 - **Resultados por elemento:** σ₁ = esfuerzo principal máximo (autovalores de la matriz 3×3 simétrica, método analítico), I_cr = f_t/σ₁ (99 si σ₁ ≤ 0) y mín I_cr en el tiempo.
 - **Probabilidad de fisuración** (JCI 2016): P = 1 − exp[−(I_cr/0.92)^(−4.29)]. Hay que verificar los coeficientes antes de publicar el reporte, y la referencia se deja en el calcLog.
 - **Punto crítico:** el elemento y tiempo con mínimo I_cr global (solo t > 12 h). Su zona es 'superficie' si el elemento toca un contorno, o 'interior' si no.
@@ -196,7 +233,7 @@ Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de run
   - restricciones aplicadas, número de elementos e iteraciones;
   - criterio JCI de niveles de I_cr: ≥ 1.75 para prevenir fisuras en estructuras de alta exigencia, ≥ 1.45 para prevenir fisuración, ≥ 1.0 para limitar el ancho de fisura (valores configurables por el usuario).
 - **Snapshots mecánicos** en los mismos tiempos que los térmicos, usando el paso mecánico más cercano.
-- **Rendimiento.** El proyecto por defecto (ambos escenarios) debe resolver el análisis de esfuerzos en menos de 60 s con everyH = 3.
+- **Rendimiento.** El proyecto por defecto (coarsen automático = 1, 17 184 elementos, everyH = 3) resuelve el análisis de esfuerzos en ≈ 20 s por escenario en Node; los dos escenarios corren en paralelo, cada uno en su propio worker (`analysisClient.ts`), de modo que "Ejecutar ambos" debe quedar en menos de 60 s.
 - **Verificación del solver** (pruebas):
   - Bloque libre con ΔT uniforme y sin restricción: σ ≈ 0.
   - Bloque totalmente empotrado con ΔT uniforme: σ = −E·α·ΔT/(1 − 2ν) (hidrostático).

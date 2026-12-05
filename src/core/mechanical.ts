@@ -114,8 +114,8 @@ export function faceDryStartH(bc: { kind: string; insulationR: number; insulatio
 export const ALPHA_ACTIVE = 0.05;
 /** E mínimo = 0.01·E28 (estabilidad numérica del concreto fresco). ARQUITECTURA 3.11. */
 export const E_MIN_FRACTION = 0.01;
-/** Máximo de elementos activos con coarsen automático. */
-export const AUTO_MAX_ELEMENTS = 15000;
+/** Máximo de elementos activos con coarsen automático (coarsen 1 si los elementos activos ≤ este valor; si no, 2). ARQUITECTURA 3.11. */
+export const AUTO_MAX_ELEMENTS = 60000;
 export const PCG_TOL = 1e-6;
 export const PCG_MAX_ITER = 2000;
 /** JCI (2016): P = 1 − exp[−(I_cr/0.92)^(−4.29)]. */
@@ -241,6 +241,10 @@ export interface ThermalState {
 }
 
 export interface MechOptions {
+  /** Precondicionador del PCG: 'multigrid' (V-cycle simétrico de varios niveles, por defecto) o 'jacobi' (Jacobi por bloques nodales 3×3). */
+  precond?: 'multigrid' | 'jacobi';
+  /** Solo pruebas: tolerancia relativa del PCG (por defecto PCG_TOL = 1e-6). */
+  tol?: number;
   /** Solo pruebas: máscara de bits (1 = u_x, 2 = u_y, 4 = u_z) de grados fijados en el nodo (i,j,k) de la malla de nodos. */
   fixNode?: (i: number, j: number, k: number) => number;
 }
@@ -249,6 +253,568 @@ export interface MechStepInfo {
   solved: boolean;
   iterations: number;
   converged: boolean;
+}
+
+// ───────────────────────────── Precondicionador multinivel (V-cycle simétrico) ─────────────────────────────
+
+/** Número de ranura (0..26) del bloque (nodo local l, nodo local m) en el stencil de 27 vecinos; 13 = diagonal. */
+const SLOT = new Uint8Array(64);
+for (let l = 0; l < 8; l++)
+  for (let m = 0; m < 8; m++)
+    SLOT[8 * l + m] = ((m & 1) - (l & 1) + 1) + 3 * (((m >> 1) & 1) - ((l >> 1) & 1) + 1) + 9 * (((m >> 2) & 1) - ((l >> 2) & 1) + 1);
+
+/** Peso por eje de la interpolación lineal: nodo fino con desfase o ∈ {0,1,2} (en celdas finas) dentro del elemento grueso respecto al nodo grueso b ∈ {0,1}. */
+function wAxis(o: number, b: number): number {
+  return o === 1 ? 0.5 : (o === 0) === (b === 0) ? 1 : 0;
+}
+
+/** W[c][l][b]: peso del nodo grueso b en el nodo fino l del hijo c (agrupación 2×2×2, prolongación trilineal). */
+const WCHILD: Float64Array[] = [];
+for (let c = 0; c < 8; c++) {
+  const W = new Float64Array(64);
+  for (let l = 0; l < 8; l++)
+    for (let b = 0; b < 8; b++)
+      W[8 * l + b] =
+        wAxis((c & 1) + (l & 1), b & 1) * wAxis(((c >> 1) & 1) + ((l >> 1) & 1), (b >> 1) & 1) * wAxis(((c >> 2) & 1) + ((l >> 2) & 1), (b >> 2) & 1);
+  WCHILD.push(W);
+}
+
+const GALERKIN_T = new Float64Array(576);
+/**
+ * out += s·PᵀKP: operador Galerkin de un elemento hijo (matriz K 24×24, gdl 3l+i) sobre los 8 nodos del elemento grueso padre,
+ * con P = W⊗I₃ (interpolación trilineal nodal; Briggs, Henson & McCormick, A Multigrid Tutorial, 2000).
+ */
+function galerkinAdd(K: Float64Array, ko: number, c: number, s: number, out: Float64Array, oo: number): void {
+  const W = WCHILD[c];
+  const T = GALERKIN_T;
+  // T[r][3b+j] = Σ_l K[r][3l+j]·W[l][b]
+  for (let r = 0; r < 24; r++)
+    for (let b = 0; b < 8; b++) {
+      let t0 = 0, t1 = 0, t2 = 0;
+      for (let l = 0; l < 8; l++) {
+        const w = W[8 * l + b];
+        if (w === 0) continue;
+        const k = ko + r * 24 + 3 * l;
+        t0 += K[k] * w; t1 += K[k + 1] * w; t2 += K[k + 2] * w;
+      }
+      T[r * 24 + 3 * b] = t0; T[r * 24 + 3 * b + 1] = t1; T[r * 24 + 3 * b + 2] = t2;
+    }
+  // out[3b+i][q] += s·Σ_l W[l][b]·T[3l+i][q]
+  for (let b = 0; b < 8; b++)
+    for (let i = 0; i < 3; i++) {
+      const orow = oo + (3 * b + i) * 24;
+      for (let l = 0; l < 8; l++) {
+        const w = W[8 * l + b] * s;
+        if (w === 0) continue;
+        const trow = (3 * l + i) * 24;
+        for (let q = 0; q < 24; q++) out[orow + q] += w * T[trow + q];
+      }
+    }
+}
+
+/** Invierte bloques 3×3 (inversa por cofactores) in situ; si el bloque es casi singular se usa la inversa de su diagonal. */
+function invertBlocks(a: Float64Array, nn: number): void {
+  for (let n = 0; n < nn; n++) {
+    const b = 9 * n;
+    const a00 = a[b], a01 = a[b + 1], a02 = a[b + 2], a10 = a[b + 3], a11 = a[b + 4], a12 = a[b + 5], a20 = a[b + 6], a21 = a[b + 7], a22 = a[b + 8];
+    const c00 = a11 * a22 - a12 * a21, c01 = a12 * a20 - a10 * a22, c02 = a10 * a21 - a11 * a20;
+    const det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!(det > 1e-12 * a00 * a11 * a22)) {
+      a.fill(0, b, b + 9);
+      a[b] = a00 > 0 ? 1 / a00 : 0; a[b + 4] = a11 > 0 ? 1 / a11 : 0; a[b + 8] = a22 > 0 ? 1 / a22 : 0;
+      continue;
+    }
+    const id = 1 / det;
+    a[b] = c00 * id;
+    a[b + 1] = (a02 * a21 - a01 * a22) * id;
+    a[b + 2] = (a01 * a12 - a02 * a11) * id;
+    a[b + 3] = c01 * id;
+    a[b + 4] = (a00 * a22 - a02 * a20) * id;
+    a[b + 5] = (a02 * a10 - a00 * a12) * id;
+    a[b + 6] = c02 * id;
+    a[b + 7] = (a01 * a20 - a00 * a21) * id;
+    a[b + 8] = (a00 * a11 - a01 * a10) * id;
+  }
+}
+
+/** Nivel del multimalla (el nivel 0 es la malla fina; todos llevan el operador como stencil de 27 vecinos × bloque 3×3). */
+interface MgLevel {
+  nn: number;
+  ne: number;
+  /** Dimensiones de elementos del nivel. */
+  mx: number; my: number; mz: number;
+  /** Elemento → índice completo (dims del nivel); nodo → índice completo de nodos. */
+  elemFull: Int32Array;
+  nodeFull: Int32Array;
+  conn: Int32Array;
+  fixed: Uint8Array;
+  spring: Float64Array;
+  /** Prolongación de este nivel al fino (nivel l−1): ids y pesos de hasta 8 nodos de este nivel por nodo del nivel l−1. */
+  upIds: Int32Array;
+  upW: Float64Array;
+  /** Elemento del nivel l−1 → padre (este nivel) y posición de hijo. */
+  fineParent: Int32Array;
+  fineChild: Uint8Array;
+  /** Matrices de elemento 24×24 de este nivel (Galerkin); vacío en el nivel 0 (K = E·K₀ por tipo). */
+  Kel: Float64Array;
+  /** 1 si el elemento tiene algún gdl local fijado (su contribución a la malla gruesa se calcula con P enmascarada). */
+  elemFixed: Uint8Array;
+  /** Stencil: A[(27n+s)·9 + 3i + j], tabla de vecinos nbr[27n+s] (−1 = no existe) y bloques diagonales invertidos. */
+  A: Float64Array;
+  nbr: Int32Array;
+  binv: Float64Array;
+  r: Float64Array;
+  z: Float64Array;
+  t: Float64Array;
+}
+
+/** Tamaño (gdl) a partir del cual se resuelve directamente (Cholesky denso) en el nivel más grueso. */
+const MG_DIRECT_DOFS = 300;
+const MG_MAX_LEVELS = 10;
+
+/** Tabla de vecinos (27) de cada nodo compacto en la malla de nodos de dims (dx, dy, dz); nodeId: índice completo → compacto. */
+function buildNbr(nodeFull: Int32Array, nodeId: Int32Array, dx: number, dy: number, dz: number): Int32Array {
+  const nn = nodeFull.length;
+  const nbr = new Int32Array(27 * nn).fill(-1);
+  for (let n = 0; n < nn; n++) {
+    const nf = nodeFull[n];
+    const ni = nf % dx, nj = Math.floor(nf / dx) % dy, nk = Math.floor(nf / (dx * dy));
+    for (let s = 0; s < 27; s++) {
+      const a = ni + (s % 3) - 1, b = nj + (Math.floor(s / 3) % 3) - 1, c = nk + Math.floor(s / 9) - 1;
+      if (a < 0 || b < 0 || c < 0 || a >= dx || b >= dy || c >= dz) continue;
+      nbr[27 * n + s] = nodeId[a + dx * (b + dy * c)];
+    }
+  }
+  return nbr;
+}
+
+/**
+ * Precondicionador multinivel para el PCG elástico sobre malla estructurada de vóxeles (ARQUITECTURA 3.11).
+ *  - Suavizador: Gauss-Seidel por bloques nodales 3×3, adelante antes y atrás después de la corrección (par adjunto ⇒ simétrico).
+ *  - Malla gruesa: agrupación 2×2×2 de elementos; prolongación trilineal nodal P (filas de gdl fijados anuladas, columnas de nodos
+ *    gruesos coincidentes con apoyos fijados anuladas); operador grueso de Galerkin A_c = PᵀAP, ensamblado por elemento (P es local
+ *    al elemento grueso). Recursivo hasta ≤ MG_DIRECT_DOFS gdl, donde se resuelve con Cholesky denso.
+ *  - V-cycle: z₁ = GS⁺(0, r); z₂ = z₁ + P A_c⁻¹ Pᵀ (r − A z₁); z = GS⁻(z₂, r). Es simétrico y definido positivo ⇒ válido para CG.
+ * Referencias: Briggs, Henson & McCormick, A Multigrid Tutorial (SIAM, 2000); Trottenberg, Oosterlee & Schüller, Multigrid (2001).
+ */
+class MgPrecond {
+  levels: MgLevel[] = [];
+  private chol = new Float64Array(0);
+  private cholN = 0;
+  private readonly specialIdx: Int32Array;
+  private readonly specialM: Float64Array;
+
+  /** 1 por elemento con algún gdl local fijado. */
+  private static flagFixed(conn: Int32Array, ne: number, fixed: Uint8Array): Uint8Array {
+    const f = new Uint8Array(ne);
+    for (let a = 0; a < ne; a++)
+      for (let l = 0; l < 8; l++) {
+        const n = 3 * conn[8 * a + l];
+        if (fixed[n] || fixed[n + 1] || fixed[n + 2]) { f[a] = 1; break; }
+      }
+    return f;
+  }
+
+  /** Anula filas y columnas de los gdl fijados en K (24×24 en K[ko..]). */
+  private static maskElem(K: Float64Array, ko: number, conn: Int32Array, a: number, fixed: Uint8Array): void {
+    for (let l = 0; l < 8; l++) {
+      const n = 3 * conn[8 * a + l];
+      for (let i = 0; i < 3; i++) {
+        if (!fixed[n + i]) continue;
+        const d = 3 * l + i;
+        for (let q = 0; q < 24; q++) { K[ko + d * 24 + q] = 0; K[ko + q * 24 + d] = 0; }
+      }
+    }
+  }
+
+  /** Construye la jerarquía (solo topología) a partir del nivel fino. K0 = [K_e0 concreto, K_e0 suelo] (E = 1). */
+  constructor(
+    fine: { mx: number; my: number; mz: number; ne: number; elemFull: Int32Array; nn: number; nodeFull: Int32Array; fixed: Uint8Array; spring: Float64Array; conn: Int32Array; etypeC: Uint8Array },
+    K0: [Float64Array, Float64Array],
+  ) {
+    const empty = new Float64Array(0);
+    const nodeId0 = new Int32Array((fine.mx + 1) * (fine.my + 1) * (fine.mz + 1)).fill(-1);
+    for (let n = 0; n < fine.nn; n++) nodeId0[fine.nodeFull[n]] = n;
+    const nfx = MgPrecond.flagFixed(fine.conn, fine.ne, fine.fixed);
+    const L0: MgLevel = {
+      mx: fine.mx, my: fine.my, mz: fine.mz, ne: fine.ne, elemFull: fine.elemFull, nn: fine.nn, nodeFull: fine.nodeFull, fixed: fine.fixed,
+      spring: fine.spring, conn: fine.conn, upIds: new Int32Array(0), upW: empty, fineParent: new Int32Array(0), fineChild: new Uint8Array(0),
+      Kel: empty, elemFixed: nfx, A: new Float64Array(243 * fine.nn), nbr: buildNbr(fine.nodeFull, nodeId0, fine.mx + 1, fine.my + 1, fine.mz + 1),
+      binv: new Float64Array(9 * fine.nn), r: empty, z: empty, t: new Float64Array(3 * fine.nn),
+    };
+    this.levels.push(L0);
+    while (this.levels.length < MG_MAX_LEVELS) {
+      const F = this.levels[this.levels.length - 1];
+      if (3 * F.nn <= MG_DIRECT_DOFS) break;
+      const C = MgPrecond.coarsen(F);
+      if (C.nn >= F.nn * 0.97) break; // sin reducción útil
+      this.levels.push(C);
+    }
+    // Elementos finos con gdl fijados: matriz hijo→padre con P enmascarada, por elemento (E = 1).
+    this.specialIdx = new Int32Array(fine.ne).fill(-1);
+    let nsp = 0;
+    for (let a = 0; a < fine.ne; a++) if (nfx[a]) this.specialIdx[a] = nsp++;
+    this.specialM = new Float64Array(576 * nsp);
+    if (this.levels.length > 1) {
+      const C1 = this.levels[1];
+      const Km = new Float64Array(576);
+      for (let a = 0; a < fine.ne; a++) {
+        if (!nfx[a]) continue;
+        Km.set(K0[fine.etypeC[a]]);
+        MgPrecond.maskElem(Km, 0, fine.conn, a, fine.fixed);
+        galerkinAdd(Km, 0, C1.fineChild[a], 1, this.specialM, 576 * this.specialIdx[a]);
+      }
+    }
+  }
+
+  get usable(): boolean {
+    return this.levels.length > 1;
+  }
+
+  /** Agrupa 2×2×2 los elementos del nivel F y construye el nivel grueso (topología, prolongación, apoyos, resortes). */
+  private static coarsen(F: MgLevel): MgLevel {
+    const cmx = (F.mx + 1) >> 1, cmy = (F.my + 1) >> 1, cmz = (F.mz + 1) >> 1;
+    const cdx = cmx + 1, cdy = cmy + 1;
+    const fdx = F.mx + 1, fdy = F.my + 1;
+    const pmap = new Int32Array(cmx * cmy * cmz).fill(-1);
+    const elemFull: number[] = [];
+    const fineParent = new Int32Array(F.ne);
+    const fineChild = new Uint8Array(F.ne);
+    for (let a = 0; a < F.ne; a++) {
+      const e = F.elemFull[a];
+      const i = e % F.mx, j = Math.floor(e / F.mx) % F.my, k = Math.floor(e / (F.mx * F.my));
+      const pe = (i >> 1) + cmx * ((j >> 1) + cmy * (k >> 1));
+      let id = pmap[pe];
+      if (id < 0) { id = elemFull.length; pmap[pe] = id; elemFull.push(pe); }
+      fineParent[a] = id;
+      fineChild[a] = (i & 1) | ((j & 1) << 1) | ((k & 1) << 2);
+    }
+    const ne = elemFull.length;
+    const nodeId = new Int32Array(cdx * cdy * (cmz + 1)).fill(-1);
+    const nodeFull: number[] = [];
+    const conn = new Int32Array(8 * ne);
+    for (let p = 0; p < ne; p++) {
+      const e = elemFull[p];
+      const i = e % cmx, j = Math.floor(e / cmx) % cmy, k = Math.floor(e / (cmx * cmy));
+      for (let l = 0; l < 8; l++) {
+        const nf = i + (l & 1) + cdx * (j + ((l >> 1) & 1) + cdy * (k + ((l >> 2) & 1)));
+        let id = nodeId[nf];
+        if (id < 0) { id = nodeFull.length; nodeId[nf] = id; nodeFull.push(nf); }
+        conn[8 * p + l] = id;
+      }
+    }
+    const nn = nodeFull.length;
+    const upIds = new Int32Array(8 * F.nn);
+    const upW = new Float64Array(8 * F.nn);
+    const fixed = new Uint8Array(3 * nn);
+    for (let n = 0; n < F.nn; n++) {
+      const nf = F.nodeFull[n];
+      const ni = nf % fdx, nj = Math.floor(nf / fdx) % fdy, nk = Math.floor(nf / (fdx * fdy));
+      const oi = ni & 1, oj = nj & 1, ok = nk & 1;
+      let cnt = 0;
+      for (let dz = 0; dz <= ok; dz++)
+        for (let dy = 0; dy <= oj; dy++)
+          for (let dx = 0; dx <= oi; dx++) {
+            const id = nodeId[(ni >> 1) + dx + cdx * ((nj >> 1) + dy + cdy * ((nk >> 1) + dz))];
+            upIds[8 * n + cnt] = id < 0 ? 0 : id;
+            upW[8 * n + cnt] = id < 0 ? 0 : (oi ? 0.5 : 1) * (oj ? 0.5 : 1) * (ok ? 0.5 : 1);
+            cnt++;
+          }
+      // Nodo grueso coincidente con un nodo fino fijado: hereda la fijación (por componente).
+      if (!oi && !oj && !ok) {
+        const id = upIds[8 * n];
+        for (let c = 0; c < 3; c++) if (F.fixed[3 * n + c]) fixed[3 * id + c] = 1;
+      }
+    }
+    // Resortes: restricción (suma de filas de PᵀSP, conserva la rigidez total del apoyo).
+    const spring = new Float64Array(3 * nn);
+    for (let n = 0; n < F.nn; n++)
+      for (let q = 0; q < 8; q++) {
+        const w = upW[8 * n + q];
+        if (w === 0) continue;
+        const id = upIds[8 * n + q];
+        for (let c = 0; c < 3; c++) spring[3 * id + c] += w * F.spring[3 * n + c];
+      }
+    return {
+      nn, ne, mx: cmx, my: cmy, mz: cmz, elemFull: Int32Array.from(elemFull), nodeFull: Int32Array.from(nodeFull), conn, fixed, spring,
+      upIds, upW, fineParent, fineChild, Kel: new Float64Array(576 * ne), elemFixed: MgPrecond.flagFixed(conn, ne, fixed),
+      A: new Float64Array(243 * nn), nbr: buildNbr(Int32Array.from(nodeFull), nodeId, cdx, cdy, cmz + 1), binv: new Float64Array(9 * nn),
+      r: new Float64Array(3 * nn), z: new Float64Array(3 * nn), t: new Float64Array(3 * nn),
+    };
+  }
+
+  /** q = A_l·p (gdl fijados: salida 0). */
+  matvec(l: number, p: Float64Array, q: Float64Array): void {
+    const L = this.levels[l];
+    const { A, nbr, nn, fixed } = L;
+    for (let n = 0; n < nn; n++) {
+      let q0 = 0, q1 = 0, q2 = 0;
+      const nb = 27 * n;
+      for (let s = 0; s < 27; s++) {
+        const m = nbr[nb + s];
+        if (m < 0) continue;
+        const a = 9 * (nb + s), o = 3 * m;
+        const p0 = p[o], p1 = p[o + 1], p2 = p[o + 2];
+        q0 += A[a] * p0 + A[a + 1] * p1 + A[a + 2] * p2;
+        q1 += A[a + 3] * p0 + A[a + 4] * p1 + A[a + 5] * p2;
+        q2 += A[a + 6] * p0 + A[a + 7] * p1 + A[a + 8] * p2;
+      }
+      const o = 3 * n;
+      q[o] = fixed[o] ? 0 : q0; q[o + 1] = fixed[o + 1] ? 0 : q1; q[o + 2] = fixed[o + 2] ? 0 : q2;
+    }
+  }
+
+  /** Barrido de Gauss-Seidel por bloques nodales: z ← z + D⁻¹(r − A z) nodo a nodo, adelante o atrás. */
+  private gs(l: number, z: Float64Array, r: Float64Array, forward: boolean): void {
+    const { A, nbr, nn, binv } = this.levels[l];
+    for (let c = 0; c < nn; c++) {
+      const n = forward ? c : nn - 1 - c;
+      let a0 = r[3 * n], a1 = r[3 * n + 1], a2 = r[3 * n + 2];
+      const nb = 27 * n;
+      for (let s = 0; s < 27; s++) {
+        if (s === 13) continue;
+        const m = nbr[nb + s];
+        if (m < 0) continue;
+        const a = 9 * (nb + s), o = 3 * m;
+        const p0 = z[o], p1 = z[o + 1], p2 = z[o + 2];
+        a0 -= A[a] * p0 + A[a + 1] * p1 + A[a + 2] * p2;
+        a1 -= A[a + 3] * p0 + A[a + 4] * p1 + A[a + 5] * p2;
+        a2 -= A[a + 6] * p0 + A[a + 7] * p1 + A[a + 8] * p2;
+      }
+      const b = 9 * n, o = 3 * n;
+      z[o] = binv[b] * a0 + binv[b + 1] * a1 + binv[b + 2] * a2;
+      z[o + 1] = binv[b + 3] * a0 + binv[b + 4] * a1 + binv[b + 5] * a2;
+      z[o + 2] = binv[b + 6] * a0 + binv[b + 7] * a1 + binv[b + 8] * a2;
+    }
+  }
+
+  /** Barrido adelante desde z = 0: (D + L) z = r. Después t = r − A z = −U z. */
+  private gsForwardZero(l: number, r: Float64Array, z: Float64Array, t: Float64Array): void {
+    const { A, nbr, nn, binv } = this.levels[l];
+    for (let n = 0; n < nn; n++) {
+      let a0 = r[3 * n], a1 = r[3 * n + 1], a2 = r[3 * n + 2];
+      const nb = 27 * n;
+      for (let s = 0; s < 27; s++) {
+        const m = nbr[nb + s];
+        if (m < 0 || m >= n) continue; // z = 0 aún en m > n; m = n es el bloque diagonal
+        const a = 9 * (nb + s), o = 3 * m;
+        const p0 = z[o], p1 = z[o + 1], p2 = z[o + 2];
+        a0 -= A[a] * p0 + A[a + 1] * p1 + A[a + 2] * p2;
+        a1 -= A[a + 3] * p0 + A[a + 4] * p1 + A[a + 5] * p2;
+        a2 -= A[a + 6] * p0 + A[a + 7] * p1 + A[a + 8] * p2;
+      }
+      const b = 9 * n, o = 3 * n;
+      z[o] = binv[b] * a0 + binv[b + 1] * a1 + binv[b + 2] * a2;
+      z[o + 1] = binv[b + 3] * a0 + binv[b + 4] * a1 + binv[b + 5] * a2;
+      z[o + 2] = binv[b + 6] * a0 + binv[b + 7] * a1 + binv[b + 8] * a2;
+    }
+    for (let n = 0; n < nn; n++) {
+      let a0 = 0, a1 = 0, a2 = 0;
+      const nb = 27 * n;
+      for (let s = 0; s < 27; s++) {
+        const m = nbr[nb + s];
+        if (m <= n) continue; // m < 0 también
+        const a = 9 * (nb + s), o = 3 * m;
+        const p0 = z[o], p1 = z[o + 1], p2 = z[o + 2];
+        a0 -= A[a] * p0 + A[a + 1] * p1 + A[a + 2] * p2;
+        a1 -= A[a + 3] * p0 + A[a + 4] * p1 + A[a + 5] * p2;
+        a2 -= A[a + 6] * p0 + A[a + 7] * p1 + A[a + 8] * p2;
+      }
+      t[3 * n] = a0; t[3 * n + 1] = a1; t[3 * n + 2] = a2;
+    }
+  }
+
+  /**
+   * Actualiza los valores numéricos (la topología no cambia): stencil del nivel fino (K = E·K₀ por tipo), matrices de elemento
+   * gruesas por Galerkin, stencils, bloques diagonales y factorización del nivel más grueso. Ee = E por elemento fino (MPa).
+   */
+  update(Ee: Float64Array, etypeC: Uint8Array, K0: [Float64Array, Float64Array], Mc: Float64Array[], Ms: Float64Array[]): void {
+    const lv = this.levels;
+    {
+      // Nivel 0: ensamblaje del stencil con K_e = E·K₀(tipo).
+      const L = lv[0];
+      const { A, conn } = L;
+      A.fill(0);
+      for (let a = 0; a < L.ne; a++) {
+        const K = K0[etypeC[a]], E = Ee[a];
+        for (let la = 0; la < 8; la++) {
+          const na = conn[8 * a + la];
+          for (let lb = 0; lb < 8; lb++) {
+            const dst = 9 * (27 * na + SLOT[8 * la + lb]);
+            for (let i = 0; i < 3; i++) {
+              const src = (3 * la + i) * 24 + 3 * lb;
+              A[dst + 3 * i] += E * K[src]; A[dst + 3 * i + 1] += E * K[src + 1]; A[dst + 3 * i + 2] += E * K[src + 2];
+            }
+          }
+        }
+      }
+    }
+    // Nivel 1: Σ_hijos E·M[tipo][hijo] (M = PᵀK₀P precalculada para E = 1; con gdl fijados, la versión enmascarada).
+    {
+      const C = lv[1], F = lv[0];
+      C.Kel.fill(0);
+      const K = C.Kel;
+      for (let a = 0; a < F.ne; a++) {
+        const sp = this.specialIdx[a];
+        const M = sp >= 0 ? this.specialM.subarray(576 * sp, 576 * sp + 576) : (etypeC[a] ? Ms : Mc)[C.fineChild[a]];
+        const E = Ee[a], o = 576 * C.fineParent[a];
+        for (let t = 0; t < 576; t++) K[o + t] += E * M[t];
+      }
+    }
+    const tmp = new Float64Array(576);
+    for (let l = 2; l < lv.length; l++) {
+      const C = lv[l], F = lv[l - 1];
+      C.Kel.fill(0);
+      for (let a = 0; a < F.ne; a++) {
+        if (F.elemFixed[a]) {
+          tmp.set(F.Kel.subarray(576 * a, 576 * a + 576));
+          MgPrecond.maskElem(tmp, 0, F.conn, a, F.fixed);
+          galerkinAdd(tmp, 0, C.fineChild[a], 1, C.Kel, 576 * C.fineParent[a]);
+        } else galerkinAdd(F.Kel, 576 * a, C.fineChild[a], 1, C.Kel, 576 * C.fineParent[a]);
+      }
+    }
+    for (let l = 0; l < lv.length; l++) {
+      const L = lv[l];
+      const { A, conn, Kel, nn, nbr, fixed, spring } = L;
+      if (l > 0) {
+        A.fill(0);
+        for (let p = 0; p < L.ne; p++) {
+          const ko = 576 * p;
+          for (let a = 0; a < 8; a++) {
+            const na = conn[8 * p + a];
+            for (let b = 0; b < 8; b++) {
+              const dst = 9 * (27 * na + SLOT[8 * a + b]);
+              for (let i = 0; i < 3; i++) {
+                const src = ko + (3 * a + i) * 24 + 3 * b;
+                A[dst + 3 * i] += Kel[src]; A[dst + 3 * i + 1] += Kel[src + 1]; A[dst + 3 * i + 2] += Kel[src + 2];
+              }
+            }
+          }
+        }
+      }
+      // Apoyos (filas/columnas de gdl fijados = 0, diagonal 1) y resortes en la diagonal; bloque diagonal invertido.
+      for (let n = 0; n < nn; n++) {
+        for (let s = 0; s < 27; s++) {
+          const m = nbr[27 * n + s];
+          if (m < 0) continue;
+          const a = 9 * (27 * n + s);
+          for (let i = 0; i < 3; i++)
+            for (let j = 0; j < 3; j++) if (fixed[3 * n + i] || fixed[3 * m + j]) A[a + 3 * i + j] = 0;
+        }
+        const d = 9 * (27 * n + 13);
+        for (let i = 0; i < 3; i++) A[d + 4 * i] = fixed[3 * n + i] ? 1 : A[d + 4 * i] + spring[3 * n + i];
+        for (let m = 0; m < 9; m++) L.binv[9 * n + m] = A[d + m];
+      }
+      invertBlocks(L.binv, nn);
+    }
+    this.factorCoarsest();
+  }
+
+  /** Cholesky denso del nivel más grueso (pivotes casi nulos —modos rígidos sin apoyo— se anulan). */
+  private factorCoarsest(): void {
+    const L = this.levels[this.levels.length - 1];
+    const n = 3 * L.nn;
+    if (this.cholN !== n) { this.chol = new Float64Array(n * n); this.cholN = n; }
+    const M = this.chol;
+    M.fill(0);
+    for (let a = 0; a < L.nn; a++)
+      for (let s = 0; s < 27; s++) {
+        const b = L.nbr[27 * a + s];
+        if (b < 0) continue;
+        const o = 9 * (27 * a + s);
+        for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) M[(3 * a + i) * n + 3 * b + j] = L.A[o + 3 * i + j];
+      }
+    const dg = new Float64Array(n);
+    for (let i = 0; i < n; i++) dg[i] = M[i * n + i];
+    for (let j = 0; j < n; j++) {
+      let d = M[j * n + j];
+      const rj = j * n;
+      for (let k = 0; k < j; k++) d -= M[rj + k] * M[rj + k];
+      if (!(d > 1e-10 * dg[j])) d = 1e150;
+      const ljj = Math.sqrt(d);
+      M[rj + j] = ljj;
+      for (let i = j + 1; i < n; i++) {
+        const ri = i * n;
+        let s = M[ri + j];
+        for (let k = 0; k < j; k++) s -= M[ri + k] * M[rj + k];
+        M[ri + j] = s / ljj;
+      }
+    }
+  }
+
+  private solveCoarsest(r: Float64Array, z: Float64Array): void {
+    const n = this.cholN, M = this.chol;
+    for (let i = 0; i < n; i++) {
+      let s = r[i];
+      const ri = i * n;
+      for (let k = 0; k < i; k++) s -= M[ri + k] * z[k];
+      z[i] = s / M[ri + i];
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      let s = z[i];
+      for (let k = i + 1; k < n; k++) s -= M[k * n + i] * z[k];
+      z[i] = s / M[i * n + i];
+    }
+  }
+
+  /** z = M⁻¹ r, un V-cycle simétrico. */
+  apply(r: Float64Array, z: Float64Array): void {
+    this.vcycle(0, r, z);
+  }
+
+  private vcycle(l: number, r: Float64Array, z: Float64Array): void {
+    const lv = this.levels;
+    if (l === lv.length - 1) {
+      this.solveCoarsest(r, z);
+      return;
+    }
+    const L = lv[l], C = lv[l + 1];
+    const n3 = 3 * L.nn;
+    const t = L.t;
+    // Suavizado previo: Gauss-Seidel adelante desde z = 0 (solo vecinos de índice menor) y residuo t = r − A z = −U z
+    // (solo vecinos de índice mayor, pues (D + L) z = r), todo en un coste de un producto matriz-vector.
+    this.gsForwardZero(l, r, z, t);
+    const rc = C.r;
+    rc.fill(0);
+    for (let n = 0; n < L.nn; n++) {
+      const o = 3 * n;
+      const t0 = t[o], t1 = t[o + 1], t2 = t[o + 2];
+      for (let q = 0; q < 8; q++) {
+        const w = C.upW[8 * n + q];
+        if (w === 0) continue;
+        const c = 3 * C.upIds[8 * n + q];
+        rc[c] += w * t0; rc[c + 1] += w * t1; rc[c + 2] += w * t2;
+      }
+    }
+    for (let i = 0; i < rc.length; i++) if (C.fixed[i]) rc[i] = 0; // columnas de P de gdl fijados = 0
+    this.vcycle(l + 1, rc, C.z);
+    // Prolongación y corrección (filas de P de gdl fijados = 0).
+    const zc = C.z;
+    for (let n = 0; n < L.nn; n++) {
+      const o = 3 * n;
+      let a0 = 0, a1 = 0, a2 = 0;
+      for (let q = 0; q < 8; q++) {
+        const w = C.upW[8 * n + q];
+        if (w === 0) continue;
+        const c = 3 * C.upIds[8 * n + q];
+        a0 += w * zc[c]; a1 += w * zc[c + 1]; a2 += w * zc[c + 2];
+      }
+      z[o] += L.fixed[o] ? 0 : a0; z[o + 1] += L.fixed[o + 1] ? 0 : a1; z[o + 2] += L.fixed[o + 2] ? 0 : a2;
+    }
+    // Suavizado posterior (Gauss-Seidel atrás: adjunto del previo).
+    this.gs(l, z, r, false);
+  }
+}
+
+/** M = PᵀK₀P (24×24) por tipo y posición de hijo, para E = 1 (nivel fino → grueso). */
+function coarseChildMatrices(K0: Float64Array): Float64Array[] {
+  const out: Float64Array[] = [];
+  for (let c = 0; c < 8; c++) {
+    const M = new Float64Array(576);
+    galerkinAdd(K0, 0, c, 1, M, 0);
+    out.push(M);
+  }
+  return out;
 }
 
 const FACE_ORDER: FaceId[] = ['-x', '+x', '-y', '+y', '-z', '+z'];
@@ -329,6 +895,9 @@ export class MechanicalSolver {
   private ul = new Float64Array(24);
   private yl = new Float64Array(24);
   private needRebuild = true;
+  private mg: MgPrecond | null = null;
+  private readonly Mc: Float64Array[];
+  private readonly Ms: Float64Array[];
 
   constructor(input: ProjectInput, grid: VoxelGrid, settings: StressSettings, opts: MechOptions = {}) {
     this.input = input;
@@ -441,6 +1010,8 @@ export class MechanicalSolver {
     for (let e = 0; e < ne; e++) if (this.etype[e] === ETYPE_SOIL) this.active[e] = 1;
     this.cm = elementMatrices(settings.poissonConcrete, this.size);
     this.sm = elementMatrices(settings.soilPoisson, this.size);
+    this.Mc = coarseChildMatrices(this.cm.K);
+    this.Ms = coarseChildMatrices(this.sm.K);
   }
 
   /** Máscara de caras (bits 0:-x 1:+x 2:-y 3:+y 4:-z 5:+z) sin elemento activo vecino (contorno o concreto aún sin endurecer). */
@@ -638,12 +1209,21 @@ export class MechanicalSolver {
     this.x = new Float64Array(n3); this.r = new Float64Array(n3); this.z = new Float64Array(n3);
     this.p = new Float64Array(n3); this.q = new Float64Array(n3); this.f = new Float64Array(n3);
     this.binv = new Float64Array(9 * nn);
+    this.mg = null;
+    if (this.opts.precond !== 'jacobi') {
+      const mg = new MgPrecond(
+        { mx, my, mz, ne, elemFull: this.elems, nn, nodeFull: this.nodeFull, fixed: this.fixedMask().slice(), spring: this.spring, conn: this.conn, etypeC: this.etypeC },
+        [this.cm.K, this.sm.K],
+      );
+      if (mg.usable) this.mg = mg;
+    }
     if (this.ne > this.maxActiveElements) this.maxActiveElements = this.ne;
     this.needRebuild = false;
   }
 
   /** q = K p (sin ensamblar). Los gdl fijados quedan en 0. */
   private matvec(p: Float64Array, q: Float64Array): void {
+    if (this.mg) { this.mg.matvec(0, p, q); return; }
     const { ne, conn, etypeC, Ee, ul, yl } = this;
     const Kc = this.cm.K, Ks = this.sm.K;
     q.fill(0);
@@ -675,6 +1255,11 @@ export class MechanicalSolver {
   /** Bloques nodales 3×3 de K (con resortes y apoyos) invertidos → binv. */
   private buildPreconditioner(): void {
     const { ne, nn, conn, etypeC, Ee, binv, spring } = this;
+    if (this.mg) {
+      // Multinivel: el nivel 0 (stencil, bloques diagonales) se ensambla dentro de MgPrecond.update.
+      this.mg.update(Ee, etypeC, [this.cm.K, this.sm.K], this.Mc, this.Ms);
+      return;
+    }
     binv.fill(0);
     const dc = this.cm.diag, ds = this.sm.diag;
     for (let a = 0; a < ne; a++) {
@@ -720,6 +1305,12 @@ export class MechanicalSolver {
 
   private applyPrecond(r: Float64Array, z: Float64Array): number {
     const { nn, binv } = this;
+    if (this.mg) {
+      this.mg.apply(r, z);
+      let s = 0;
+      for (let i = 0, n3 = 3 * nn; i < n3; i++) s += r[i] * z[i];
+      return s;
+    }
     let rz = 0;
     for (let n = 0; n < nn; n++) {
       const b = 9 * n, o = 3 * n;
@@ -760,7 +1351,7 @@ export class MechanicalSolver {
       rn += res * res;
     }
     for (let i = 0; i < fl.length; i++) r[fl[i]] = 0;
-    const target = PCG_TOL * fn;
+    const target = (this.opts.tol ?? PCG_TOL) * fn;
     if (Math.sqrt(rn) <= target) return 0;
     let rz = this.applyPrecond(r, z);
     for (let i = 0; i < n3; i++) p[i] = z[i];

@@ -335,3 +335,87 @@ describe('integración: zapata pequeña con hidratación y suelo', () => {
     }
   });
 });
+
+describe('precondicionador multinivel (V-cycle simétrico, ARQUITECTURA 3.11)', () => {
+  // Caja de concreto 3×2.5×2 m sobre suelo (E = 50 MPa), dx = 0.25 m, coarsen 1, con gradiente térmico no uniforme en dos pasos.
+  const S = makeStress({ coarsen: 1 });
+  const input = makeInput({
+    bodies: [makeBox('c', [3, 2.5, 2])],
+    mix: makeMix({ fc28: 30, alphaThermal: 10e-6 }),
+    soil: { enabled: true, depth: 1, density: 1800, specificHeat: 1000, conductivity: 1.5, deepTemperature: 22 },
+    faces: makeFaces({ '-z': 'suelo', '+z': 'expuesta' }),
+  });
+  const grid = voxelize(input.bodies, 0.25, input.soil);
+  const n = grid.nx * grid.ny * grid.nz;
+  const T = (t: number) => {
+    const st: ThermalState = { T: new Float64Array(n), te: new Float64Array(n).fill(TE_28D), alpha: new Float64Array(n).fill(0.6), emask: new Uint8Array(n) };
+    for (let k = 0; k < grid.nz; k++)
+      for (let j = 0; j < grid.ny; j++)
+        for (let i = 0; i < grid.nx; i++) {
+          const c = i + grid.nx * (j + grid.ny * k);
+          st.emask[c] = grid.mask[c] === CELL_CONCRETE ? CELL_CONCRETE : 0;
+          st.T[c] = 20 + t * (25 * Math.exp(-(((i - grid.nx / 2 - 3 * t) / 5) ** 2 + ((j - grid.ny / 2) / 5) ** 2 + ((k - grid.nz / 2) / 4) ** 2)) + 0.3 * k);
+        }
+    return st;
+  };
+  const run = (precond: 'jacobi' | 'multigrid', tol?: number) => {
+    const solver = new MechanicalSolver(input, grid, S, { precond, tol });
+    solver.step(T(0), 0);
+    const a = solver.step(T(1), 3);
+    const b = solver.step(T(1.7), 6);
+    return { solver, its: [a.iterations, b.iterations], conv: a.converged && b.converged };
+  };
+
+  it('converge al mismo resultado que Jacobi (σ relativo < 1e-5) con muchas menos iteraciones', () => {
+    // Con tolerancia ajustada (1e-9) ambos precondicionadores deben dar la misma solución del sistema; las iteraciones se miden con 1e-6.
+    const j = run('jacobi', 1e-9);
+    const m = run('multigrid', 1e-9);
+    const j6 = run('jacobi');
+    const m6 = run('multigrid');
+    expect(j.conv && m.conv).toBe(true);
+    expect(m.solver.coarsen).toBe(1);
+    let smax = 0, dmax = 0;
+    for (let i = 0; i < j.solver.sigma.length; i++) {
+      smax = Math.max(smax, Math.abs(j.solver.sigma[i]));
+      dmax = Math.max(dmax, Math.abs(j.solver.sigma[i] - m.solver.sigma[i]));
+    }
+    expect(smax).toBeGreaterThan(0.1);
+    expect(dmax / smax).toBeLessThan(1e-5);
+    // eslint-disable-next-line no-console
+    console.log(`PCG (tol 1e-6) Jacobi: ${j6.its} iteraciones; multinivel: ${m6.its} iteraciones; Δσ/σmáx (tol 1e-9) = ${(dmax / smax).toExponential(2)}`);
+    expect(j6.conv && m6.conv).toBe(true);
+    expect(Math.max(...m6.its)).toBeLessThan(Math.min(...j6.its) / 3);
+    // Con la tolerancia por defecto la diferencia sigue siendo pequeña (error de truncamiento del PCG).
+    let d6 = 0;
+    for (let i = 0; i < j6.solver.sigma.length; i++) d6 = Math.max(d6, Math.abs(j6.solver.sigma[i] - m6.solver.sigma[i]));
+    expect(d6 / smax).toBeLessThan(1e-4);
+  });
+});
+
+describe('cobertura temporal del análisis mecánico', () => {
+  it('series y snapshots cubren toda la duración (no se truncan a 144 h) y σ₁ máx se busca en toda la serie', () => {
+    const input = makeInput({
+      bodies: [makeBox('z', [2, 2, 1.5])],
+      mix: makeMix({ fc28: 30 }),
+      faces: makeFaces({ '-x': 'expuesta', '+x': 'expuesta', '-y': 'expuesta', '+y': 'expuesta', '+z': 'expuesta', '-z': 'concretoExistente' }),
+      climate: { ambientMean: 5, ambientAmplitude: 0, wind: 4, solarPeak: 0, solarAbsorptivity: 0.65, placementHour: 8 },
+      settings: { durationH: 240, dtH: 1, dx: 0.5, snapshotEveryH: 12 },
+      stress: makeStress({ everyH: 6, coarsen: 1 }),
+    });
+    const grid = voxelize(input.bodies, 0.5, input.soil);
+    assignStages(grid, input.bodies, input);
+    const r = runScenario(input, grid, [], 'sinEnfriamiento');
+    const s = r.stress!;
+    expect(s.series.timeH[s.series.timeH.length - 1]).toBe(240);
+    expect(s.series.timeH.filter((t) => t > 144).length).toBeGreaterThan(10);
+    expect(s.snapshots[s.snapshots.length - 1].timeH).toBe(240);
+    const mx = Math.max(...s.series.maxSigma1);
+    expect(s.series.maxSigma1.indexOf(mx)).toBeGreaterThanOrEqual(0);
+    // El máximo de cualquier snapshot no excede el de la serie.
+    for (const sn of s.snapshots) {
+      let m = -Infinity;
+      for (const v of sn.sigma1) if (v === v && v > m) m = v;
+      expect(m).toBeLessThanOrEqual(mx + 1e-5);
+    }
+  });
+});
