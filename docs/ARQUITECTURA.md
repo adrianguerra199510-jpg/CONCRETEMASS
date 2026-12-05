@@ -159,6 +159,49 @@ Base: ACI 207.1R y especificaciones de concreto masivo de los DOT (FDOT, TxDOT).
   - El pool tiene N = clamp(hardwareConcurrency − 1, 1, 6) workers `optimizer.worker.ts`. Reporta progreso (evaluados/total) y permite cancelar.
   - El cliente es `src/renderer/optimizerClient.ts`: `runOptimizer(input, handlers) → { cancel() }`, con handlers onProgress(done, total, candidate?), onResult(OptimizerResult) y onError.
 
+### 3.11 Análisis de esfuerzos y agrietamiento (`src/core/mechanical.ts`)
+Acoplamiento en un solo sentido, térmico → mecánico, dentro del bucle de runScenario. Si stress.enabled, se hace un paso mecánico cada everyH (múltiplo de dt) con los campos T y t_e actuales.
+- **Elementos.**
+  - Hexaedros de 8 nodos trilineales, integración 2×2×2, sobre la malla de vóxeles agrupada por `coarsen` (0 = automático: el menor factor con ≤ 15 000 elementos activos).
+  - Un elemento es concreto si la mayoría de sus celdas son concreto, y suelo si la mayoría son suelo; si no, es inactivo. Su T y su t_e son el promedio de sus celdas activas.
+  - Como todos los elementos son cubos iguales, se precalcula una sola **K_e0 (24×24) para E = 1**, y K_e = E_ef·K_e0(ν).
+- **Propiedades con la edad** (t_e en días; las de criteria.ts):
+  - f_c(t_e) = fc28·t/(4 + 0.85t), E(t_e) = 4700√f_c, f_t = 0.33√f_c.
+  - Mínimo E = 0.01·E28 para estabilidad: el concreto fresco prácticamente no toma esfuerzo.
+- **Fluencia temprana** (JCI 2016): E_ef = ψ(t)·E(t_e), con ψ = psiEarly si t ≤ psiT1, psiLate si t ≥ psiT2, e interpolación lineal entre ambos (t = t_e en días).
+- **Formulación incremental** por paso mecánico i:
+  - K(t_i)·Δu = Σ_e ∫ Bᵀ D_e Δε_th,e dV, con Δε_th = α·ΔT_e·[1 1 1 0 0 0]ᵀ y ΔT_e = T_e(t_i) − T_e(t_{i−1}).
+  - Δσ_e = D_e(B̄ Δu_e − Δε_th,e), evaluado en el centro del elemento, y σ_e se acumula.
+  - Elementos que nacen (etapas o fragua): σ = 0 al activarse y empiezan a acumular desde ese paso.
+  - El suelo tiene E = soilE, ν = soilPoisson y α = 0.
+- **Apoyos y restricciones.**
+  - Base del dominio de suelo empotrada. Caras laterales del suelo en el borde de la malla con apoyo deslizante (normal fija).
+  - Nodos en caras `concretoExistente`: empotrados (conservador).
+  - Caras `suelo` no modeladas: resortes de balasto, normal k = subgradeModulus·A_trib y tangencial 0.5k, en la diagonal.
+  - Si no hay ninguna restricción, se aplican apoyos mínimos 3-2-1 en la cara inferior: solo restricción interna.
+  - Peso propio y retracción: no se consideran en esta versión (se declara en el reporte).
+- **Solver.** PCG sin matriz (producto elemento por elemento con K_e0 escalada), con precondicionador Jacobi por bloques nodales 3×3. Arranque en caliente con el Δu del paso anterior, tolerancia 1e-6 y máximo 2000 iteraciones. Si no converge, se registra una advertencia.
+- **Resultados por elemento:** σ₁ = esfuerzo principal máximo (autovalores de la matriz 3×3 simétrica, método analítico), I_cr = f_t/σ₁ (99 si σ₁ ≤ 0) y mín I_cr en el tiempo.
+- **Probabilidad de fisuración** (JCI 2016): P = 1 − exp[−(I_cr/0.92)^(−4.29)]. Hay que verificar los coeficientes antes de publicar el reporte, y la referencia se deja en el calcLog.
+- **Punto crítico:** el elemento y tiempo con mínimo I_cr global (solo t > 12 h). Su zona es 'superficie' si el elemento toca un contorno, o 'interior' si no.
+- **riskVolumeFraction** = V(mín I_cr < criteria.minCrackIndex)/V_concreto.
+- **Verificación.** Se agrega el CriteriaCheck 'crackIndexFEM' (mín I_cr FEM ≥ minCrackIndex). Cuando hay FEM, el chequeo simplificado 'crackIndex' se mantiene pero se rotula "Estimación simplificada (ACI 207.2R)".
+- **calcLog**, sección 'Esfuerzos':
+  - fórmulas de f_c, E, f_t y ψ, sustituidas en el punto crítico;
+  - ecuación incremental;
+  - σ₁, f_t, I_cr y P en el punto crítico;
+  - fracción de volumen en riesgo;
+  - restricciones aplicadas, número de elementos e iteraciones;
+  - criterio JCI de niveles de I_cr: ≥ 1.75 para prevenir fisuras en estructuras de alta exigencia, ≥ 1.45 para prevenir fisuración, ≥ 1.0 para limitar el ancho de fisura (valores configurables por el usuario).
+- **Snapshots mecánicos** en los mismos tiempos que los térmicos, usando el paso mecánico más cercano.
+- **Rendimiento.** El proyecto por defecto (ambos escenarios) debe resolver el análisis de esfuerzos en menos de 60 s con everyH = 3.
+- **Verificación del solver** (pruebas):
+  - Bloque libre con ΔT uniforme y sin restricción: σ ≈ 0.
+  - Bloque totalmente empotrado con ΔT uniforme: σ = −E·α·ΔT/(1 − 2ν) (hidrostático).
+  - Barra 1D restringida en sus extremos: σ_xx = −E·α·ΔT, con apoyos laterales deslizantes.
+  - Placa con gradiente lineal libre: σ ≈ 0.
+  - Simetría del campo en una caja simétrica.
+
 ## 4. Visor 3D (amigable)
 Clase imperativa `ThermalViewer` (three.js, Z arriba, OrbitControls) envuelta en el componente React `ViewerPanel`.
 
@@ -211,6 +254,24 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 - **Colorear por condición** (activado por defecto antes del análisis): los triángulos del concreto se tiñen según el kind de su orientación. Encofrado: ocre/madera; metálico: gris acero; expuesta: gris concreto; concreto existente: gris oscuro; suelo: marrón; adiabática: blanco con rayado o tono azulado. Se muestra una leyenda pequeña.
 - **Termocuplas**: esferas pequeñas (tamaño visual mínimo legible) con color por rol y etiqueta sprite "TC-01", siempre visibles por encima del concreto transparente. Se activan con la casilla "Termocuplas". Al pasar el mouse se muestra un tooltip con etiqueta, rol, coordenadas y medidas. Con resultados, el tooltip incluye la T predicha en el snapshot actual.
 
+### 4.3 Esfuerzos en la UI
+- **Panel "9. Esfuerzos y agrietamiento":** activar, intervalo, agrupación, ν, suelo E y ν, balasto, ψ JCI y niveles de I_cr.
+- **Visor.**
+  - Selector "Campo: Temperatura / Esfuerzo σ₁ / Índice de fisuración / Riesgo (mín I_cr)" en las tapas de sección, con leyenda y unidades.
+  - La escala de I_cr es divergente: rojo < 1.0, naranja 1.0–1.45, amarillo 1.45–1.75, verde > 1.75.
+  - Casilla "Zonas con riesgo de fisura": cubos rojos semitransparentes en los elementos con mín I_cr < criterio.
+- **Resultados.**
+  - Tarjetas: σ₁ máx, mín I_cr (FEM), P y la zona crítica.
+  - Gráficas: σ₁ vs f_t en el punto crítico, mín I_cr vs tiempo con líneas de nivel JCI, e I_cr en las termocuplas.
+- **Reporte.** Sección "Análisis de esfuerzos y verificación de agrietamiento" con:
+  - método e hipótesis;
+  - fórmulas de la sección 'Esfuerzos' del calcLog;
+  - restricciones;
+  - tabla del punto crítico por escenario;
+  - gráficas;
+  - conclusión: cumple / no cumple y nivel JCI alcanzado;
+  - recomendaciones: aislamiento, retiro de encofrado más tardío, juntas o etapas, armadura de control de fisuras.
+
 ### 4.2 Etapas y optimizador en la UI
 - **Panel "7. Etapas de vaciado".**
   - Selector de modo.
@@ -241,6 +302,7 @@ La barra de herramientas superpuesta del visor contiene opacidad del concreto, l
 
 ## 5. Proyecto por defecto (demo)
 Zapata de 8 × 6 × 2.5 m sobre suelo (1.5 m). Mezcla de 400 kg/m³ de cemento tipo I, sin adiciones, a/c 0.45, H_cem = 460 kJ/kg, τ = 13.4 h, β = 0.84, E_a = 41 000 J/mol, ρ = 2400, c = 950, k = 2.0, fc28 = 28 MPa, α = 10e-6. Colocación a 25 °C, ambiente 22 ± 6 °C, viento 2 m/s, sol 800 W/m². Caras laterales con encofrado de triplay 18 mm retirado a las 72 h; +z expuesta con manta R = 0.1 retirada a las 168 h; −z suelo (modelado). Termocuplas: autoPlace, profundidad 0.05 m, redundancia 2, separación de núcleos 10 m, esquina, fondo y agua activados. Análisis de 168 h, dt 0.5 h, dx 0.25 m, snapshots cada 6 h. Enfriamiento: HDPE 1" (D_i = 0.0266, D_o = 0.0334, k = 0.4), 20 L/min, 18 °C, de 0 a 120 h, sin inversión, espaciamiento 1.0 m, capas cada 1.0 m, recubrimiento 0.5 m, eje x, entrada '-x', salida '+x', perLayer, stub 0.5 m. Criterios: 70 °C, 19 °C, 1.45.
+Esfuerzos: enabled true, everyH 3, coarsen 0, ν 0.18, soilE 50, soilPoisson 0.3, balasto 50, ψ 0.42/0.65/3/5.
 Etapas: modo `unico`, liftHeight 1.25 m, liftIntervalH 72 h. Optimizador:
 - spacings [0.75, 1.0, 1.25]
 - flows [15, 25, 40]

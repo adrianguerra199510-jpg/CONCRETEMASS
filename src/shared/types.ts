@@ -339,6 +339,64 @@ export interface OptimizerResult {
   recommendations: string[]; // texto en español
 }
 
+// ───────────────────────────── Esfuerzos y agrietamiento (FEM) ─────────────────────────────
+
+export interface StressSettings {
+  enabled: boolean;
+  /** Intervalo entre pasos mecánicos, h (≈3). */
+  everyH: number;
+  /** Agrupación de celdas por elemento: 1 = celda, 2 = 2×2×2 celdas, 0 = automático (≤ 15 000 elementos). */
+  coarsen: 0 | 1 | 2;
+  poissonConcrete: number; // ≈0.18
+  soilE: number; // MPa, suelo modelado (≈50)
+  soilPoisson: number; // ≈0.30
+  /** Módulo de balasto para caras 'suelo' no modeladas, MPa/m (≈50). Tangencial = 0.5·normal. */
+  subgradeModulus: number;
+  /** Factor de reducción del módulo por fluencia temprana (JCI 2016): ψ = psiEarly hasta psiT1 días, psiLate desde psiT2, lineal entre ambos. */
+  psiEarly: number; // 0.42
+  psiLate: number; // 0.65
+  psiT1: number; // 3 d
+  psiT2: number; // 5 d
+}
+
+export interface StressSnapshot {
+  timeH: number;
+  /** Esfuerzo principal máximo (tracción +), MPa, por elemento (NaN inactivo). */
+  sigma1: Float32Array;
+  /** Índice de fisuración f_t/σ₁ por elemento (99 si σ₁ ≤ 0; NaN inactivo). */
+  crackIndex: Float32Array;
+}
+
+export interface StressResult {
+  /** Malla de elementos mecánicos (celdas agrupadas): origen, tamaño y dimensiones. */
+  elementGrid: { origin: Vec3; size: number; nx: number; ny: number; nz: number; coarsen: number };
+  snapshots: StressSnapshot[]; // en los mismos tiempos que los snapshots térmicos
+  series: {
+    timeH: number[];
+    maxSigma1: number[]; // MPa
+    minCrackIndex: number[];
+    /** En el elemento crítico (mín I_cr global): */
+    sigmaCritical: number[];
+    ftCritical: number[];
+  };
+  critical: {
+    timeH: number;
+    position: Vec3;
+    sigma1: number;
+    ft: number;
+    crackIndex: number;
+    probability: number; // probabilidad de fisuración JCI, 0–1
+    zone: 'superficie' | 'interior';
+  };
+  /** Mínimo I_cr en el tiempo por elemento (mapa de riesgo). */
+  minCrackIndexField: Float32Array;
+  /** Fracción del volumen de concreto con mín I_cr < criterio. */
+  riskVolumeFraction: number;
+  /** Serie de σ₁ e I_cr en cada termocupla de concreto. */
+  sensorSeries: { sensorId: string; sigma1: number[]; crackIndex: number[] }[];
+  solverStats: { steps: number; avgIterations: number; elements: number; elapsedS: number };
+}
+
 // ───────────────────────────── Análisis ─────────────────────────────
 
 export interface AnalysisSettings {
@@ -370,6 +428,8 @@ export interface ProjectInput {
   sensorSettings: SensorSettings;
   stages: StageSettings;
   optimizer: OptimizerSettings;
+  /** Análisis de esfuerzos FEM. Si falta, se usan los valores por defecto con enabled = false. */
+  stress?: StressSettings;
 }
 
 export type ScenarioId = 'sinEnfriamiento' | 'conEnfriamiento';
@@ -400,7 +460,7 @@ export interface TimeSeries {
 }
 
 export interface CriteriaCheck {
-  id: 'maxTemperature' | 'maxDifferential' | 'crackIndex';
+  id: 'maxTemperature' | 'maxDifferential' | 'crackIndex' | 'crackIndexFEM';
   label: string;
   value: number;
   limit: number;
@@ -417,6 +477,8 @@ export interface ScenarioResult {
   peak: { temperature: number; timeH: number; cell: Vec3 };
   maxDifferential: { value: number; timeH: number };
   checks: CriteriaCheck[];
+  /** Resultado del análisis de esfuerzos FEM (si stress.enabled). */
+  stress?: StressResult;
   /** Pico por etapa de vaciado. */
   stagePeaks: { stage: number; name: string; temperature: number; timeH: number }[];
   /** Temperatura predicha en cada termocupla, una muestra por paso (mismo eje que series.timeH). */
